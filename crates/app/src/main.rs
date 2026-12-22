@@ -2,6 +2,8 @@ mod blocking;
 mod downloads;
 mod hints;
 mod keys;
+mod link_find;
+mod passwords;
 mod picker;
 mod reader;
 mod window;

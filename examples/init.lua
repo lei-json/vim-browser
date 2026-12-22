@@ -7,6 +7,12 @@ b.opt.autoplay = false
 -- b.opt.block_enabled = true
 -- b.opt.restore_session = true
 
+-- External CLI password manager integration (never touches ~/.mozilla/firefox/).
+-- Supported providers: "auto", "rbw", "bw", "pass", "keepassxc", "secret-tool", "custom".
+-- b.opt.password_provider = "auto"
+-- b.opt.password_db = "/path/to/vault.kdbx"       -- required for keepassxc
+-- b.opt.password_command = "my-pw-tool \"$BROWSER_HOST\"" -- required for custom
+
 -- Open the inline fuzzy picker (tabs, bookmarks, history).
 -- b.keymap.set("n", "<Leader>p", function()
 --     b.picker.open("all")
@@ -16,6 +22,10 @@ b.opt.autoplay = false
 -- b.keymap.set("n", "yy", "yank_url", { desc = "Copy current URL" })
 -- b.keymap.set("n", "p", "paste_open", { desc = "Open clipboard URL" })
 -- b.keymap.set("n", "P", "paste_open_new_tab", { desc = "Open clipboard URL in new tab" })
+-- b.keymap.set("n", "<Leader>pf", "pw_fill", { desc = "Autofill login" })
+-- b.keymap.set("n", "<Leader>pu", "pw_user", { desc = "Autofill username" })
+-- b.keymap.set("n", "<Leader>pc", "pw_copy", { desc = "Copy password (30s auto-clear)" })
+-- b.keymap.set("n", "<Leader>g", "pw_generate", { desc = "Generate secure password" })
 
 -- Remove the default Ctrl+Q quit shortcut.
 b.keymap.del("ni", "<C-q>")

@@ -2,13 +2,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::rc::{Rc, Weak};
+use std::sync::mpsc::{self, TryRecvError};
+use std::time::Duration;
 
 use browser_core::{
-    BindingInfo, BrowserRuntime, ContainerId, HistoryStore, HostEffect, Key, KeyHandleResult, Mode,
-    PermAction, PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg,
-    host_from_url, resolve_input, sanitize_navigation_url,
+    BindingInfo, BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HistoryStore, HostEffect, Key,
+    KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
+    PickerSource, SessionTab, ShieldArg, generate_password, host_from_url, resolve_input,
+    sanitize_navigation_url, suggest_save_filename, unique_download_path,
 };
-use gtk4::glib::Propagation;
+use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerKey,
@@ -27,6 +30,8 @@ use crate::blocking::FilterManager;
 use crate::downloads::DownloadTracker;
 use crate::hints;
 use crate::keys::gdk_to_key_chord;
+use crate::link_find;
+use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
 
@@ -132,6 +137,7 @@ struct BrowserState {
     command_bar: GtkBox,
     command_entry: Entry,
     find_bar: GtkBox,
+    find_prefix: Label,
     find_entry: Entry,
     find_count_label: Label,
     sessions: HashMap<ContainerId, NetworkSession>,
@@ -144,6 +150,7 @@ struct BrowserState {
     mode: Mode,
     next_tab_id: u64,
     find_query: String,
+    find_links_only: bool,
     hint_input: String,
     last_block_enabled: bool,
     restoring_session: bool,
@@ -285,6 +292,7 @@ pub fn open_window(
         command_bar,
         command_entry: command_entry.clone(),
         find_bar,
+        find_prefix,
         find_entry: find_entry.clone(),
         find_count_label,
         sessions: HashMap::new(),
@@ -297,6 +305,7 @@ pub fn open_window(
         mode: Mode::Normal,
         next_tab_id: 1,
         find_query: String::new(),
+        find_links_only: false,
         hint_input: String::new(),
         last_block_enabled,
         restoring_session: false,
@@ -430,40 +439,38 @@ pub fn open_window(
         let state = Rc::clone(&state);
         find_entry.connect_changed(move |entry| {
             let query = entry.text().to_string();
-            let fc = {
-                let mut st = state.borrow_mut();
-                st.find_query = query.clone();
-                if query.is_empty() {
-                    st.find_count_label.set_text("");
-                }
-                st.tabs
-                    .get(st.active_index)
-                    .and_then(|tab| tab.web_view.find_controller())
-            };
-            if let Some(fc) = fc {
-                if query.is_empty() {
-                    fc.search_finish();
-                } else {
-                    let flags = FindOptions::CASE_INSENSITIVE.bits();
-                    fc.search(&query, flags, MAX_FIND_MATCHES);
-                    fc.count_matches(&query, flags, MAX_FIND_MATCHES);
-                }
-            }
+            run_find_query(&state, query, false);
         });
     }
     {
         let state = Rc::clone(&state);
         find_entry.connect_activate(move |_| {
-            let (fc, has_query, wv) = {
+            let (wv, fc, links_only, has_query) = {
                 let mut st = state.borrow_mut();
                 let wv = st.tabs.get(st.active_index).map(|tab| tab.web_view.clone());
                 let fc = wv.as_ref().and_then(WebViewExt::find_controller);
+                let links_only = st.find_links_only;
                 let has_query = !st.find_query.is_empty();
                 st.find_bar.set_visible(false);
+                if links_only {
+                    reset_link_find_state(&mut st);
+                }
                 set_mode(&mut st, Mode::Normal);
-                (fc, has_query, wv)
+                (wv, fc, links_only, has_query)
             };
-            if let Some(fc) = fc
+            if links_only {
+                if let Some(wv) = wv.as_ref()
+                    && has_query
+                {
+                    wv.evaluate_javascript(
+                        link_find::FOLLOW_LINK_FIND_JS,
+                        None,
+                        None,
+                        None::<&gio::Cancellable>,
+                        |_| {},
+                    );
+                }
+            } else if let Some(fc) = fc
                 && has_query
             {
                 fc.search_next();
@@ -484,13 +491,14 @@ pub fn open_window(
                 return Propagation::Proceed;
             };
 
-            let (picker_open, entry_focused, mode, rt) = {
+            let (picker_open, entry_focused, find_focused, mode, rt) = {
                 let st = state.borrow();
                 let picker_open = st.picker.is_visible();
+                let find_focused = st.find_entry.has_focus();
                 let focused = st.command_entry.has_focus()
-                    || st.find_entry.has_focus()
+                    || find_focused
                     || st.address_entry.has_focus();
-                (picker_open, focused, st.mode, Rc::clone(&st.runtime))
+                (picker_open, focused, find_focused, st.mode, Rc::clone(&st.runtime))
             };
 
             if picker_open {
@@ -536,15 +544,47 @@ pub fn open_window(
             }
 
             if entry_focused {
+                if find_focused {
+                    let is_next = (chord.mods.ctrl
+                        && !chord.mods.alt
+                        && !chord.mods.shift
+                        && !chord.mods.super_key
+                        && matches!(chord.key, Key::Char('g' | 'G')))
+                        || (chord.mods.is_empty() && chord.key == Key::F(3));
+                    let is_prev = (chord.mods.ctrl
+                        && chord.mods.shift
+                        && !chord.mods.alt
+                        && !chord.mods.super_key
+                        && matches!(chord.key, Key::Char('g' | 'G')))
+                        || (chord.mods.shift
+                            && !chord.mods.ctrl
+                            && !chord.mods.alt
+                            && !chord.mods.super_key
+                            && chord.key == Key::F(3));
+                    if is_next {
+                        step_find(&state, 1);
+                        return Propagation::Stop;
+                    }
+                    if is_prev {
+                        step_find(&state, -1);
+                        return Propagation::Stop;
+                    }
+                }
                 if chord.mods.is_empty() && chord.key == Key::Escape {
-                    let (fc, wv) = {
+                    let (fc, was_links_only, wv) = {
                         let mut st = state.borrow_mut();
                         let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
-                        let fc = if st.find_entry.has_focus() {
-                            st.find_count_label.set_text("");
-                            wv.as_ref().and_then(WebViewExt::find_controller)
+                        let (fc, was_links_only) = if st.find_entry.has_focus() {
+                            let was_links = st.find_links_only;
+                            reset_link_find_state(&mut st);
+                            let fc = if was_links {
+                                None
+                            } else {
+                                wv.as_ref().and_then(WebViewExt::find_controller)
+                            };
+                            (fc, was_links)
                         } else {
-                            None
+                            (None, false)
                         };
                         st.command_bar.set_visible(false);
                         st.find_bar.set_visible(false);
@@ -557,9 +597,13 @@ pub fn open_window(
                             st.address_entry.set_text(&current_url);
                         }
                         set_mode(&mut st, Mode::Normal);
-                        (fc, wv)
+                        (fc, was_links_only, wv)
                     };
-                    if let Some(fc) = fc {
+                    if was_links_only {
+                        if let Some(wv) = wv.as_ref() {
+                            clear_link_find_on_webview(wv);
+                        }
+                    } else if let Some(fc) = fc {
                         fc.search_finish();
                     }
                     if let Some(wv) = wv {
@@ -718,6 +762,7 @@ fn add_tab(
     container: Option<ContainerId>,
     private: bool,
 ) {
+    clear_link_find_if_active(state);
     let (
         tab_id,
         web_view,
@@ -846,7 +891,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
                 let (should_cancel_hints, shield_target) = {
                     let mut st = state.borrow_mut();
-                    let cancel_hints = st.mode == Mode::Hint && is_active_tab(&st, tab_id);
+                    let active = is_active_tab(&st, tab_id);
+                    let cancel_hints = st.mode == Mode::Hint && active;
+                    if active && st.find_links_only {
+                        reset_link_find_state(&mut st);
+                    }
                     let ucm = st.tabs.iter_mut().find(|t| t.id == tab_id).map(|tab| {
                         if !uri.is_empty() {
                             tab.url = uri.clone();
@@ -1044,6 +1093,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             fc.connect_counted_matches(move |_, count| {
                 if let Ok(st) = state.try_borrow()
                     && is_active_tab(&st, tab_id)
+                    && !st.find_links_only
                 {
                     let text = if count >= MAX_FIND_MATCHES {
                         format!(">{MAX_FIND_MATCHES}")
@@ -1061,6 +1111,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             fc.connect_failed_to_find_text(move |_| {
                 if let Ok(st) = state.try_borrow()
                     && is_active_tab(&st, tab_id)
+                    && !st.find_links_only
                 {
                     st.find_count_label.set_text("0 matches");
                 }
@@ -1088,6 +1139,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::NextTab => {
                 cancel_hints_if_active(state);
+                clear_link_find_if_active(state);
                 {
                     let mut st = state.borrow_mut();
                     if !st.tabs.is_empty() {
@@ -1101,6 +1153,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::PrevTab => {
                 cancel_hints_if_active(state);
+                clear_link_find_if_active(state);
                 {
                     let mut st = state.borrow_mut();
                     if !st.tabs.is_empty() {
@@ -1115,6 +1168,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::GotoTab(n) => {
                 cancel_hints_if_active(state);
+                clear_link_find_if_active(state);
                 {
                     let mut st = state.borrow_mut();
                     let idx = usize::from(n.saturating_sub(1));
@@ -1129,6 +1183,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::GotoLastTab => {
                 cancel_hints_if_active(state);
+                clear_link_find_if_active(state);
                 {
                     let mut st = state.borrow_mut();
                     if !st.tabs.is_empty() {
@@ -1542,9 +1597,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::ClearHistoryPrompt => {
                 set_status(&state.borrow(), "Clear history dialog is not built yet");
             }
-            HostEffect::SavePage => {
-                set_status(&state.borrow(), "Save page dialog is not built yet");
-            }
+            HostEffect::SavePage => save_active_page(state),
             HostEffect::PrintPage => {
                 let target = {
                     let st = state.borrow();
@@ -1557,63 +1610,59 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let _ = op.run_dialog(Some(&win));
                 }
             }
+            HostEffect::Password(mode) => handle_password_command(state, mode),
             HostEffect::FindOpen { links_only } => {
-                let (picker, entry) = {
+                let (picker, entry, clear_wv) = {
                     let mut st = state.borrow_mut();
+                    let prev_links = st.find_links_only;
+                    st.find_links_only = links_only;
+                    st.find_prefix.set_text(if links_only { "'" } else { "/" });
+                    st.find_entry.set_placeholder_text(Some(if links_only {
+                        "Find link"
+                    } else {
+                        "Find in page"
+                    }));
+                    st.find_count_label.set_text("");
                     set_mode(&mut st, Mode::Find);
                     st.command_bar.set_visible(false);
                     st.find_bar.set_visible(true);
-                    if links_only {
-                        set_status(&st, "Link-only find is not built yet; using full-page find");
-                    }
-                    (Rc::clone(&st.picker), st.find_entry.clone())
+                    let clear_wv = if prev_links && !links_only {
+                        st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+                    } else {
+                        None
+                    };
+                    (Rc::clone(&st.picker), st.find_entry.clone(), clear_wv)
                 };
+                if let Some(wv) = clear_wv {
+                    clear_link_find_on_webview(&wv);
+                }
                 picker.close();
                 entry.grab_focus();
                 entry.select_region(0, -1);
             }
-            HostEffect::FindQuery(query) => {
-                let fc = {
-                    let mut st = state.borrow_mut();
-                    st.find_query = query.clone();
-                    if query.is_empty() {
-                        st.find_count_label.set_text("");
-                    }
-                    st.tabs
-                        .get(st.active_index)
-                        .and_then(|tab| tab.web_view.find_controller())
-                };
-                if let Some(fc) = fc {
-                    if query.is_empty() {
-                        fc.search_finish();
-                    } else {
-                        let flags = FindOptions::CASE_INSENSITIVE.bits();
-                        fc.search(&query, flags, MAX_FIND_MATCHES);
-                        fc.count_matches(&query, flags, MAX_FIND_MATCHES);
-                    }
-                }
-            }
-            HostEffect::FindNext => {
-                if let Some(fc) = active_find_controller(state) {
-                    fc.search_next();
-                }
-            }
-            HostEffect::FindPrev => {
-                if let Some(fc) = active_find_controller(state) {
-                    fc.search_previous();
-                }
-            }
+            HostEffect::FindQuery(query) => run_find_query(state, query, true),
+            HostEffect::FindNext => step_find(state, 1),
+            HostEffect::FindPrev => step_find(state, -1),
             HostEffect::FindClose => {
-                let (fc, wv) = {
+                let (fc, was_links_only, wv) = {
                     let mut st = state.borrow_mut();
                     let wv = st.tabs.get(st.active_index).map(|tab| tab.web_view.clone());
-                    let fc = wv.as_ref().and_then(WebViewExt::find_controller);
+                    let was_links = st.find_links_only;
+                    reset_link_find_state(&mut st);
+                    let fc = if was_links {
+                        None
+                    } else {
+                        wv.as_ref().and_then(WebViewExt::find_controller)
+                    };
                     st.find_bar.set_visible(false);
-                    st.find_count_label.set_text("");
                     set_mode(&mut st, Mode::Normal);
-                    (fc, wv)
+                    (fc, was_links, wv)
                 };
-                if let Some(fc) = fc {
+                if was_links_only {
+                    if let Some(wv) = wv.as_ref() {
+                        clear_link_find_on_webview(wv);
+                    }
+                } else if let Some(fc) = fc {
                     fc.search_finish();
                 }
                 if let Some(wv) = wv {
@@ -1750,6 +1799,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         .is_some_and(|st| is_active_tab(&st, tab_id));
     if is_active {
         cancel_hints_if_active(state);
+        clear_link_find_if_active(state);
     }
     let outcome = {
         let Ok(mut st) = state.try_borrow_mut() else {
@@ -1808,6 +1858,7 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
         let state_ref = Rc::clone(state);
         btn.connect_clicked(move |_| {
             cancel_hints_if_active(&state_ref);
+            clear_link_find_if_active(&state_ref);
             {
                 let mut st = state_ref.borrow_mut();
                 if idx < st.tabs.len() {
@@ -1904,6 +1955,7 @@ fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
 
 fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
     cancel_hints_if_active(state);
+    clear_link_find_if_active(state);
     let (picker, history, tab_items) = {
         let mut st = state.borrow_mut();
         st.command_bar.set_visible(false);
@@ -1969,6 +2021,7 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
 
     match target {
         Some(PickerTarget::OpenTab(tab_id)) => {
+            clear_link_find_if_active(state);
             let switched = {
                 let mut st = state.borrow_mut();
                 if let Some(idx) = st.tabs.iter().position(|t| t.id == tab_id) {
@@ -2028,6 +2081,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         set_status(&st, "Hint: ");
         Rc::clone(&st.picker)
     };
+    clear_link_find_if_active(state);
     picker.close();
 
     let script = hints::show_hints_js(new_tab);
@@ -2193,9 +2247,396 @@ fn active_webview(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> {
     st.tabs.get(st.active_index).map(|t| t.web_view.clone())
 }
 
-fn active_find_controller(state: &Rc<RefCell<BrowserState>>) -> Option<webkit6::FindController> {
-    let wv = active_webview(state)?;
-    wv.find_controller()
+fn save_active_page(state: &Rc<RefCell<BrowserState>>) {
+    let target = {
+        let st = state.borrow();
+        let downloads_dir = st.runtime.paths().downloads_dir;
+        st.tabs
+            .get(st.active_index)
+            .map(|t| (t.web_view.clone(), t.url.clone(), t.title.clone(), downloads_dir))
+    };
+    let Some((wv, url, title, downloads_dir)) = target else {
+        set_status(&state.borrow(), "No active tab");
+        return;
+    };
+    let Some(resource) = wv.main_resource() else {
+        set_status(&state.borrow(), "No page source available to save");
+        return;
+    };
+    let state_ref = Rc::clone(state);
+    resource.data(None::<&gio::Cancellable>, move |res| {
+        let bytes = match res {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                if let Ok(st) = state_ref.try_borrow() {
+                    set_status(&st, &format!("Save page failed: {err}"));
+                }
+                return;
+            }
+        };
+        if let Err(err) = fs::create_dir_all(&downloads_dir) {
+            if let Ok(st) = state_ref.try_borrow() {
+                set_status(&st, &format!("Save page failed: {err}"));
+            }
+            return;
+        }
+        let suggested = suggest_save_filename(&title, &url);
+        let dest = unique_download_path(&downloads_dir, &suggested);
+        match fs::write(&dest, &bytes) {
+            Ok(()) => {
+                let filename = dest
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("page.html");
+                if let Ok(st) = state_ref.try_borrow() {
+                    set_status(&st, &format!("Saved {filename}"));
+                }
+            }
+            Err(err) => {
+                if let Ok(st) = state_ref.try_borrow() {
+                    set_status(&st, &format!("Save page failed: {err}"));
+                }
+            }
+        }
+    });
+}
+
+fn reset_link_find_state(st: &mut BrowserState) {
+    st.find_links_only = false;
+    st.find_prefix.set_text("/");
+    st.find_entry.set_placeholder_text(Some("Find in page"));
+    st.find_count_label.set_text("");
+}
+
+fn clear_link_find_if_active(state: &Rc<RefCell<BrowserState>>) {
+    let wv = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        if !st.find_links_only {
+            return;
+        }
+        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        reset_link_find_state(&mut st);
+        if st.mode == Mode::Find {
+            st.find_bar.set_visible(false);
+            set_mode(&mut st, Mode::Normal);
+        }
+        wv
+    };
+    if let Some(wv) = wv {
+        clear_link_find_on_webview(&wv);
+    }
+}
+
+fn clear_link_find_on_webview(wv: &WebView) {
+    wv.evaluate_javascript(
+        link_find::CLEAR_LINK_FIND_JS,
+        None,
+        None,
+        None::<&gio::Cancellable>,
+        |_| {},
+    );
+}
+
+fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_page: bool) {
+    let target = {
+        let mut st = state.borrow_mut();
+        st.find_query = query.clone();
+        let prev_links = st.find_links_only;
+        if force_full_page && prev_links {
+            reset_link_find_state(&mut st);
+        }
+        let links_only = st.find_links_only;
+        if query.is_empty() {
+            st.find_count_label.set_text("");
+        }
+        let tab_info = st.tabs.get(st.active_index).map(|tab| {
+            let js_on = WebViewExt::settings(&tab.web_view)
+                .map(|s| s.enables_javascript())
+                .unwrap_or(true);
+            (
+                tab.id,
+                tab.web_view.clone(),
+                tab.web_view.find_controller(),
+                js_on,
+            )
+        });
+        (links_only, prev_links && force_full_page, tab_info)
+    };
+
+    let (links_only, cleared_prev_links, Some((tab_id, wv, fc, js_on))) = target else {
+        return;
+    };
+    if cleared_prev_links {
+        clear_link_find_on_webview(&wv);
+    }
+
+    if links_only {
+        if !js_on {
+            if let Ok(st) = state.try_borrow() {
+                set_status(&st, "Link find requires JavaScript on this tab");
+            }
+            return;
+        }
+        if query.is_empty() {
+            clear_link_find_on_webview(&wv);
+            return;
+        }
+        let script = link_find::find_links_js(&query);
+        let state_ref = Rc::clone(state);
+        wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, move |res| {
+            let Ok(st) = state_ref.try_borrow() else {
+                return;
+            };
+            if !st.find_links_only || !is_active_tab(&st, tab_id) {
+                return;
+            }
+            let count = res
+                .ok()
+                .and_then(|val| val.to_str().strip_prefix("count:").and_then(|s| s.parse::<usize>().ok()))
+                .unwrap_or(0);
+            let label = match count {
+                1 => "1 match".to_string(),
+                n => format!("{n} matches"),
+            };
+            st.find_count_label.set_text(&label);
+        });
+    } else if let Some(fc) = fc {
+        if query.is_empty() {
+            fc.search_finish();
+        } else {
+            let flags = FindOptions::CASE_INSENSITIVE.bits();
+            fc.search(&query, flags, MAX_FIND_MATCHES);
+            fc.count_matches(&query, flags, MAX_FIND_MATCHES);
+        }
+    }
+}
+
+fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
+    let target = {
+        let st = state.borrow();
+        st.tabs
+            .get(st.active_index)
+            .map(|tab| (st.find_links_only, tab.web_view.clone(), tab.web_view.find_controller()))
+    };
+    let Some((links_only, wv, fc)) = target else {
+        return;
+    };
+    if links_only {
+        let script = link_find::step_link_find_js(delta);
+        wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
+    } else if let Some(fc) = fc {
+        if delta >= 0 {
+            fc.search_next();
+        } else {
+            fc.search_previous();
+        }
+    }
+}
+
+fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode) {
+    if let PasswordMode::Generate(len_opt) = mode {
+        let len = len_opt.unwrap_or(DEFAULT_PASSWORD_LEN);
+        let generated = match generate_password(len) {
+            Ok(pw) => pw,
+            Err(err) => {
+                set_status(&state.borrow(), &format!("Password generation failed: {err}"));
+                return;
+            }
+        };
+        let (win, tab_info) = {
+            let st = state.borrow();
+            let tab_info = st.tabs.get(st.active_index).map(|t| {
+                let js_on = WebViewExt::settings(&t.web_view)
+                    .map(|s| s.enables_javascript())
+                    .unwrap_or(true);
+                (t.web_view.clone(), js_on)
+            });
+            (st.window.clone(), tab_info)
+        };
+        let clipboard = win.clipboard();
+        let script = passwords::fill_generated_password_js(&generated);
+        copy_secret_with_auto_clear(clipboard, generated);
+        if let Some((wv, true)) = tab_info {
+            let state_ref = Rc::clone(state);
+            wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, move |res| {
+                if let Ok(st) = state_ref.try_borrow() {
+                    let filled = res.ok().is_some_and(|v| v.to_str() == "filled");
+                    if filled {
+                        set_status(&st, "Generated password filled and copied (clears in 30s)");
+                    } else {
+                        set_status(&st, "Generated password copied (clears in 30s)");
+                    }
+                }
+            });
+        } else if let Ok(st) = state.try_borrow() {
+            set_status(&st, "Generated password copied (clears in 30s)");
+        }
+        return;
+    }
+
+    let (runtime, tab_id, url) = {
+        let st = state.borrow();
+        let Some(tab) = st.tabs.get(st.active_index) else {
+            drop(st);
+            set_status(&state.borrow(), "No active tab");
+            return;
+        };
+        (Rc::clone(&st.runtime), tab.id, tab.url.clone())
+    };
+
+    let Some(host) = host_from_url(&url) else {
+        set_status(&state.borrow(), "Password lookup requires an http(s) page");
+        return;
+    };
+
+    let opts = runtime.options();
+    let Some(provider) = passwords::resolve_provider(&opts.password_provider) else {
+        let msg = if opts.password_provider.trim().eq_ignore_ascii_case("auto") {
+            "No password CLI found (install rbw, pass, keepassxc-cli, secret-tool, or bw; export Firefox about:logins CSV into it)".to_string()
+        } else {
+            format!(
+                "Unknown password_provider '{}' (expected auto, rbw, bw, pass, keepassxc, secret-tool, or custom)",
+                opts.password_provider
+            )
+        };
+        set_status(&state.borrow(), &msg);
+        return;
+    };
+
+    if let Ok(st) = state.try_borrow() {
+        set_status(&st, &format!("Looking up credentials for {host}..."));
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let host_thread = host.clone();
+    let db_thread = opts.password_db;
+    let cmd_thread = opts.password_command;
+    std::thread::spawn(move || {
+        let result = passwords::fetch_credentials(
+            provider,
+            &host_thread,
+            db_thread.as_deref(),
+            cmd_thread.as_deref(),
+        );
+        let _ = tx.send(result);
+    });
+
+    let state_ref = Rc::clone(state);
+    glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
+        Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(TryRecvError::Disconnected) => {
+            if let Ok(st) = state_ref.try_borrow() {
+                set_status(&st, "Password lookup interrupted");
+            }
+            glib::ControlFlow::Break
+        }
+        Ok(Err(err)) => {
+            if let Ok(st) = state_ref.try_borrow() {
+                set_status(&st, &err);
+            }
+            glib::ControlFlow::Break
+        }
+        Ok(Ok(entry)) => {
+            let target = {
+                let Ok(st) = state_ref.try_borrow() else {
+                    return glib::ControlFlow::Break;
+                };
+                let tab = st.tabs.iter().find(|t| t.id == tab_id);
+                let cached_host = tab.and_then(|t| host_from_url(&t.url));
+                let live_host = tab
+                    .and_then(|t| t.web_view.uri())
+                    .and_then(|u| host_from_url(&u));
+                let matches = cached_host.as_deref() == Some(host.as_str())
+                    && (live_host.is_none() || live_host.as_deref() == Some(host.as_str()));
+                tab.map(|t| {
+                    let js_on = WebViewExt::settings(&t.web_view)
+                        .map(|s| s.enables_javascript())
+                        .unwrap_or(true);
+                    (st.window.clone(), t.web_view.clone(), js_on, matches)
+                })
+            };
+
+            let Some((win, wv, js_on, matches)) = target else {
+                if let Ok(st) = state_ref.try_borrow() {
+                    set_status(&st, "Tab closed before credentials arrived");
+                }
+                return glib::ControlFlow::Break;
+            };
+            if !matches {
+                if let Ok(st) = state_ref.try_borrow() {
+                    set_status(&st, &format!("Skipped password fill: page navigated away from {host}"));
+                }
+                return glib::ControlFlow::Break;
+            }
+
+            match mode {
+                PasswordMode::Copy => {
+                    copy_secret_with_auto_clear(win.clipboard(), entry.password);
+                    if let Ok(st) = state_ref.try_borrow() {
+                        set_status(&st, &format!("Copied password for {host} (clears in 30s)"));
+                    }
+                }
+                PasswordMode::User if entry.username.is_empty() => {
+                    if let Ok(st) = state_ref.try_borrow() {
+                        set_status(&st, &format!("No username found for {host}"));
+                    }
+                }
+                PasswordMode::Fill | PasswordMode::User => {
+                    if !js_on {
+                        if let Ok(st) = state_ref.try_borrow() {
+                            set_status(&st, "Password autofill requires JavaScript on this tab");
+                        }
+                        return glib::ControlFlow::Break;
+                    }
+                    let script = passwords::autofill_js(&entry, mode);
+                    let cb_state = Rc::clone(&state_ref);
+                    let cb_host = host.clone();
+                    wv.evaluate_javascript(
+                        &script,
+                        None,
+                        None,
+                        None::<&gio::Cancellable>,
+                        move |res| {
+                            if let Ok(st) = cb_state.try_borrow() {
+                                match res.ok().map(|v| v.to_str().to_string()).as_deref() {
+                                    Some("filled") if mode == PasswordMode::User => {
+                                        set_status(&st, &format!("Filled username for {cb_host}"));
+                                    }
+                                    Some("filled") => {
+                                        set_status(&st, &format!("Filled login for {cb_host}"));
+                                    }
+                                    Some("no_form") => {
+                                        set_status(&st, "No login field found");
+                                    }
+                                    _ => {
+                                        set_status(&st, "Password fill failed");
+                                    }
+                                }
+                            }
+                        },
+                    );
+                }
+                PasswordMode::Generate(_) => {}
+            }
+            glib::ControlFlow::Break
+        }
+    });
+}
+
+fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) {
+    clipboard.set_text(&secret);
+    glib::timeout_add_local_once(Duration::from_secs(30), move || {
+        let cb = clipboard.clone();
+        clipboard.read_text_async(None::<&gio::Cancellable>, move |res| {
+            if let Ok(Some(current)) = res
+                && current.as_str() == secret
+            {
+                cb.set_text("");
+            }
+        });
+    });
 }
 
 fn set_mode(st: &mut BrowserState, mode: Mode) {

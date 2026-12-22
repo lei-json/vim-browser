@@ -1,21 +1,46 @@
 use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::env;
 use std::fs;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::{Instant, UNIX_EPOCH};
 
 use browser_core::{STARTER_FILTERS_JSON, XdgPaths};
 use gtk4::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager};
 
 type FilterReadyListener = Rc<dyn Fn()>;
+type ManifestMap = HashMap<String, (u64, String)>;
+
+const MANIFEST_FILENAME: &str = "manifest.tsv";
+
+enum FilterSource {
+    Static(&'static [u8]),
+    File(PathBuf),
+}
+
+struct FilterSpec {
+    id: String,
+    len: u64,
+    stamp: String,
+    source: FilterSource,
+}
 
 /// Compiles and caches Safari/WebKit content blocker rule lists.
 ///
-/// The built-in starter list is always compiled under `"starter"`. Any
-/// `*.json` file in `paths.filters_dir` is also compiled under `"user-<stem>"`.
+/// The built-in starter list is always managed under `"starter"`. Any
+/// `*.json` file in `paths.filters_dir` is managed under `"user-<stem>"`.
+/// Compiled filter metadata is tracked atomically in `<filter_store_dir>/manifest.tsv`
+/// so warm launches call `store.load(...)` without reading or recompiling unchanged JSON.
 /// Callers must not hold a `RefCell` borrow of `BrowserState` when calling
 /// `apply_to_ucm`, because WebKit may dispatch signals synchronously.
 pub struct FilterManager {
     store: UserContentFilterStore,
+    manifest_path: PathBuf,
+    manifest: RefCell<ManifestMap>,
+    manifest_seq: Cell<u64>,
+    profile: bool,
     compiled: RefCell<Vec<UserContentFilter>>,
     listeners: RefCell<Vec<(u64, FilterReadyListener)>>,
     next_listener_id: Cell<u64>,
@@ -26,46 +51,39 @@ impl FilterManager {
         let _ = fs::create_dir_all(&paths.filter_store_dir);
         let store_path = paths.filter_store_dir.to_string_lossy().into_owned();
         let store = UserContentFilterStore::new(&store_path);
+        let manifest_path = paths.filter_store_dir.join(MANIFEST_FILENAME);
+        let profile = env::var("BROWSER_PROFILE").is_ok_and(|v| v == "1");
+
+        let mut manifest = load_manifest(&manifest_path);
+        let specs = discover_filters(paths);
+        let active_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
+        let prev_len = manifest.len();
+        manifest.retain(|id, _| active_ids.contains(id));
+        if manifest.len() != prev_len {
+            let _ = save_manifest_atomic(&manifest_path, &manifest, 0);
+        }
 
         let manager = Rc::new(Self {
             store,
+            manifest_path,
+            manifest: RefCell::new(manifest),
+            manifest_seq: Cell::new(1),
+            profile,
             compiled: RefCell::new(Vec::new()),
             listeners: RefCell::new(Vec::new()),
             next_listener_id: Cell::new(1),
         });
 
-        let starter_bytes = glib::Bytes::from_static(STARTER_FILTERS_JSON.as_bytes());
-        manager.compile_filter("starter".to_string(), &starter_bytes);
-
-        if let Ok(entries) = fs::read_dir(&paths.filters_dir) {
-            let mut files: Vec<_> = entries
-                .flatten()
-                .map(|entry| entry.path())
-                .filter(|path| {
-                    path.is_file()
-                        && path
-                            .extension()
-                            .and_then(|ext| ext.to_str())
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
-                })
-                .collect();
-            files.sort();
-
-            for path in files {
-                let stem = path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("custom");
-                let id = format!("user-{}", sanitize_filter_id(stem));
-                match fs::read(&path) {
-                    Ok(raw) => {
-                        let bytes = glib::Bytes::from_owned(raw);
-                        manager.compile_filter(id, &bytes);
-                    }
-                    Err(err) => {
-                        eprintln!("failed to read content filter {}: {err}", path.display());
-                    }
-                }
+        for spec in specs {
+            let cache_hit = manager
+                .manifest
+                .borrow()
+                .get(&spec.id)
+                .is_some_and(|(len, stamp)| *len == spec.len && stamp == &spec.stamp);
+            if cache_hit {
+                manager.load_cached_filter(spec);
+            } else {
+                manager.compile_filter_from_source(spec);
             }
         }
 
@@ -83,7 +101,9 @@ impl FilterManager {
     }
 
     pub fn remove_listener(&self, id: u64) {
-        self.listeners.borrow_mut().retain(|(entry_id, _)| *entry_id != id);
+        self.listeners
+            .borrow_mut()
+            .retain(|(entry_id, _)| *entry_id != id);
     }
 
     pub fn apply_to_ucm(&self, ucm: &UserContentManager, enabled: bool) {
@@ -102,23 +122,69 @@ impl FilterManager {
         self.compiled.borrow().len()
     }
 
-    fn compile_filter(self: &Rc<Self>, id: String, bytes: &glib::Bytes) {
+    fn load_cached_filter(self: &Rc<Self>, spec: FilterSpec) {
         let manager = Rc::clone(self);
-        let id_for_cb = id.clone();
+        let id = spec.id.clone();
+        let started = Instant::now();
         self.store
-            .save(&id, bytes, None::<&gio::Cancellable>, move |result| {
+            .load(&id, None::<&gio::Cancellable>, move |result| match result {
+                Ok(filter) => {
+                    if manager.profile {
+                        eprintln!(
+                            "[filters] {} loaded in {}ms",
+                            spec.id,
+                            started.elapsed().as_millis()
+                        );
+                    }
+                    manager.publish_filter(filter);
+                }
+                Err(_) => {
+                    manager.compile_filter_from_source(spec);
+                }
+            });
+    }
+
+    fn compile_filter_from_source(self: &Rc<Self>, spec: FilterSpec) {
+        let bytes = match &spec.source {
+            FilterSource::Static(raw) => glib::Bytes::from_static(raw),
+            FilterSource::File(path) => match fs::read(path) {
+                Ok(raw) => glib::Bytes::from_owned(raw),
+                Err(err) => {
+                    eprintln!("failed to read content filter {}: {err}", path.display());
+                    return;
+                }
+            },
+        };
+
+        let manager = Rc::clone(self);
+        let id = spec.id;
+        let len = spec.len;
+        let stamp = spec.stamp;
+        let id_for_cb = id.clone();
+        let started = Instant::now();
+        self.store
+            .save(&id, &bytes, None::<&gio::Cancellable>, move |result| {
                 match result {
                     Ok(filter) => {
-                        manager.compiled.borrow_mut().push(filter);
-                        let listeners: Vec<_> = manager
-                            .listeners
-                            .borrow()
-                            .iter()
-                            .map(|(_, cb)| Rc::clone(cb))
-                            .collect();
-                        for cb in listeners {
-                            cb();
+                        let seq = manager.manifest_seq.get();
+                        manager.manifest_seq.set(seq + 1);
+                        let snapshot = {
+                            let mut map = manager.manifest.borrow_mut();
+                            map.insert(id_for_cb.clone(), (len, stamp));
+                            map.clone()
+                        };
+                        if let Err(err) = save_manifest_atomic(&manager.manifest_path, &snapshot, seq)
+                        {
+                            eprintln!("failed to update filter manifest: {err}");
                         }
+                        if manager.profile {
+                            eprintln!(
+                                "[filters] {} compiled in {}ms",
+                                id_for_cb,
+                                started.elapsed().as_millis()
+                            );
+                        }
+                        manager.publish_filter(filter);
                     }
                     Err(err) => {
                         eprintln!("failed to compile content filter '{id_for_cb}': {err}");
@@ -126,6 +192,142 @@ impl FilterManager {
                 }
             });
     }
+
+    fn publish_filter(&self, filter: UserContentFilter) {
+        self.compiled.borrow_mut().push(filter);
+        let listeners: Vec<_> = self
+            .listeners
+            .borrow()
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect();
+        for cb in listeners {
+            cb();
+        }
+    }
+}
+
+fn discover_filters(paths: &XdgPaths) -> Vec<FilterSpec> {
+    let starter_bytes = STARTER_FILTERS_JSON.as_bytes();
+    let mut specs = vec![FilterSpec {
+        id: "starter".to_string(),
+        len: starter_bytes.len() as u64,
+        stamp: fnv1a_64_hex(starter_bytes),
+        source: FilterSource::Static(starter_bytes),
+    }];
+
+    if let Ok(entries) = fs::read_dir(&paths.filters_dir) {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            })
+            .collect();
+        files.sort();
+
+        for path in files {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("custom");
+            let id = format!("user-{}", sanitize_filter_id(stem));
+            match fs::metadata(&path) {
+                Ok(meta) => {
+                    let len = meta.len();
+                    let stamp = metadata_mtime_stamp(&meta).unwrap_or_else(|| {
+                        fs::read(&path)
+                            .map(|raw| fnv1a_64_hex(&raw))
+                            .unwrap_or_else(|_| "unknown".to_string())
+                    });
+                    specs.push(FilterSpec {
+                        id,
+                        len,
+                        stamp,
+                        source: FilterSource::File(path),
+                    });
+                }
+                Err(err) => {
+                    eprintln!("failed to stat content filter {}: {err}", path.display());
+                }
+            }
+        }
+    }
+
+    specs
+}
+
+fn metadata_mtime_stamp(meta: &fs::Metadata) -> Option<String> {
+    let modified = meta.modified().ok()?;
+    let dur = modified.duration_since(UNIX_EPOCH).ok()?;
+    Some(format!("{}:{}", dur.as_secs(), dur.subsec_nanos()))
+}
+
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn parse_manifest(raw: &str) -> ManifestMap {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.split('\t');
+        let (Some(id), Some(len_str), Some(stamp), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if id.is_empty() || stamp.is_empty() {
+            continue;
+        }
+        if let Ok(len) = len_str.parse::<u64>() {
+            map.insert(id.to_string(), (len, stamp.to_string()));
+        }
+    }
+    map
+}
+
+fn format_manifest(map: &ManifestMap) -> String {
+    let mut entries: Vec<_> = map.iter().collect();
+    entries.sort_by_key(|(id, _)| *id);
+    let mut out = String::new();
+    for (id, (len, stamp)) in entries {
+        out.push_str(id);
+        out.push('\t');
+        out.push_str(&len.to_string());
+        out.push('\t');
+        out.push_str(stamp);
+        out.push('\n');
+    }
+    out
+}
+
+fn load_manifest(path: &Path) -> ManifestMap {
+    fs::read_to_string(path)
+        .map(|raw| parse_manifest(&raw))
+        .unwrap_or_default()
+}
+
+fn save_manifest_atomic(path: &Path, map: &ManifestMap, seq: u64) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = path.with_extension(format!("tsv.tmp.{}.{seq}", std::process::id()));
+    let content = format_manifest(map);
+    fs::write(&tmp_path, content)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn sanitize_filter_id(raw: &str) -> String {
@@ -143,5 +345,40 @@ fn sanitize_filter_id(raw: &str) -> String {
         "custom".to_string()
     } else {
         sanitized
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_roundtrips_and_skips_malformed_lines() {
+        let raw = "starter\t42\tabcdef0123456789\nbadline\nuser-ads\t1000\t12345:67890\nextra\t1\t2\t3\n";
+        let parsed = parse_manifest(raw);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed.get("starter"),
+            Some(&(42, "abcdef0123456789".to_string()))
+        );
+        assert_eq!(
+            parsed.get("user-ads"),
+            Some(&(1000, "12345:67890".to_string()))
+        );
+        let formatted = format_manifest(&parsed);
+        assert_eq!(
+            formatted,
+            "starter\t42\tabcdef0123456789\nuser-ads\t1000\t12345:67890\n"
+        );
+    }
+
+    #[test]
+    fn fnv1a_hash_is_deterministic_and_sensitive() {
+        let a = fnv1a_64_hex(b"hello");
+        let b = fnv1a_64_hex(b"hello");
+        let c = fnv1a_64_hex(b"world");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+        assert_eq!(a.len(), 16);
     }
 }
