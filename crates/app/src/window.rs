@@ -1,0 +1,2220 @@
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::fs;
+use std::rc::Rc;
+
+use browser_core::{
+    BindingInfo, BrowserRuntime, ContainerId, HistoryStore, HostEffect, Key, KeyHandleResult, Mode,
+    PermAction, PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg,
+    host_from_url, resolve_input, sanitize_navigation_url,
+};
+use gtk4::glib::Propagation;
+use gtk4::prelude::*;
+use gtk4::{
+    Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerKey,
+    Label, Orientation, PropagationPhase, ScrolledWindow, Stack, TextView, gio,
+};
+use webkit6::prelude::*;
+use webkit6::{
+    ClipboardPermissionRequest, DeviceInfoPermissionRequest, FindOptions,
+    GeolocationPermissionRequest, LoadEvent, NavigationPolicyDecision, NavigationType,
+    NetworkSession, NotificationPermissionRequest, PermissionRequest,
+    PointerLockPermissionRequest, PolicyDecisionType, PrintOperation, UserContentManager,
+    UserMediaPermissionRequest, WebView,
+};
+
+use crate::blocking::FilterManager;
+use crate::downloads::DownloadTracker;
+use crate::hints;
+use crate::keys::gdk_to_key_chord;
+use crate::picker::{Picker, PickerTarget};
+
+const ZOOM_STEP: f64 = 0.1;
+const MIN_ZOOM: f64 = 0.25;
+const MAX_ZOOM: f64 = 5.0;
+const PICKER_HISTORY_LIMIT: usize = 500;
+const MAX_FIND_MATCHES: u32 = 1000;
+
+struct Tab {
+    id: u64,
+    container: ContainerId,
+    private: bool,
+    web_view: WebView,
+    ucm: UserContentManager,
+    title: String,
+    url: String,
+}
+
+struct BrowserState {
+    app: Application,
+    window: ApplicationWindow,
+    runtime: Rc<BrowserRuntime>,
+    history: Rc<HistoryStore>,
+    filters: Rc<FilterManager>,
+    filter_listener_id: u64,
+    downloads: Rc<DownloadTracker>,
+    download_listener_id: u64,
+    picker: Rc<Picker>,
+    mode_label: Label,
+    container_label: Label,
+    tab_strip: GtkBox,
+    address_entry: Entry,
+    stack: Stack,
+    status_label: Label,
+    command_bar: GtkBox,
+    command_entry: Entry,
+    find_bar: GtkBox,
+    find_entry: Entry,
+    find_count_label: Label,
+    sessions: HashMap<ContainerId, NetworkSession>,
+    ephemeral_session: Option<NetworkSession>,
+    tabs: Vec<Tab>,
+    closed_tabs: Vec<(String, ContainerId)>,
+    active_index: usize,
+    active_container: ContainerId,
+    window_private: bool,
+    mode: Mode,
+    next_tab_id: u64,
+    find_query: String,
+    hint_input: String,
+    last_block_enabled: bool,
+    restoring_session: bool,
+    last_blocked_permission: Option<(String, PermissionKind)>,
+    inspector_open: HashMap<u64, bool>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn open_window(
+    app: &Application,
+    runtime: Rc<BrowserRuntime>,
+    history: Rc<HistoryStore>,
+    filters: Rc<FilterManager>,
+    downloads: Rc<DownloadTracker>,
+    initial_container: ContainerId,
+    private: bool,
+    initial_url: Option<String>,
+    initial_tabs: Option<Vec<SessionTab>>,
+) {
+    let window = ApplicationWindow::builder()
+        .application(app)
+        .title(if private {
+            "Browser (Private)"
+        } else {
+            "Browser"
+        })
+        .default_width(1280)
+        .default_height(800)
+        .build();
+
+    let root = GtkBox::new(Orientation::Vertical, 0);
+
+    // Compact top chrome bar: mode pill, container badge, tab strip, address bar.
+    let top_bar = GtkBox::new(Orientation::Horizontal, 6);
+    top_bar.set_margin_start(6);
+    top_bar.set_margin_end(6);
+    top_bar.set_margin_top(4);
+    top_bar.set_margin_bottom(4);
+
+    let mode_label = Label::new(Some(Mode::Normal.short_label()));
+    mode_label.set_width_chars(2);
+    mode_label.set_halign(Align::Center);
+
+    let container_label = Label::new(Some(if private {
+        "private"
+    } else {
+        initial_container.as_str()
+    }));
+    container_label.set_margin_end(4);
+
+    let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
+    let tab_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .hexpand(true)
+        .child(&tab_strip)
+        .build();
+
+    let address_entry = Entry::builder()
+        .placeholder_text("Enter URL or search")
+        .hexpand(true)
+        .build();
+
+    top_bar.append(&mode_label);
+    top_bar.append(&container_label);
+    top_bar.append(&tab_scroll);
+    top_bar.append(&address_entry);
+
+    let stack = Stack::new();
+    stack.set_vexpand(true);
+    stack.set_hexpand(true);
+
+    // Compact bottom bar: revealable command and find bars plus status line.
+    let bottom_bar = GtkBox::new(Orientation::Vertical, 2);
+    bottom_bar.set_margin_start(6);
+    bottom_bar.set_margin_end(6);
+    bottom_bar.set_margin_top(2);
+    bottom_bar.set_margin_bottom(4);
+
+    let command_bar = GtkBox::new(Orientation::Horizontal, 4);
+    let command_prefix = Label::new(Some(":"));
+    let command_entry = Entry::builder().hexpand(true).build();
+    command_bar.append(&command_prefix);
+    command_bar.append(&command_entry);
+    command_bar.set_visible(false);
+
+    let find_bar = GtkBox::new(Orientation::Horizontal, 4);
+    let find_prefix = Label::new(Some("/"));
+    let find_entry = Entry::builder()
+        .placeholder_text("Find in page")
+        .hexpand(true)
+        .build();
+    let find_count_label = Label::new(None);
+    find_count_label.add_css_class("dim-label");
+    find_count_label.set_margin_start(4);
+    find_count_label.set_margin_end(4);
+    find_bar.append(&find_prefix);
+    find_bar.append(&find_entry);
+    find_bar.append(&find_count_label);
+    find_bar.set_visible(false);
+
+    let status_label = Label::new(Some("Ready"));
+    status_label.set_halign(Align::Start);
+    status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+    bottom_bar.append(&command_bar);
+    bottom_bar.append(&find_bar);
+    bottom_bar.append(&status_label);
+
+    let picker = Picker::new();
+
+    root.append(&top_bar);
+    root.append(&stack);
+    root.append(&picker.container);
+    root.append(&bottom_bar);
+    window.set_child(Some(&root));
+
+    let last_block_enabled = runtime.options().block_enabled;
+    let state = Rc::new(RefCell::new(BrowserState {
+        app: app.clone(),
+        window: window.clone(),
+        runtime,
+        history,
+        filters: Rc::clone(&filters),
+        filter_listener_id: 0,
+        downloads: Rc::clone(&downloads),
+        download_listener_id: 0,
+        picker: Rc::clone(&picker),
+        mode_label,
+        container_label,
+        tab_strip,
+        address_entry: address_entry.clone(),
+        stack,
+        status_label,
+        command_bar,
+        command_entry: command_entry.clone(),
+        find_bar,
+        find_entry: find_entry.clone(),
+        find_count_label,
+        sessions: HashMap::new(),
+        ephemeral_session: None,
+        tabs: Vec::new(),
+        closed_tabs: Vec::new(),
+        active_index: 0,
+        active_container: initial_container,
+        window_private: private,
+        mode: Mode::Normal,
+        next_tab_id: 1,
+        find_query: String::new(),
+        hint_input: String::new(),
+        last_block_enabled,
+        restoring_session: false,
+        last_blocked_permission: None,
+        inspector_open: HashMap::new(),
+    }));
+
+    // Re-apply compiled content filters to open tabs as soon as compilation finishes.
+    {
+        let weak_state = Rc::downgrade(&state);
+        let listener_id = filters.add_listener(move || {
+            if let Some(state_rc) = weak_state.upgrade() {
+                sync_all_shields(&state_rc);
+            }
+        });
+        state.borrow_mut().filter_listener_id = listener_id;
+    }
+
+    // Surface download progress, completion, and failures in the status line.
+    {
+        let weak_state = Rc::downgrade(&state);
+        let listener_id = downloads.add_listener(move |msg| {
+            if let Some(state_rc) = weak_state.upgrade()
+                && let Ok(st) = state_rc.try_borrow()
+            {
+                set_status(&st, msg);
+            }
+        });
+        state.borrow_mut().download_listener_id = listener_id;
+    }
+
+    // Persist session and detach listeners when the window closes.
+    {
+        let state = Rc::clone(&state);
+        window.connect_close_request(move |_| {
+            persist_session(&state);
+            let (filters, filter_id, downloads, download_id) = {
+                let st = state.borrow();
+                (
+                    Rc::clone(&st.filters),
+                    st.filter_listener_id,
+                    Rc::clone(&st.downloads),
+                    st.download_listener_id,
+                )
+            };
+            filters.remove_listener(filter_id);
+            downloads.remove_listener(download_id);
+            Propagation::Proceed
+        });
+    }
+
+    // Inline fuzzy picker live filtering and row activation.
+    {
+        let picker_ref = Rc::clone(&picker);
+        picker.entry.connect_changed(move |_| {
+            if picker_ref.is_visible() {
+                picker_ref.refresh();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        picker.list_box.connect_row_activated(move |_, _| {
+            activate_picker(&state, false);
+        });
+    }
+
+    // Address bar submit.
+    {
+        let state = Rc::clone(&state);
+        address_entry.connect_activate(move |entry| {
+            let raw = entry.text().to_string();
+            let (target, wv) = {
+                let mut st = state.borrow_mut();
+                let opts = st.runtime.options();
+                let resolved = resolve_input(&raw, &opts.search_url_template);
+                let target =
+                    sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only);
+                set_mode(&mut st, Mode::Normal);
+                let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                (target, wv)
+            };
+            if let Some(wv) = wv {
+                wv.load_uri(&target);
+                wv.grab_focus();
+            }
+        });
+    }
+
+    // Command bar submit.
+    {
+        let state = Rc::clone(&state);
+        command_entry.connect_activate(move |entry| {
+            let line = entry.text().to_string();
+            entry.set_text("");
+            let (rt, wv) = {
+                let mut st = state.borrow_mut();
+                st.command_bar.set_visible(false);
+                set_mode(&mut st, Mode::Normal);
+                let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                (Rc::clone(&st.runtime), wv)
+            };
+            if let Some(wv) = wv {
+                wv.grab_focus();
+            }
+            let (res, effects) = rt.run_command(&line);
+            if let Err(err) = res {
+                set_status(&state.borrow(), &err);
+            }
+            drain_effects(&state, effects);
+        });
+    }
+
+    // Find bar live update and submit.
+    {
+        let state = Rc::clone(&state);
+        find_entry.connect_changed(move |entry| {
+            let query = entry.text().to_string();
+            let fc = {
+                let mut st = state.borrow_mut();
+                st.find_query = query.clone();
+                if query.is_empty() {
+                    st.find_count_label.set_text("");
+                }
+                st.tabs
+                    .get(st.active_index)
+                    .and_then(|tab| tab.web_view.find_controller())
+            };
+            if let Some(fc) = fc {
+                if query.is_empty() {
+                    fc.search_finish();
+                } else {
+                    let flags = FindOptions::CASE_INSENSITIVE.bits();
+                    fc.search(&query, flags, MAX_FIND_MATCHES);
+                    fc.count_matches(&query, flags, MAX_FIND_MATCHES);
+                }
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        find_entry.connect_activate(move |_| {
+            let (fc, has_query, wv) = {
+                let mut st = state.borrow_mut();
+                let wv = st.tabs.get(st.active_index).map(|tab| tab.web_view.clone());
+                let fc = wv.as_ref().and_then(WebViewExt::find_controller);
+                let has_query = !st.find_query.is_empty();
+                st.find_bar.set_visible(false);
+                set_mode(&mut st, Mode::Normal);
+                (fc, has_query, wv)
+            };
+            if let Some(fc) = fc
+                && has_query
+            {
+                fc.search_next();
+            }
+            if let Some(wv) = wv {
+                wv.grab_focus();
+            }
+        });
+    }
+
+    // Window-level key routing in capture phase.
+    let key_controller = EventControllerKey::new();
+    key_controller.set_propagation_phase(PropagationPhase::Capture);
+    {
+        let state = Rc::clone(&state);
+        key_controller.connect_key_pressed(move |_, keyval, _, modifiers| {
+            let Some(chord) = gdk_to_key_chord(keyval, modifiers) else {
+                return Propagation::Proceed;
+            };
+
+            let (picker_open, entry_focused, mode, rt) = {
+                let st = state.borrow();
+                let picker_open = st.picker.is_visible();
+                let focused = st.command_entry.has_focus()
+                    || st.find_entry.has_focus()
+                    || st.address_entry.has_focus();
+                (picker_open, focused, st.mode, Rc::clone(&st.runtime))
+            };
+
+            if picker_open {
+                if chord.mods.is_empty() && chord.key == Key::Escape {
+                    let (picker, wv) = {
+                        let mut st = state.borrow_mut();
+                        set_mode(&mut st, Mode::Normal);
+                        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                        (Rc::clone(&st.picker), wv)
+                    };
+                    picker.close();
+                    if let Some(wv) = wv {
+                        wv.grab_focus();
+                    }
+                    return Propagation::Stop;
+                }
+                if (chord.mods.is_empty() && chord.key == Key::Down)
+                    || (chord.mods.ctrl
+                        && !chord.mods.alt
+                        && !chord.mods.shift
+                        && chord.key == Key::Char('n'))
+                {
+                    let picker = Rc::clone(&state.borrow().picker);
+                    picker.move_selection(1);
+                    return Propagation::Stop;
+                }
+                if (chord.mods.is_empty() && chord.key == Key::Up)
+                    || (chord.mods.ctrl
+                        && !chord.mods.alt
+                        && !chord.mods.shift
+                        && chord.key == Key::Char('p'))
+                {
+                    let picker = Rc::clone(&state.borrow().picker);
+                    picker.move_selection(-1);
+                    return Propagation::Stop;
+                }
+                if chord.key == Key::Return && !chord.mods.alt && !chord.mods.super_key {
+                    let new_tab = chord.mods.ctrl || chord.mods.shift;
+                    activate_picker(&state, new_tab);
+                    return Propagation::Stop;
+                }
+                return Propagation::Proceed;
+            }
+
+            if entry_focused {
+                if chord.mods.is_empty() && chord.key == Key::Escape {
+                    let (fc, wv) = {
+                        let mut st = state.borrow_mut();
+                        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                        let fc = if st.find_entry.has_focus() {
+                            st.find_count_label.set_text("");
+                            wv.as_ref().and_then(WebViewExt::find_controller)
+                        } else {
+                            None
+                        };
+                        st.command_bar.set_visible(false);
+                        st.find_bar.set_visible(false);
+                        if st.address_entry.has_focus() {
+                            let current_url = st
+                                .tabs
+                                .get(st.active_index)
+                                .map(|t| t.url.clone())
+                                .unwrap_or_default();
+                            st.address_entry.set_text(&current_url);
+                        }
+                        set_mode(&mut st, Mode::Normal);
+                        (fc, wv)
+                    };
+                    if let Some(fc) = fc {
+                        fc.search_finish();
+                    }
+                    if let Some(wv) = wv {
+                        wv.grab_focus();
+                    }
+                    return Propagation::Stop;
+                }
+                return Propagation::Proceed;
+            }
+
+            if mode == Mode::Hint {
+                if chord.mods.is_empty() && chord.key == Key::Escape {
+                    cancel_hints_if_active(&state);
+                    set_status(&state.borrow(), "Ready");
+                    return Propagation::Stop;
+                }
+                if chord.mods.is_empty() && chord.key == Key::Backspace {
+                    let target = {
+                        let mut st = state.borrow_mut();
+                        st.hint_input.pop();
+                        let prefix = st.hint_input.clone();
+                        set_status(&st, &format!("Hint: {prefix}"));
+                        st.tabs
+                            .get(st.active_index)
+                            .map(|t| (t.id, t.web_view.clone(), prefix))
+                    };
+                    if let Some((tab_id, wv, prefix)) = target {
+                        let script = hints::filter_hints_js(&prefix);
+                        let state_ref = Rc::clone(&state);
+                        wv.evaluate_javascript(
+                            &script,
+                            None,
+                            None,
+                            None::<&gio::Cancellable>,
+                            move |res| {
+                                let outcome = res.ok().map(|val| val.to_str().to_string());
+                                handle_hint_filter_result(&state_ref, tab_id, outcome.as_deref());
+                            },
+                        );
+                    }
+                    return Propagation::Stop;
+                }
+                if !chord.mods.ctrl
+                    && !chord.mods.alt
+                    && !chord.mods.super_key
+                    && let Key::Char(ch) = chord.key
+                    && ch.is_ascii_alphabetic()
+                {
+                    let target = {
+                        let mut st = state.borrow_mut();
+                        st.hint_input.push(ch.to_ascii_lowercase());
+                        let prefix = st.hint_input.clone();
+                        st.tabs
+                            .get(st.active_index)
+                            .map(|t| (t.id, t.web_view.clone(), prefix))
+                    };
+                    if let Some((tab_id, wv, prefix)) = target {
+                        let script = hints::filter_hints_js(&prefix);
+                        let state_ref = Rc::clone(&state);
+                        wv.evaluate_javascript(
+                            &script,
+                            None,
+                            None,
+                            None::<&gio::Cancellable>,
+                            move |res| {
+                                let outcome = res.ok().map(|val| val.to_str().to_string());
+                                handle_hint_filter_result(&state_ref, tab_id, outcome.as_deref());
+                            },
+                        );
+                    }
+                    return Propagation::Stop;
+                }
+                return Propagation::Stop;
+            }
+
+            if mode == Mode::Passthrough {
+                if chord.mods.is_empty() && chord.key == Key::Escape {
+                    let mut st = state.borrow_mut();
+                    set_mode(&mut st, Mode::Normal);
+                    return Propagation::Stop;
+                }
+                return Propagation::Proceed;
+            }
+
+            let (result, effects) = rt.handle_key(mode, chord);
+            match result {
+                KeyHandleResult::Unmatched => Propagation::Proceed,
+                KeyHandleResult::Pending | KeyHandleResult::Consumed => Propagation::Stop,
+                KeyHandleResult::Matched => {
+                    drain_effects(&state, effects);
+                    Propagation::Stop
+                }
+            }
+        });
+    }
+    window.add_controller(key_controller);
+
+    // Restore saved session tabs if provided; otherwise open one initial tab.
+    if let Some(saved_tabs) = initial_tabs.filter(|tabs| !tabs.is_empty()) {
+        let active_restore = saved_tabs.iter().position(|t| t.active).unwrap_or(0);
+        state.borrow_mut().restoring_session = true;
+        for tab in saved_tabs {
+            let url = if tab.url.trim().is_empty() {
+                None
+            } else {
+                Some(tab.url)
+            };
+            add_tab(&state, url, Some(tab.container), private);
+        }
+        {
+            let mut st = state.borrow_mut();
+            st.restoring_session = false;
+            if active_restore < st.tabs.len() {
+                st.active_index = active_restore;
+            }
+            rebuild_tab_strip(&state, &st);
+            sync_active_tab_ui(&st);
+        }
+        focus_active_webview(&state);
+    } else {
+        let start_url = initial_url.unwrap_or_else(|| state.borrow().runtime.options().home_url);
+        add_tab(&state, Some(start_url), None, private);
+    }
+    window.present();
+}
+
+fn session_for(
+    st: &mut BrowserState,
+    container: &ContainerId,
+    private: bool,
+) -> (NetworkSession, bool) {
+    if private {
+        if let Some(existing) = st.ephemeral_session.as_ref() {
+            return (existing.clone(), false);
+        }
+        let session = NetworkSession::new_ephemeral();
+        st.ephemeral_session = Some(session.clone());
+        return (session, true);
+    }
+    if let Some(existing) = st.sessions.get(container) {
+        return (existing.clone(), false);
+    }
+    let dirs = st.runtime.paths().container_dirs(container);
+    let _ = fs::create_dir_all(&dirs.data_dir);
+    let _ = fs::create_dir_all(&dirs.cache_dir);
+    let data = dirs.data_dir.to_string_lossy().into_owned();
+    let cache = dirs.cache_dir.to_string_lossy().into_owned();
+    let session = NetworkSession::new(Some(&data), Some(&cache));
+    st.sessions.insert(container.clone(), session.clone());
+    (session, true)
+}
+
+fn add_tab(
+    state: &Rc<RefCell<BrowserState>>,
+    url: Option<String>,
+    container: Option<ContainerId>,
+    private: bool,
+) {
+    let (
+        tab_id,
+        web_view,
+        ucm,
+        filters,
+        downloads,
+        session,
+        is_new_session,
+        shield_enabled,
+        target_url,
+        new_index,
+    ) = {
+        let mut st = state.borrow_mut();
+        let tab_id = st.next_tab_id;
+        st.next_tab_id += 1;
+        let tab_private = private || st.window_private;
+        let cid = container.unwrap_or_else(|| st.active_container.clone());
+        let (session, is_new_session) = session_for(&mut st, &cid, tab_private);
+        let opts = st.runtime.options();
+        let ucm = UserContentManager::new();
+        let web_view = WebView::builder()
+            .network_session(&session)
+            .user_content_manager(&ucm)
+            .build();
+        if let Some(settings) = WebViewExt::settings(&web_view) {
+            settings.set_enable_javascript(opts.js_enabled);
+            settings.set_media_playback_requires_user_gesture(!opts.autoplay);
+        }
+
+        let raw_target = url.unwrap_or_else(|| opts.home_url.clone());
+        let target_url = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
+        let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
+        let filters = Rc::clone(&st.filters);
+        let downloads = Rc::clone(&st.downloads);
+        let stack_name = format!("tab-{tab_id}");
+        st.stack.add_named(&web_view, Some(&stack_name));
+        st.tabs.push(Tab {
+            id: tab_id,
+            container: cid,
+            private: tab_private,
+            web_view: web_view.clone(),
+            ucm: ucm.clone(),
+            title: "New Tab".to_string(),
+            url: target_url.clone(),
+        });
+        let idx = st.tabs.len() - 1;
+        st.active_index = idx;
+        rebuild_tab_strip(state, &st);
+        sync_active_tab_ui(&st);
+        (
+            tab_id,
+            web_view,
+            ucm,
+            filters,
+            downloads,
+            session,
+            is_new_session,
+            shield_enabled,
+            target_url,
+            idx,
+        )
+    };
+
+    if is_new_session {
+        downloads.hook_session(&session);
+    }
+    filters.apply_to_ucm(&ucm, shield_enabled);
+    wire_tab_signals(state, tab_id, &web_view);
+    web_view.load_uri(&target_url);
+    let stack = state.borrow().stack.clone();
+    stack.set_visible_child_name(&format!("tab-{tab_id}"));
+    let _ = new_index;
+    focus_active_webview(state);
+    persist_session(state);
+}
+
+fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &WebView) {
+    {
+        let state = Rc::clone(state);
+        web_view.connect_uri_notify(move |wv| {
+            let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+            let shield_target = {
+                let mut st = state.borrow_mut();
+                let mut ucm = None;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.url = uri.clone();
+                    ucm = Some(tab.ucm.clone());
+                }
+                if is_active_tab(&st, tab_id) {
+                    st.address_entry.set_text(&uri);
+                    sync_runtime_tab(&st);
+                }
+                ucm.map(|manager| {
+                    let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
+                    (Rc::clone(&st.filters), manager, enabled)
+                })
+            };
+            if let Some((filters, ucm, enabled)) = shield_target {
+                filters.apply_to_ucm(&ucm, enabled);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_title_notify(move |wv| {
+            let title = wv
+                .title()
+                .map(|t| t.to_string())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "New Tab".to_string());
+            let st_ref = Rc::clone(&state);
+            let mut st = state.borrow_mut();
+            if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                tab.title = title;
+            }
+            rebuild_tab_strip(&st_ref, &st);
+            if is_active_tab(&st, tab_id) {
+                sync_runtime_tab(&st);
+            }
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_load_changed(move |wv, event| {
+            if event == LoadEvent::Started {
+                let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+                let (should_cancel_hints, shield_target) = {
+                    let mut st = state.borrow_mut();
+                    let cancel_hints = st.mode == Mode::Hint && is_active_tab(&st, tab_id);
+                    let ucm = st.tabs.iter_mut().find(|t| t.id == tab_id).map(|tab| {
+                        if !uri.is_empty() {
+                            tab.url = uri.clone();
+                        }
+                        tab.ucm.clone()
+                    });
+                    let shield = ucm.map(|manager| {
+                        let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
+                        (Rc::clone(&st.filters), manager, enabled)
+                    });
+                    (cancel_hints, shield)
+                };
+                if should_cancel_hints {
+                    cancel_hints_if_active(&state);
+                }
+                if let Some((filters, ucm, enabled)) = shield_target {
+                    filters.apply_to_ucm(&ucm, enabled);
+                }
+                return;
+            }
+            if event != LoadEvent::Finished {
+                return;
+            }
+            let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+            let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
+            let (rt, history, private) = {
+                let mut st = state.borrow_mut();
+                let mut is_priv = st.window_private;
+                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.url = uri.clone();
+                    if !title.is_empty() {
+                        tab.title = title.clone();
+                    }
+                    is_priv = tab.private;
+                }
+                if is_active_tab(&st, tab_id) {
+                    sync_runtime_tab(&st);
+                }
+                (Rc::clone(&st.runtime), Rc::clone(&st.history), is_priv)
+            };
+            if !private && !uri.is_empty() && uri != "about:blank" {
+                let _ = history.record_visit(&uri, &title);
+            }
+            persist_session(&state);
+            let effects = rt.fire_autocmd("page_load", &uri, Some(tab_id));
+            drain_effects(&state, effects);
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_create(move |parent_wv, nav_action| {
+            let initial_uri = nav_action
+                .request()
+                .and_then(|req| req.uri())
+                .map(|uri| uri.to_string())
+                .unwrap_or_default();
+            let ucm = UserContentManager::new();
+            let new_wv = WebView::builder()
+                .related_view(parent_wv)
+                .user_content_manager(&ucm)
+                .build();
+
+            let registered = {
+                let Ok(mut st) = state.try_borrow_mut() else {
+                    return None;
+                };
+                let (container, private) = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| (t.container.clone(), t.private))
+                    .unwrap_or_else(|| (st.active_container.clone(), st.window_private));
+                let new_tab_id = st.next_tab_id;
+                st.next_tab_id += 1;
+                let opts = st.runtime.options();
+                let shield_enabled =
+                    shield_enabled_for_url(&st.runtime, &st.history, &initial_uri);
+                let filters = Rc::clone(&st.filters);
+                let stack = st.stack.clone();
+                st.tabs.push(Tab {
+                    id: new_tab_id,
+                    container: container.clone(),
+                    private,
+                    web_view: new_wv.clone(),
+                    ucm: ucm.clone(),
+                    title: "New Tab".to_string(),
+                    url: initial_uri.clone(),
+                });
+                st.active_index = st.tabs.len() - 1;
+                rebuild_tab_strip(&state, &st);
+                st.address_entry.set_text(&initial_uri);
+                if !st.window_private {
+                    st.container_label.set_text(container.as_str());
+                }
+                sync_runtime_tab(&st);
+                (new_tab_id, opts, filters, shield_enabled, stack)
+            };
+
+            let (new_tab_id, opts, filters, shield_enabled, stack) = registered;
+            if let Some(settings) = WebViewExt::settings(&new_wv) {
+                settings.set_enable_javascript(opts.js_enabled);
+                settings.set_media_playback_requires_user_gesture(!opts.autoplay);
+            }
+            filters.apply_to_ucm(&ucm, shield_enabled);
+            wire_tab_signals(&state, new_tab_id, &new_wv);
+            let stack_name = format!("tab-{new_tab_id}");
+            stack.add_named(&new_wv, Some(&stack_name));
+            stack.set_visible_child_name(&stack_name);
+            new_wv.grab_focus();
+            persist_session(&state);
+            Some(new_wv.upcast())
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_close(move |_| {
+            close_tab_by_id(&state, tab_id);
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_permission_request(move |wv, req| {
+            let Some(kind) = classify_permission_request(req) else {
+                req.deny();
+                return true;
+            };
+            let host = wv.uri().and_then(|uri| host_from_url(&uri));
+            let history = state.try_borrow().ok().map(|st| Rc::clone(&st.history));
+            if let (Some(host), Some(history)) = (host.as_deref(), history.as_ref())
+                && history
+                    .is_permission_allowed(host, kind.as_str())
+                    .unwrap_or(false)
+            {
+                req.allow();
+                return true;
+            }
+            req.deny();
+            if let Ok(mut st) = state.try_borrow_mut() {
+                if let Some(host) = host {
+                    st.last_blocked_permission = Some((host.clone(), kind));
+                    set_status(&st, &format!("Blocked {kind} from {host} (:perm allow)"));
+                } else {
+                    set_status(&st, &format!("Blocked {kind}"));
+                }
+            }
+            true
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_decide_policy(move |wv, decision, decision_type| {
+            if decision_type != PolicyDecisionType::NavigationAction {
+                return false;
+            }
+            let Ok(nav_decision) = decision.clone().downcast::<NavigationPolicyDecision>() else {
+                return false;
+            };
+            let Some(action) = nav_decision.navigation_action() else {
+                return false;
+            };
+            if action.is_redirect() || action.frame_name().is_some() {
+                return false;
+            }
+            let intercept = match action.navigation_type() {
+                NavigationType::LinkClicked => true,
+                NavigationType::Other => action.is_user_gesture(),
+                NavigationType::FormSubmitted
+                | NavigationType::FormResubmitted
+                | NavigationType::Reload
+                | NavigationType::BackForward => false,
+                _ => false,
+            };
+            if !intercept {
+                return false;
+            }
+            let Some(uri) = action.request().and_then(|req| req.uri()) else {
+                return false;
+            };
+            let uri_str = uri.to_string();
+            let Some(rt) = state.try_borrow().ok().map(|st| Rc::clone(&st.runtime)) else {
+                return false;
+            };
+            let sanitized = sanitize_for_runtime(&rt, &uri_str);
+            if sanitized == uri_str {
+                return false;
+            }
+            decision.ignore();
+            wv.load_uri(&sanitized);
+            true
+        });
+    }
+    if let Some(fc) = web_view.find_controller() {
+        {
+            let state = Rc::clone(state);
+            fc.connect_counted_matches(move |_, count| {
+                if let Ok(st) = state.try_borrow()
+                    && is_active_tab(&st, tab_id)
+                {
+                    let text = if count >= MAX_FIND_MATCHES {
+                        format!(">{MAX_FIND_MATCHES}")
+                    } else if count == 1 {
+                        "1 match".to_string()
+                    } else {
+                        format!("{count} matches")
+                    };
+                    st.find_count_label.set_text(&text);
+                }
+            });
+        }
+        {
+            let state = Rc::clone(state);
+            fc.connect_failed_to_find_text(move |_| {
+                if let Ok(st) = state.try_borrow()
+                    && is_active_tab(&st, tab_id)
+                {
+                    st.find_count_label.set_text("0 matches");
+                }
+            });
+        }
+    }
+}
+
+fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
+    for effect in effects {
+        match effect {
+            HostEffect::NewTab {
+                url,
+                container,
+                private,
+            } => add_tab(state, url, container, private),
+            HostEffect::CloseTab => close_active_tab(state),
+            HostEffect::ReopenClosedTab => {
+                let popped = state.borrow_mut().closed_tabs.pop();
+                if let Some((url, container)) = popped {
+                    add_tab(state, Some(url), Some(container), false);
+                } else {
+                    set_status(&state.borrow(), "No closed tabs to reopen");
+                }
+            }
+            HostEffect::NextTab => {
+                cancel_hints_if_active(state);
+                {
+                    let mut st = state.borrow_mut();
+                    if !st.tabs.is_empty() {
+                        st.active_index = (st.active_index + 1) % st.tabs.len();
+                        rebuild_tab_strip(state, &st);
+                        sync_active_tab_ui(&st);
+                    }
+                }
+                focus_active_webview(state);
+                persist_session(state);
+            }
+            HostEffect::PrevTab => {
+                cancel_hints_if_active(state);
+                {
+                    let mut st = state.borrow_mut();
+                    if !st.tabs.is_empty() {
+                        let len = st.tabs.len();
+                        st.active_index = (st.active_index + len - 1) % len;
+                        rebuild_tab_strip(state, &st);
+                        sync_active_tab_ui(&st);
+                    }
+                }
+                focus_active_webview(state);
+                persist_session(state);
+            }
+            HostEffect::GotoTab(n) => {
+                cancel_hints_if_active(state);
+                {
+                    let mut st = state.borrow_mut();
+                    let idx = usize::from(n.saturating_sub(1));
+                    if idx < st.tabs.len() {
+                        st.active_index = idx;
+                        rebuild_tab_strip(state, &st);
+                        sync_active_tab_ui(&st);
+                    }
+                }
+                focus_active_webview(state);
+                persist_session(state);
+            }
+            HostEffect::GotoLastTab => {
+                cancel_hints_if_active(state);
+                {
+                    let mut st = state.borrow_mut();
+                    if !st.tabs.is_empty() {
+                        st.active_index = st.tabs.len() - 1;
+                        rebuild_tab_strip(state, &st);
+                        sync_active_tab_ui(&st);
+                    }
+                }
+                focus_active_webview(state);
+                persist_session(state);
+            }
+            HostEffect::MoveTabLeft => {
+                {
+                    let mut st = state.borrow_mut();
+                    if st.active_index > 0 {
+                        let i = st.active_index;
+                        st.tabs.swap(i, i - 1);
+                        st.active_index = i - 1;
+                        rebuild_tab_strip(state, &st);
+                    }
+                }
+                persist_session(state);
+            }
+            HostEffect::MoveTabRight => {
+                {
+                    let mut st = state.borrow_mut();
+                    if st.active_index + 1 < st.tabs.len() {
+                        let i = st.active_index;
+                        st.tabs.swap(i, i + 1);
+                        st.active_index = i + 1;
+                        rebuild_tab_strip(state, &st);
+                    }
+                }
+                persist_session(state);
+            }
+            HostEffect::NewWindow => {
+                let (app, rt, hist, filters, downloads, cid) = {
+                    let st = state.borrow();
+                    (
+                        st.app.clone(),
+                        Rc::clone(&st.runtime),
+                        Rc::clone(&st.history),
+                        Rc::clone(&st.filters),
+                        Rc::clone(&st.downloads),
+                        st.active_container.clone(),
+                    )
+                };
+                open_window(&app, rt, hist, filters, downloads, cid, false, None, None);
+            }
+            HostEffect::NewPrivateWindow => {
+                let (app, rt, hist, filters, downloads, cid) = {
+                    let st = state.borrow();
+                    (
+                        st.app.clone(),
+                        Rc::clone(&st.runtime),
+                        Rc::clone(&st.history),
+                        Rc::clone(&st.filters),
+                        Rc::clone(&st.downloads),
+                        st.active_container.clone(),
+                    )
+                };
+                open_window(&app, rt, hist, filters, downloads, cid, true, None, None);
+            }
+            HostEffect::CloseWindow => {
+                persist_session(state);
+                let win = state.borrow().window.clone();
+                win.close();
+            }
+            HostEffect::Quit => {
+                persist_session(state);
+                let app = state.borrow().app.clone();
+                app.quit();
+            }
+            HostEffect::Back => {
+                if let Some(wv) = active_webview(state) {
+                    wv.go_back();
+                }
+            }
+            HostEffect::Forward => {
+                if let Some(wv) = active_webview(state) {
+                    wv.go_forward();
+                }
+            }
+            HostEffect::Reload => {
+                if let Some(wv) = active_webview(state) {
+                    wv.reload();
+                }
+            }
+            HostEffect::HardReload => {
+                if let Some(wv) = active_webview(state) {
+                    wv.reload_bypass_cache();
+                }
+            }
+            HostEffect::Stop => {
+                if let Some(wv) = active_webview(state) {
+                    wv.stop_loading();
+                }
+            }
+            HostEffect::GoHome => {
+                let (home, wv) = {
+                    let st = state.borrow();
+                    let opts = st.runtime.options();
+                    let target = sanitize_navigation_url(
+                        &opts.home_url,
+                        opts.strip_tracking,
+                        opts.https_only,
+                    );
+                    (
+                        target,
+                        st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                    )
+                };
+                if let Some(wv) = wv {
+                    wv.load_uri(&home);
+                }
+            }
+            HostEffect::OpenUrl(url) => {
+                let (target, wv) = {
+                    let st = state.borrow();
+                    (
+                        sanitize_for_runtime(&st.runtime, &url),
+                        st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                    )
+                };
+                if let Some(wv) = wv {
+                    wv.load_uri(&target);
+                }
+            }
+            HostEffect::YankUrl => {
+                let (win, url) = {
+                    let st = state.borrow();
+                    let url = st
+                        .tabs
+                        .get(st.active_index)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    (st.window.clone(), url)
+                };
+                if url.is_empty() {
+                    set_status(&state.borrow(), "No URL to copy");
+                } else {
+                    win.clipboard().set_text(&url);
+                    set_status(&state.borrow(), &format!("Copied {url}"));
+                }
+            }
+            HostEffect::PasteOpen { new_tab } => {
+                let clipboard = state.borrow().window.clipboard();
+                let state_ref = Rc::clone(state);
+                clipboard.read_text_async(None::<&gio::Cancellable>, move |res| {
+                    let text = match res {
+                        Ok(Some(text)) => text,
+                        Ok(None) | Err(_) => {
+                            if let Ok(st) = state_ref.try_borrow() {
+                                set_status(&st, "Clipboard is empty");
+                            }
+                            return;
+                        }
+                    };
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        if let Ok(st) = state_ref.try_borrow() {
+                            set_status(&st, "Clipboard is empty");
+                        }
+                        return;
+                    }
+                    let target = {
+                        let Ok(st) = state_ref.try_borrow() else {
+                            return;
+                        };
+                        let opts = st.runtime.options();
+                        let resolved = resolve_input(trimmed, &opts.search_url_template);
+                        sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only)
+                    };
+                    if new_tab {
+                        if state_ref.try_borrow().is_ok() {
+                            add_tab(&state_ref, Some(target), None, false);
+                        }
+                    } else if let Some(wv) = state_ref
+                        .try_borrow()
+                        .ok()
+                        .and_then(|st| st.tabs.get(st.active_index).map(|t| t.web_view.clone()))
+                    {
+                        wv.load_uri(&target);
+                        wv.grab_focus();
+                    }
+                });
+            }
+            HostEffect::OpenPrompt(prefill) => {
+                let (picker, entry) = {
+                    let mut st = state.borrow_mut();
+                    set_mode(&mut st, Mode::Command);
+                    st.find_bar.set_visible(false);
+                    st.command_bar.set_visible(true);
+                    let text = if prefill.is_empty() {
+                        "open ".to_string()
+                    } else {
+                        format!("open {prefill}")
+                    };
+                    st.command_entry.set_text(&text);
+                    (Rc::clone(&st.picker), st.command_entry.clone())
+                };
+                picker.close();
+                entry.grab_focus();
+                entry.set_position(-1);
+            }
+            HostEffect::FocusAddressBar => {
+                let entry = state.borrow().address_entry.clone();
+                entry.grab_focus();
+                entry.select_region(0, -1);
+            }
+            HostEffect::FocusSearch => {
+                let (picker, entry) = {
+                    let mut st = state.borrow_mut();
+                    set_mode(&mut st, Mode::Command);
+                    st.find_bar.set_visible(false);
+                    st.command_bar.set_visible(true);
+                    st.command_entry.set_text("open ");
+                    (Rc::clone(&st.picker), st.command_entry.clone())
+                };
+                picker.close();
+                entry.grab_focus();
+                entry.set_position(-1);
+            }
+            HostEffect::ToggleFullscreen => {
+                let win = state.borrow().window.clone();
+                if win.is_fullscreen() {
+                    win.unfullscreen();
+                } else {
+                    win.fullscreen();
+                }
+            }
+            HostEffect::ToggleDevTools => {
+                let pending = {
+                    let mut st = state.borrow_mut();
+                    let target = st
+                        .tabs
+                        .get(st.active_index)
+                        .and_then(|tab| Some((tab.id, tab.web_view.inspector()?)));
+                    target.map(|(tab_id, inspector)| {
+                        let is_open = match st.inspector_open.get(&tab_id).copied() {
+                            Some(open) => open,
+                            None => {
+                                let state_ref = Rc::clone(state);
+                                inspector.connect_closed(move |_| {
+                                    if let Ok(mut st) = state_ref.try_borrow_mut()
+                                        && st.tabs.iter().any(|t| t.id == tab_id)
+                                    {
+                                        st.inspector_open.insert(tab_id, false);
+                                    }
+                                });
+                                false
+                            }
+                        };
+                        st.inspector_open.insert(tab_id, !is_open);
+                        (inspector, is_open)
+                    })
+                };
+                if let Some((inspector, is_open)) = pending {
+                    if is_open {
+                        inspector.close();
+                    } else {
+                        inspector.show();
+                    }
+                }
+            }
+            HostEffect::ViewSource => {
+                let target = {
+                    let st = state.borrow();
+                    st.tabs
+                        .get(st.active_index)
+                        .map(|t| (st.window.clone(), t.web_view.clone(), t.url.clone()))
+                };
+                if let Some((win, wv, url)) = target {
+                    if let Some(resource) = wv.main_resource() {
+                        let state_ref = Rc::clone(state);
+                        resource.data(None::<&gio::Cancellable>, move |res| match res {
+                            Ok(bytes) => {
+                                let text = String::from_utf8_lossy(&bytes);
+                                let title = if url.is_empty() {
+                                    "Source".to_string()
+                                } else {
+                                    format!("Source ({url})")
+                                };
+                                show_text_window(&win, &title, &text);
+                            }
+                            Err(err) => {
+                                if let Ok(st) = state_ref.try_borrow() {
+                                    set_status(&st, &format!("View source failed: {err}"));
+                                }
+                            }
+                        });
+                    } else {
+                        set_status(&state.borrow(), "No page source available");
+                    }
+                } else {
+                    set_status(&state.borrow(), "No active tab");
+                }
+            }
+            HostEffect::ToggleBookmarksBar => {
+                set_status(&state.borrow(), "Bookmarks bar is not built yet");
+            }
+            HostEffect::ToggleSidebar(kind) => {
+                set_status(&state.borrow(), &format!("{kind} sidebar is not built yet"));
+            }
+            HostEffect::BookmarkPage => {
+                let st = state.borrow();
+                if let Some(tab) = st.tabs.get(st.active_index) {
+                    match st.history.add_bookmark(&tab.url, &tab.title) {
+                        Ok(()) => set_status(&st, &format!("Bookmarked {}", tab.url)),
+                        Err(e) => set_status(&st, &format!("Bookmark failed: {e}")),
+                    }
+                }
+            }
+            HostEffect::BookmarkAllTabs => {
+                let st = state.borrow();
+                let mut count = 0usize;
+                for tab in &st.tabs {
+                    if !tab.url.is_empty() && st.history.add_bookmark(&tab.url, &tab.title).is_ok() {
+                        count += 1;
+                    }
+                }
+                set_status(&st, &format!("Bookmarked {count} tabs"));
+            }
+            HostEffect::OpenLibrary(kind) => {
+                set_status(&state.borrow(), &format!("{kind} library is not built yet"));
+            }
+            HostEffect::OpenPicker(source) => open_picker(state, source),
+            HostEffect::ToggleShield(arg) => toggle_shield(state, arg),
+            HostEffect::StartHints { new_tab } => start_hints(state, new_tab),
+            HostEffect::ClearSession => {
+                let history = Rc::clone(&state.borrow().history);
+                match history.clear_session() {
+                    Ok(()) => set_status(&state.borrow(), "Cleared saved session"),
+                    Err(err) => set_status(&state.borrow(), &format!("Session clear failed: {err}")),
+                }
+            }
+            HostEffect::OpenDownloads => {
+                let (win, report) = {
+                    let st = state.borrow();
+                    (st.window.clone(), st.downloads.format_report())
+                };
+                show_text_window(&win, "Downloads", &report);
+            }
+            HostEffect::ClearHistoryPrompt => {
+                set_status(&state.borrow(), "Clear history dialog is not built yet");
+            }
+            HostEffect::SavePage => {
+                set_status(&state.borrow(), "Save page dialog is not built yet");
+            }
+            HostEffect::PrintPage => {
+                let target = {
+                    let st = state.borrow();
+                    st.tabs
+                        .get(st.active_index)
+                        .map(|tab| (st.window.clone(), tab.web_view.clone()))
+                };
+                if let Some((win, wv)) = target {
+                    let op = PrintOperation::new(&wv);
+                    let _ = op.run_dialog(Some(&win));
+                }
+            }
+            HostEffect::FindOpen { links_only } => {
+                let (picker, entry) = {
+                    let mut st = state.borrow_mut();
+                    set_mode(&mut st, Mode::Find);
+                    st.command_bar.set_visible(false);
+                    st.find_bar.set_visible(true);
+                    if links_only {
+                        set_status(&st, "Link-only find is not built yet; using full-page find");
+                    }
+                    (Rc::clone(&st.picker), st.find_entry.clone())
+                };
+                picker.close();
+                entry.grab_focus();
+                entry.select_region(0, -1);
+            }
+            HostEffect::FindQuery(query) => {
+                let fc = {
+                    let mut st = state.borrow_mut();
+                    st.find_query = query.clone();
+                    if query.is_empty() {
+                        st.find_count_label.set_text("");
+                    }
+                    st.tabs
+                        .get(st.active_index)
+                        .and_then(|tab| tab.web_view.find_controller())
+                };
+                if let Some(fc) = fc {
+                    if query.is_empty() {
+                        fc.search_finish();
+                    } else {
+                        let flags = FindOptions::CASE_INSENSITIVE.bits();
+                        fc.search(&query, flags, MAX_FIND_MATCHES);
+                        fc.count_matches(&query, flags, MAX_FIND_MATCHES);
+                    }
+                }
+            }
+            HostEffect::FindNext => {
+                if let Some(fc) = active_find_controller(state) {
+                    fc.search_next();
+                }
+            }
+            HostEffect::FindPrev => {
+                if let Some(fc) = active_find_controller(state) {
+                    fc.search_previous();
+                }
+            }
+            HostEffect::FindClose => {
+                let (fc, wv) = {
+                    let mut st = state.borrow_mut();
+                    let wv = st.tabs.get(st.active_index).map(|tab| tab.web_view.clone());
+                    let fc = wv.as_ref().and_then(WebViewExt::find_controller);
+                    st.find_bar.set_visible(false);
+                    st.find_count_label.set_text("");
+                    set_mode(&mut st, Mode::Normal);
+                    (fc, wv)
+                };
+                if let Some(fc) = fc {
+                    fc.search_finish();
+                }
+                if let Some(wv) = wv {
+                    wv.grab_focus();
+                }
+            }
+            HostEffect::ZoomIn => adjust_zoom(state, ZOOM_STEP),
+            HostEffect::ZoomOut => adjust_zoom(state, -ZOOM_STEP),
+            HostEffect::ZoomReset => {
+                if let Some(wv) = active_webview(state) {
+                    wv.set_zoom_level(1.0);
+                }
+            }
+            HostEffect::ZoomSet(level) => {
+                if let Some(wv) = active_webview(state) {
+                    wv.set_zoom_level(level.clamp(MIN_ZOOM, MAX_ZOOM));
+                }
+            }
+            HostEffect::ScrollLine(delta) => {
+                run_js(
+                    state,
+                    &format!("window.scrollBy({{ top: {}, behavior: 'auto' }});", delta * 64),
+                );
+            }
+            HostEffect::ScrollPage(delta) => {
+                run_js(
+                    state,
+                    &format!(
+                        "window.scrollBy({{ top: Math.round(window.innerHeight * 0.85 * {delta}), behavior: 'auto' }});"
+                    ),
+                );
+            }
+            HostEffect::ScrollTop => {
+                run_js(state, "window.scrollTo(0, 0);");
+            }
+            HostEffect::ScrollBottom => {
+                run_js(
+                    state,
+                    "window.scrollTo(0, document.documentElement.scrollHeight);",
+                );
+            }
+            HostEffect::SetMode(mode) => {
+                let mut st = state.borrow_mut();
+                set_mode(&mut st, mode);
+            }
+            HostEffect::EnterCommand(prefill) => {
+                let (picker, entry) = {
+                    let mut st = state.borrow_mut();
+                    set_mode(&mut st, Mode::Command);
+                    st.find_bar.set_visible(false);
+                    st.command_bar.set_visible(true);
+                    st.command_entry.set_text(&prefill);
+                    (Rc::clone(&st.picker), st.command_entry.clone())
+                };
+                picker.close();
+                entry.grab_focus();
+                entry.set_position(-1);
+            }
+            HostEffect::ReloadConfig => {
+                let (rt, prev_block) = {
+                    let st = state.borrow();
+                    (Rc::clone(&st.runtime), st.last_block_enabled)
+                };
+                match rt.reload() {
+                    Ok(extra) => {
+                        let next_block = rt.options().block_enabled;
+                        {
+                            let mut st = state.borrow_mut();
+                            st.last_block_enabled = next_block;
+                            set_status(&st, "Reloaded config");
+                        }
+                        if next_block != prev_block {
+                            sync_all_shields(state);
+                        }
+                        drain_effects(state, extra);
+                    }
+                    Err(err) => {
+                        set_status(&state.borrow(), &format!("Config reload failed: {err}"));
+                    }
+                }
+            }
+            HostEffect::Notify(msg) => set_status(&state.borrow(), &msg),
+            HostEffect::ClipboardSet(text) => {
+                let win = state.borrow().window.clone();
+                win.clipboard().set_text(&text);
+                set_status(&state.borrow(), "Copied to clipboard");
+            }
+            HostEffect::SwitchContainer(cid) => {
+                let mut st = state.borrow_mut();
+                if st.window_private {
+                    set_status(&st, "Private windows stay ephemeral");
+                } else {
+                    st.active_container = cid.clone();
+                    st.container_label.set_text(cid.as_str());
+                    set_status(
+                        &st,
+                        &format!("Container set to {} (new tabs use {})", cid, cid),
+                    );
+                }
+            }
+            HostEffect::SetTabJs { tab_id, enabled } => {
+                let st = state.borrow();
+                let target = tab_id
+                    .and_then(|id| st.tabs.iter().find(|t| t.id == id))
+                    .or_else(|| st.tabs.get(st.active_index));
+                if let Some(tab) = target
+                    && let Some(settings) = WebViewExt::settings(&tab.web_view)
+                {
+                    settings.set_enable_javascript(enabled);
+                    set_status(
+                        &st,
+                        &format!("JavaScript {} for tab {}", if enabled { "enabled" } else { "disabled" }, tab.id),
+                    );
+                }
+            }
+            HostEffect::PermissionCommand(action) => handle_permission_command(state, action),
+            HostEffect::ShowKeymapList(bindings) => {
+                let win = state.borrow().window.clone();
+                let text = format_keymaps(&bindings);
+                show_text_window(&win, "Keymaps", &text);
+            }
+        }
+    }
+}
+
+fn close_active_tab(state: &Rc<RefCell<BrowserState>>) {
+    let tab_id = {
+        let st = state.borrow();
+        st.tabs.get(st.active_index).map(|t| t.id)
+    };
+    if let Some(tab_id) = tab_id {
+        close_tab_by_id(state, tab_id);
+    }
+}
+
+fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
+    let is_active = state
+        .try_borrow()
+        .ok()
+        .is_some_and(|st| is_active_tab(&st, tab_id));
+    if is_active {
+        cancel_hints_if_active(state);
+    }
+    let outcome = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        let Some(idx) = st.tabs.iter().position(|t| t.id == tab_id) else {
+            return;
+        };
+        let removed = st.tabs.remove(idx);
+        if !removed.private && !removed.url.is_empty() {
+            st.closed_tabs.push((removed.url, removed.container));
+        }
+        st.inspector_open.remove(&removed.id);
+        let stack = st.stack.clone();
+        let close_window = if st.tabs.is_empty() {
+            Some(st.window.clone())
+        } else {
+            if idx < st.active_index {
+                st.active_index -= 1;
+            } else if st.active_index >= st.tabs.len() {
+                st.active_index = st.tabs.len() - 1;
+            }
+            rebuild_tab_strip(state, &st);
+            sync_active_tab_ui(&st);
+            None
+        };
+        (stack, removed.web_view, close_window)
+    };
+    let (stack, removed_wv, close_window) = outcome;
+    stack.remove(&removed_wv);
+    if let Some(win) = close_window {
+        persist_session(state);
+        win.close();
+    } else {
+        focus_active_webview(state);
+        persist_session(state);
+    }
+}
+
+fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
+    while let Some(child) = st.tab_strip.first_child() {
+        st.tab_strip.remove(&child);
+    }
+
+    for (idx, tab) in st.tabs.iter().enumerate() {
+        let title = truncate_label(&tab.title, 24);
+        let label = if tab.private {
+            format!("[P] {title}")
+        } else if tab.container.as_str() != "default" {
+            format!("[{}] {title}", tab.container.as_str())
+        } else {
+            title
+        };
+        let btn = Button::with_label(&label);
+        btn.set_has_frame(idx == st.active_index);
+        let state_ref = Rc::clone(state);
+        btn.connect_clicked(move |_| {
+            cancel_hints_if_active(&state_ref);
+            {
+                let mut st = state_ref.borrow_mut();
+                if idx < st.tabs.len() {
+                    st.active_index = idx;
+                    rebuild_tab_strip(&state_ref, &st);
+                    sync_active_tab_ui(&st);
+                }
+            }
+            focus_active_webview(&state_ref);
+            persist_session(&state_ref);
+        });
+        st.tab_strip.append(&btn);
+    }
+}
+
+fn shield_enabled_for_url(runtime: &BrowserRuntime, history: &HistoryStore, url: &str) -> bool {
+    if !runtime.options().block_enabled {
+        return false;
+    }
+    match host_from_url(url) {
+        Some(host) => !history.is_shield_disabled(&host).unwrap_or(false),
+        None => true,
+    }
+}
+
+fn sync_all_shields(state: &Rc<RefCell<BrowserState>>) {
+    let (filters, targets) = {
+        let st = state.borrow();
+        let targets: Vec<_> = st
+            .tabs
+            .iter()
+            .map(|tab| {
+                let enabled = shield_enabled_for_url(&st.runtime, &st.history, &tab.url);
+                (tab.ucm.clone(), enabled)
+            })
+            .collect();
+        (Rc::clone(&st.filters), targets)
+    };
+    for (ucm, enabled) in targets {
+        filters.apply_to_ucm(&ucm, enabled);
+    }
+}
+
+fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
+    let (history, url, global_enabled, active_wv) = {
+        let st = state.borrow();
+        let url = st
+            .tabs
+            .get(st.active_index)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        (
+            Rc::clone(&st.history),
+            url,
+            st.runtime.options().block_enabled,
+            wv,
+        )
+    };
+
+    let Some(host) = host_from_url(&url) else {
+        set_status(&state.borrow(), "Shield override requires an http(s) page");
+        return;
+    };
+
+    let currently_disabled = history.is_shield_disabled(&host).unwrap_or(false);
+    let next_disabled = match arg {
+        ShieldArg::On => false,
+        ShieldArg::Off => true,
+        ShieldArg::Toggle => !currently_disabled,
+    };
+
+    if let Err(err) = history.set_shield_disabled(&host, next_disabled) {
+        set_status(&state.borrow(), &format!("Shield update failed: {err}"));
+        return;
+    }
+
+    sync_all_shields(state);
+
+    let status = if !global_enabled {
+        format!(
+            "Saved shield {} for {host} (global block_enabled is off)",
+            if next_disabled { "off" } else { "on" }
+        )
+    } else {
+        format!("Shield {} for {host}", if next_disabled { "off" } else { "on" })
+    };
+    set_status(&state.borrow(), &status);
+
+    if global_enabled && let Some(wv) = active_wv {
+        wv.reload();
+    }
+}
+
+fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
+    cancel_hints_if_active(state);
+    let (picker, history, tab_items) = {
+        let mut st = state.borrow_mut();
+        st.command_bar.set_visible(false);
+        st.find_bar.set_visible(false);
+        set_mode(&mut st, Mode::Command);
+        let tab_items: Vec<PickerItem> = if source == PickerSource::All {
+            st.tabs
+                .iter()
+                .map(|tab| PickerItem {
+                    kind: PickerKind::Tab,
+                    title: tab.title.clone(),
+                    url: tab.url.clone(),
+                    tab_id: Some(tab.id),
+                    container: Some(tab.container.clone()),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (Rc::clone(&st.picker), Rc::clone(&st.history), tab_items)
+    };
+
+    let mut items = tab_items;
+    if matches!(source, PickerSource::All | PickerSource::Bookmarks)
+        && let Ok(bookmarks) = history.list_bookmarks()
+    {
+        items.extend(bookmarks.into_iter().map(|b| PickerItem {
+            kind: PickerKind::Bookmark,
+            title: b.title,
+            url: b.url,
+            tab_id: None,
+            container: None,
+        }));
+    }
+    if matches!(source, PickerSource::All | PickerSource::History)
+        && let Ok(entries) = history.deduped_history(PICKER_HISTORY_LIMIT)
+    {
+        items.extend(entries.into_iter().map(|h| PickerItem {
+            kind: PickerKind::History,
+            title: h.title,
+            url: h.url,
+            tab_id: None,
+            container: None,
+        }));
+    }
+
+    picker.open(source, items);
+}
+
+fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
+    let (picker, template) = {
+        let st = state.borrow();
+        (Rc::clone(&st.picker), st.runtime.options().search_url_template)
+    };
+    let query = picker.entry.text().to_string();
+    let target = picker.selected_target(&query, &template);
+    picker.close();
+
+    {
+        let mut st = state.borrow_mut();
+        set_mode(&mut st, Mode::Normal);
+    }
+
+    match target {
+        Some(PickerTarget::OpenTab(tab_id)) => {
+            let switched = {
+                let mut st = state.borrow_mut();
+                if let Some(idx) = st.tabs.iter().position(|t| t.id == tab_id) {
+                    st.active_index = idx;
+                    rebuild_tab_strip(state, &st);
+                    sync_active_tab_ui(&st);
+                    true
+                } else {
+                    false
+                }
+            };
+            if switched {
+                focus_active_webview(state);
+                persist_session(state);
+            }
+        }
+        Some(PickerTarget::Url(url)) => {
+            let sanitized = {
+                let st = state.borrow();
+                sanitize_for_runtime(&st.runtime, &url)
+            };
+            if new_tab {
+                add_tab(state, Some(sanitized), None, false);
+            } else if let Some(wv) = active_webview(state) {
+                wv.load_uri(&sanitized);
+                wv.grab_focus();
+            }
+        }
+        None => focus_active_webview(state),
+    }
+}
+
+fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
+    let target = {
+        let st = state.borrow();
+        st.tabs.get(st.active_index).map(|tab| {
+            let js_on = WebViewExt::settings(&tab.web_view)
+                .map(|s| s.enables_javascript())
+                .unwrap_or(true);
+            (tab.id, tab.web_view.clone(), js_on)
+        })
+    };
+    let Some((tab_id, wv, js_on)) = target else {
+        return;
+    };
+    if !js_on {
+        set_status(&state.borrow(), "Link hints require JavaScript on this tab");
+        return;
+    }
+
+    let picker = {
+        let mut st = state.borrow_mut();
+        st.command_bar.set_visible(false);
+        st.find_bar.set_visible(false);
+        st.hint_input.clear();
+        set_mode(&mut st, Mode::Hint);
+        set_status(&st, "Hint: ");
+        Rc::clone(&st.picker)
+    };
+    picker.close();
+
+    let script = hints::show_hints_js(new_tab);
+    let state_ref = Rc::clone(state);
+    wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, move |res| {
+        let Ok(mut st) = state_ref.try_borrow_mut() else {
+            return;
+        };
+        if st.mode != Mode::Hint || !is_active_tab(&st, tab_id) {
+            return;
+        }
+        let ok = res
+            .ok()
+            .is_some_and(|val| val.to_str().starts_with("ok:"));
+        if !ok {
+            st.hint_input.clear();
+            set_mode(&mut st, Mode::Normal);
+            set_status(&st, "No clickable elements in view");
+        }
+    });
+}
+
+fn handle_hint_filter_result(
+    state: &Rc<RefCell<BrowserState>>,
+    tab_id: u64,
+    outcome: Option<&str>,
+) {
+    let open_new_tab = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        if st.mode != Mode::Hint || !is_active_tab(&st, tab_id) {
+            return;
+        }
+        match outcome {
+            Some("click") => {
+                st.hint_input.clear();
+                set_mode(&mut st, Mode::Normal);
+                set_status(&st, "Ready");
+                None
+            }
+            Some("input") => {
+                st.hint_input.clear();
+                set_mode(&mut st, Mode::Insert);
+                set_status(&st, "Insert");
+                None
+            }
+            Some(s) if s.starts_with("new_tab:") => {
+                let url = s["new_tab:".len()..].to_string();
+                let tab_meta = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| (t.container.clone(), t.private));
+                st.hint_input.clear();
+                set_mode(&mut st, Mode::Normal);
+                set_status(&st, "Ready");
+                tab_meta.map(|(container, private)| (url, container, private))
+            }
+            Some("miss") => {
+                st.hint_input.clear();
+                set_mode(&mut st, Mode::Normal);
+                set_status(&st, "No matching hint");
+                None
+            }
+            Some("pending") => {
+                let status = format!("Hint: {}", st.hint_input);
+                set_status(&st, &status);
+                None
+            }
+            _ => {
+                st.hint_input.clear();
+                set_mode(&mut st, Mode::Normal);
+                set_status(&st, "Hint cancelled");
+                None
+            }
+        }
+    };
+    if let Some((url, container, private)) = open_new_tab {
+        add_tab(state, Some(url), Some(container), private);
+    }
+}
+
+fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) {
+    let wv = {
+        let mut st = state.borrow_mut();
+        if st.mode != Mode::Hint {
+            return;
+        }
+        st.hint_input.clear();
+        set_mode(&mut st, Mode::Normal);
+        st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+    };
+    if let Some(wv) = wv {
+        wv.evaluate_javascript(
+            hints::CLEAR_HINTS_JS,
+            None,
+            None,
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
+    }
+}
+
+fn persist_session(state: &Rc<RefCell<BrowserState>>) {
+    let (history, tabs) = {
+        let st = state.borrow();
+        if st.window_private || st.restoring_session {
+            return;
+        }
+        let tabs: Vec<SessionTab> = st
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, tab)| !tab.private)
+            .map(|(idx, tab)| SessionTab {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                container: tab.container.clone(),
+                active: idx == st.active_index,
+            })
+            .collect();
+        (Rc::clone(&st.history), tabs)
+    };
+    let _ = history.save_session(&tabs);
+}
+
+fn sync_active_tab_ui(st: &BrowserState) {
+    st.find_count_label.set_text("");
+    if let Some(tab) = st.tabs.get(st.active_index) {
+        st.stack.set_visible_child_name(&format!("tab-{}", tab.id));
+        st.address_entry.set_text(&tab.url);
+        if !st.window_private {
+            st.container_label.set_text(tab.container.as_str());
+        }
+    }
+    sync_runtime_tab(st);
+}
+
+fn sanitize_for_runtime(runtime: &BrowserRuntime, url: &str) -> String {
+    let opts = runtime.options();
+    sanitize_navigation_url(url, opts.strip_tracking, opts.https_only)
+}
+
+fn sync_runtime_tab(st: &BrowserState) {
+    if let Some(tab) = st.tabs.get(st.active_index) {
+        st.runtime
+            .sync_active_tab(Some(tab.id), tab.url.clone(), tab.title.clone());
+    } else {
+        st.runtime
+            .sync_active_tab(None, "about:blank".to_string(), String::new());
+    }
+}
+
+fn is_active_tab(st: &BrowserState, tab_id: u64) -> bool {
+    st.tabs
+        .get(st.active_index)
+        .is_some_and(|t| t.id == tab_id)
+}
+
+fn active_webview(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> {
+    let st = state.borrow();
+    st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+}
+
+fn active_find_controller(state: &Rc<RefCell<BrowserState>>) -> Option<webkit6::FindController> {
+    let wv = active_webview(state)?;
+    wv.find_controller()
+}
+
+fn set_mode(st: &mut BrowserState, mode: Mode) {
+    st.mode = mode;
+    st.mode_label.set_text(mode.short_label());
+    st.runtime.set_mode(mode);
+}
+
+fn set_status(st: &BrowserState, message: &str) {
+    st.status_label.set_text(message);
+}
+
+fn focus_active_webview(state: &Rc<RefCell<BrowserState>>) {
+    if let Some(wv) = active_webview(state) {
+        wv.grab_focus();
+    }
+}
+
+fn adjust_zoom(state: &Rc<RefCell<BrowserState>>, delta: f64) {
+    if let Some(wv) = active_webview(state) {
+        let next = (wv.zoom_level() + delta).clamp(MIN_ZOOM, MAX_ZOOM);
+        wv.set_zoom_level(next);
+    }
+}
+
+fn run_js(state: &Rc<RefCell<BrowserState>>, script: &str) {
+    if let Some(wv) = active_webview(state) {
+        wv.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
+    }
+}
+
+fn truncate_label(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let collected: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{collected}...")
+    } else {
+        collected
+    }
+}
+
+fn classify_permission_request(req: &PermissionRequest) -> Option<PermissionKind> {
+    if req.is::<NotificationPermissionRequest>() {
+        Some(PermissionKind::Notifications)
+    } else if req.is::<GeolocationPermissionRequest>() {
+        Some(PermissionKind::Geolocation)
+    } else if req.is::<UserMediaPermissionRequest>() {
+        Some(PermissionKind::Media)
+    } else if req.is::<ClipboardPermissionRequest>() {
+        Some(PermissionKind::Clipboard)
+    } else if req.is::<DeviceInfoPermissionRequest>() {
+        Some(PermissionKind::DeviceInfo)
+    } else if req.is::<PointerLockPermissionRequest>() {
+        Some(PermissionKind::PointerLock)
+    } else {
+        None
+    }
+}
+
+fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermAction) {
+    let (win, history, url, last_blocked) = {
+        let st = state.borrow();
+        let url = st
+            .tabs
+            .get(st.active_index)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        (
+            st.window.clone(),
+            Rc::clone(&st.history),
+            url,
+            st.last_blocked_permission.clone(),
+        )
+    };
+
+    let Some(host) = host_from_url(&url) else {
+        set_status(&state.borrow(), "Permissions require an http(s) page");
+        return;
+    };
+
+    match action {
+        PermAction::List => match history.list_permissions_for_host(&host) {
+            Ok(kinds) if kinds.is_empty() => {
+                set_status(&state.borrow(), &format!("No allowed permissions for {host}"));
+            }
+            Ok(kinds) => {
+                let text = format!("Allowed permissions for {host}:\n\n{}", kinds.join("\n"));
+                show_text_window(&win, &format!("Permissions ({host})"), &text);
+            }
+            Err(err) => {
+                set_status(&state.borrow(), &format!("Permission list failed: {err}"));
+            }
+        },
+        PermAction::Allow(kind_opt) | PermAction::Deny(kind_opt) => {
+            let allowed = matches!(action, PermAction::Allow(_));
+            let verb = if allowed { "allow" } else { "deny" };
+            let kind = kind_opt.or_else(|| {
+                last_blocked
+                    .filter(|(blocked_host, _)| blocked_host == &host)
+                    .map(|(_, kind)| kind)
+            });
+            let Some(kind) = kind else {
+                set_status(
+                    &state.borrow(),
+                    &format!("No recently blocked permission for {host} (use :perm {verb} <kind>)"),
+                );
+                return;
+            };
+            match history.set_permission_allowed(&host, kind.as_str(), allowed) {
+                Ok(()) if allowed => {
+                    set_status(
+                        &state.borrow(),
+                        &format!("Allowed {kind} for {host} (reload if needed)"),
+                    );
+                }
+                Ok(()) => {
+                    set_status(&state.borrow(), &format!("Denied {kind} for {host}"));
+                }
+                Err(err) => {
+                    set_status(&state.borrow(), &format!("Permission update failed: {err}"));
+                }
+            }
+        }
+    }
+}
+
+fn format_keymaps(bindings: &[BindingInfo]) -> String {
+    let mut lines = Vec::with_capacity(bindings.len());
+    for b in bindings {
+        let desc = b.desc.as_deref().unwrap_or("");
+        lines.push(format!(
+            "{:<12} {:<20} {:<24} {}",
+            b.mode.name(),
+            b.lhs,
+            b.action,
+            desc
+        ));
+    }
+    lines.join("\n")
+}
+
+fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {
+    let win = ApplicationWindow::builder()
+        .transient_for(parent)
+        .title(title)
+        .default_width(640)
+        .default_height(480)
+        .build();
+
+    let text_view = TextView::builder()
+        .editable(false)
+        .monospace(true)
+        .build();
+    text_view.buffer().set_text(text);
+
+    let scroll = ScrolledWindow::builder().child(&text_view).build();
+    win.set_child(Some(&scroll));
+
+    let ctrl = EventControllerKey::new();
+    let win_ref = win.clone();
+    ctrl.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk4::gdk::Key::Escape {
+            win_ref.close();
+            return Propagation::Stop;
+        }
+        Propagation::Proceed
+    });
+    win.add_controller(ctrl);
+    win.present();
+}

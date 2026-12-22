@@ -1,0 +1,221 @@
+use std::cell::{Cell, RefCell};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use browser_core::unique_download_path;
+use webkit6::NetworkSession;
+
+type StatusListener = Rc<dyn Fn(&str)>;
+
+enum DownloadStatus {
+    Active(f64),
+    Finished,
+    Failed(String),
+}
+
+struct DownloadEntry {
+    id: u64,
+    filename: String,
+    dest: PathBuf,
+    status: DownloadStatus,
+    last_pct: u8,
+}
+
+/// Tracks active and completed WebKit downloads across all network sessions.
+///
+/// Listeners are invoked after releasing internal `RefCell` borrows so status
+/// updates cannot re-enter tracker state.
+pub struct DownloadTracker {
+    downloads_dir: PathBuf,
+    entries: RefCell<Vec<DownloadEntry>>,
+    next_id: Cell<u64>,
+    listeners: RefCell<Vec<(u64, StatusListener)>>,
+    next_listener_id: Cell<u64>,
+}
+
+impl DownloadTracker {
+    pub fn new(downloads_dir: PathBuf) -> Rc<Self> {
+        Rc::new(Self {
+            downloads_dir,
+            entries: RefCell::new(Vec::new()),
+            next_id: Cell::new(1),
+            listeners: RefCell::new(Vec::new()),
+            next_listener_id: Cell::new(1),
+        })
+    }
+
+    pub fn add_listener<F>(&self, callback: F) -> u64
+    where
+        F: Fn(&str) + 'static,
+    {
+        let id = self.next_listener_id.get();
+        self.next_listener_id.set(id + 1);
+        self.listeners.borrow_mut().push((id, Rc::new(callback)));
+        id
+    }
+
+    pub fn remove_listener(&self, id: u64) {
+        self.listeners
+            .borrow_mut()
+            .retain(|(entry_id, _)| *entry_id != id);
+    }
+
+    pub fn hook_session(self: &Rc<Self>, session: &NetworkSession) {
+        let tracker = Rc::clone(self);
+        session.connect_download_started(move |_, download| {
+            let id = tracker.next_id.get();
+            tracker.next_id.set(id + 1);
+            tracker.entries.borrow_mut().push(DownloadEntry {
+                id,
+                filename: "download".to_string(),
+                dest: tracker.downloads_dir.clone(),
+                status: DownloadStatus::Active(0.0),
+                last_pct: 0,
+            });
+
+            {
+                let tracker = Rc::clone(&tracker);
+                download.connect_decide_destination(move |dl, suggested| {
+                    let _ = fs::create_dir_all(&tracker.downloads_dir);
+                    let dest = unique_download_path(&tracker.downloads_dir, suggested);
+                    let abs_dest = if dest.is_absolute() {
+                        dest
+                    } else {
+                        env::current_dir()
+                            .map(|cwd| cwd.join(&dest))
+                            .unwrap_or(dest)
+                    };
+                    let filename = abs_dest
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("download")
+                        .to_string();
+                    let dest_str = abs_dest.to_string_lossy().into_owned();
+
+                    {
+                        let mut entries = tracker.entries.borrow_mut();
+                        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                            entry.filename = filename.clone();
+                            entry.dest = abs_dest;
+                        }
+                    }
+
+                    dl.set_destination(&dest_str);
+                    tracker.notify(&format!("Downloading {filename}"));
+                    true
+                });
+            }
+
+            {
+                let tracker = Rc::clone(&tracker);
+                download.connect_estimated_progress_notify(move |dl| {
+                    let progress = dl.estimated_progress().clamp(0.0, 1.0);
+                    let pct = (progress * 100.0).round() as u8;
+                    let update = {
+                        let mut entries = tracker.entries.borrow_mut();
+                        entries.iter_mut().find(|e| e.id == id).and_then(|entry| {
+                            if matches!(entry.status, DownloadStatus::Active(_)) {
+                                entry.status = DownloadStatus::Active(progress);
+                            }
+                            if pct >= entry.last_pct.saturating_add(10)
+                                || (pct == 100 && entry.last_pct < 100)
+                            {
+                                entry.last_pct = pct;
+                                Some(entry.filename.clone())
+                            } else {
+                                None
+                            }
+                        })
+                    };
+                    if let Some(filename) = update {
+                        tracker.notify(&format!("Downloading {filename} ({pct}%)"));
+                    }
+                });
+            }
+
+            {
+                let tracker = Rc::clone(&tracker);
+                download.connect_finished(move |_| {
+                    let filename = {
+                        let mut entries = tracker.entries.borrow_mut();
+                        entries.iter_mut().find(|e| e.id == id).map(|entry| {
+                            entry.status = DownloadStatus::Finished;
+                            entry.last_pct = 100;
+                            entry.filename.clone()
+                        })
+                    };
+                    if let Some(filename) = filename {
+                        tracker.notify(&format!("Downloaded {filename}"));
+                    }
+                });
+            }
+
+            {
+                let tracker = Rc::clone(&tracker);
+                download.connect_failed(move |_, err| {
+                    let msg = err.message().to_string();
+                    let filename = {
+                        let mut entries = tracker.entries.borrow_mut();
+                        entries.iter_mut().find(|e| e.id == id).map(|entry| {
+                            entry.status = DownloadStatus::Failed(msg.clone());
+                            entry.filename.clone()
+                        })
+                    };
+                    if let Some(filename) = filename {
+                        tracker.notify(&format!("Download failed ({filename}): {msg}"));
+                    }
+                });
+            }
+        });
+    }
+
+    pub fn format_report(&self) -> String {
+        let entries = self.entries.borrow();
+        if entries.is_empty() {
+            return format!(
+                "No downloads yet\nDownload directory: {}",
+                self.downloads_dir.display()
+            );
+        }
+
+        let mut lines = Vec::with_capacity(entries.len() + 2);
+        lines.push(format!("Download directory: {}", self.downloads_dir.display()));
+        lines.push(String::new());
+        for entry in entries.iter().rev() {
+            let line = match &entry.status {
+                DownloadStatus::Active(progress) => format!(
+                    "[{:>3}%] {} -> {}",
+                    (progress * 100.0).round() as u8,
+                    entry.filename,
+                    entry.dest.display()
+                ),
+                DownloadStatus::Finished => {
+                    format!("[done] {} -> {}", entry.filename, entry.dest.display())
+                }
+                DownloadStatus::Failed(err) => {
+                    format!(
+                        "[fail] {} -> {} ({err})",
+                        entry.filename,
+                        entry.dest.display()
+                    )
+                }
+            };
+            lines.push(line);
+        }
+        lines.join("\n")
+    }
+
+    fn notify(&self, message: &str) {
+        let listeners: Vec<_> = self
+            .listeners
+            .borrow()
+            .iter()
+            .map(|(_, cb)| Rc::clone(cb))
+            .collect();
+        for cb in listeners {
+            cb(message);
+        }
+    }
+}

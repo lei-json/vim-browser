@@ -1,0 +1,180 @@
+pub const CLEAR_HINTS_JS: &str = r#"(function() {
+  var root = document.getElementById("__browser_hints_root");
+  if (root) root.remove();
+  delete window.__browser_hints;
+  return "ok";
+})();"#;
+
+/// Builds JS that renders prefix-free home-row hint badges over visible
+/// clickable elements in the viewport and returns `"ok:<count>"` or `"empty"`.
+pub fn show_hints_js(new_tab: bool) -> String {
+    let new_tab_lit = if new_tab { "true" } else { "false" };
+    format!(
+        r##"(function() {{
+  var old = document.getElementById("__browser_hints_root");
+  if (old) old.remove();
+  delete window.__browser_hints;
+
+  var selector = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [onclick], [contenteditable="true"]';
+  var nodes = document.querySelectorAll(selector);
+  var visible = [];
+  var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+  var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+
+  for (var i = 0; i < nodes.length; i++) {{
+    var el = nodes[i];
+    if (el.disabled) continue;
+    var style = window.getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") continue;
+    var rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+    visible.push({{ el: el, rect: rect }});
+  }}
+
+  if (visible.length === 0) return "empty";
+
+  function makeLabels(count) {{
+    var alpha = "asdfghjklqwertyuiop";
+    var queue = [];
+    for (var i = 0; i < alpha.length; i++) {{
+      queue.push(alpha[i]);
+    }}
+    if (count <= alpha.length) {{
+      return queue.slice(0, count);
+    }}
+    var idx = 0;
+    while (queue.length - idx < count) {{
+      var prefix = queue[idx++];
+      for (var j = 0; j < alpha.length; j++) {{
+        queue.push(prefix + alpha[j]);
+      }}
+    }}
+    return queue.slice(idx, idx + count);
+  }}
+
+  var labels = makeLabels(visible.length);
+  var root = document.createElement("div");
+  root.id = "__browser_hints_root";
+  root.style.position = "fixed";
+  root.style.top = "0";
+  root.style.left = "0";
+  root.style.width = "0";
+  root.style.height = "0";
+  root.style.overflow = "visible";
+  root.style.pointerEvents = "none";
+  root.style.zIndex = "2147483647";
+
+  var items = [];
+  for (var k = 0; k < visible.length; k++) {{
+    var entry = visible[k];
+    var label = labels[k];
+    var badge = document.createElement("span");
+    badge.style.position = "fixed";
+    badge.style.left = Math.max(0, Math.round(entry.rect.left)) + "px";
+    badge.style.top = Math.max(0, Math.round(entry.rect.top)) + "px";
+    badge.style.zIndex = "2147483647";
+    badge.style.pointerEvents = "none";
+    badge.style.background = "#ffd43b";
+    badge.style.color = "#111";
+    badge.style.font = "bold 11px/1.2 monospace";
+    badge.style.padding = "1px 4px";
+    badge.style.border = "1px solid #111";
+    badge.style.borderRadius = "2px";
+    badge.textContent = label.toUpperCase();
+    root.appendChild(badge);
+    items.push({{ label: label, el: entry.el, badge: badge }});
+  }}
+
+  (document.documentElement || document.body).appendChild(root);
+  window.__browser_hints = {{ items: items, newTab: {new_tab_lit} }};
+  return "ok:" + items.length;
+}})();"##
+    )
+}
+
+/// Builds JS that narrows visible hint badges to `prefix` and triggers the
+/// element on an exact unique match.
+///
+/// Returns `"miss"`, `"pending"`, `"click"`, `"input"`, or `"new_tab:<url>"`.
+pub fn filter_hints_js(prefix: &str) -> String {
+    let prefix_lit = js_string_literal(prefix);
+    format!(
+        r#"(function() {{
+  var state = window.__browser_hints;
+  if (!state) return "miss";
+  var prefix = {prefix_lit};
+  var matches = [];
+
+  for (var i = 0; i < state.items.length; i++) {{
+    var item = state.items[i];
+    if (item.label.indexOf(prefix) === 0) {{
+      matches.push(item);
+      item.badge.style.display = "inline-block";
+      while (item.badge.firstChild) item.badge.removeChild(item.badge.firstChild);
+      if (prefix.length > 0) {{
+        var done = document.createElement("span");
+        done.style.opacity = "0.45";
+        done.textContent = prefix.toUpperCase();
+        var rest = document.createElement("span");
+        rest.textContent = item.label.slice(prefix.length).toUpperCase();
+        item.badge.appendChild(done);
+        item.badge.appendChild(rest);
+      }} else {{
+        item.badge.textContent = item.label.toUpperCase();
+      }}
+    }} else {{
+      item.badge.style.display = "none";
+    }}
+  }}
+
+  if (matches.length === 0) {{
+    var root = document.getElementById("__browser_hints_root");
+    if (root) root.remove();
+    delete window.__browser_hints;
+    return "miss";
+  }}
+
+  if (matches.length === 1 && matches[0].label === prefix) {{
+    var target = matches[0].el;
+    var newTab = state.newTab;
+    var rootDone = document.getElementById("__browser_hints_root");
+    if (rootDone) rootDone.remove();
+    delete window.__browser_hints;
+
+    if (newTab && typeof target.href === "string" && target.href) {{
+      return "new_tab:" + target.href;
+    }}
+    var tag = (target.tagName || "").toLowerCase();
+    var isEditable = tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
+    if (!newTab && isEditable) {{
+      target.focus();
+      return "input";
+    }}
+    target.click();
+    return "click";
+  }}
+
+  return "pending";
+}})();"#
+    )
+}
+
+fn js_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}

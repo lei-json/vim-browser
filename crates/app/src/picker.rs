@@ -1,0 +1,208 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use browser_core::{
+    PickerItem, PickerKind, PickerMatch, PickerSource, rank_picker_items, resolve_input,
+};
+use gtk4::pango::EllipsizeMode;
+use gtk4::prelude::*;
+use gtk4::{Align, Box as GtkBox, Entry, Label, ListBox, ListBoxRow, Orientation, SelectionMode};
+
+const MAX_PICKER_ROWS: usize = 12;
+
+pub enum PickerTarget {
+    OpenTab(u64),
+    Url(String),
+}
+
+/// Inline fuzzy picker embedded above the bottom status bar.
+pub struct Picker {
+    pub container: GtkBox,
+    header: Label,
+    pub entry: Entry,
+    pub list_box: ListBox,
+    items: RefCell<Vec<PickerItem>>,
+    ranked: RefCell<Vec<PickerMatch>>,
+}
+
+impl Picker {
+    pub fn new() -> Rc<Self> {
+        let container = GtkBox::new(Orientation::Vertical, 4);
+        container.set_margin_start(6);
+        container.set_margin_end(6);
+        container.set_margin_top(4);
+        container.set_margin_bottom(2);
+        container.set_visible(false);
+
+        let header = Label::new(None);
+        header.set_halign(Align::Start);
+
+        let entry = Entry::builder()
+            .placeholder_text("Filter tabs, bookmarks, history, or enter URL")
+            .hexpand(true)
+            .build();
+
+        let list_box = ListBox::new();
+        list_box.set_selection_mode(SelectionMode::Single);
+        list_box.set_activate_on_single_click(true);
+
+        container.append(&header);
+        container.append(&entry);
+        container.append(&list_box);
+
+        Rc::new(Self {
+            container,
+            header,
+            entry,
+            list_box,
+            items: RefCell::new(Vec::new()),
+            ranked: RefCell::new(Vec::new()),
+        })
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.container.is_visible()
+    }
+
+    pub fn open(&self, source: PickerSource, items: Vec<PickerItem>) {
+        let title = match source {
+            PickerSource::All => "Picker (tabs, bookmarks, history)",
+            PickerSource::Bookmarks => "Bookmarks",
+            PickerSource::History => "History",
+        };
+        self.header.set_text(title);
+        *self.items.borrow_mut() = items;
+        self.entry.set_text("");
+        self.refresh();
+        self.container.set_visible(true);
+        self.entry.grab_focus();
+    }
+
+    pub fn close(&self) {
+        self.container.set_visible(false);
+        self.items.borrow_mut().clear();
+        self.ranked.borrow_mut().clear();
+        self.clear_rows();
+        self.entry.set_text("");
+    }
+
+    pub fn refresh(&self) {
+        let query = self.entry.text().to_string();
+        let ranked = {
+            let items = self.items.borrow();
+            rank_picker_items(&query, &items)
+        };
+
+        self.clear_rows();
+
+        {
+            let items = self.items.borrow();
+            for m in ranked.iter().take(MAX_PICKER_ROWS) {
+                let item = &items[m.index];
+                let row = build_row(item);
+                self.list_box.append(&row);
+            }
+        }
+
+        *self.ranked.borrow_mut() = ranked;
+
+        if let Some(first) = self.list_box.row_at_index(0) {
+            self.list_box.select_row(Some(&first));
+        }
+    }
+
+    pub fn move_selection(&self, delta: i32) {
+        let count = self.ranked.borrow().len().min(MAX_PICKER_ROWS) as i32;
+        if count <= 0 {
+            return;
+        }
+        let current = self
+            .list_box
+            .selected_row()
+            .map(|r| r.index())
+            .unwrap_or(0);
+        let next = (current + delta).clamp(0, count - 1);
+        if let Some(row) = self.list_box.row_at_index(next) {
+            self.list_box.select_row(Some(&row));
+        }
+    }
+
+    pub fn selected_target(&self, raw_query: &str, search_url_template: &str) -> Option<PickerTarget> {
+        let row_idx = self.list_box.selected_row().map(|r| r.index() as usize);
+        if let Some(idx) = row_idx {
+            let ranked = self.ranked.borrow();
+            let items = self.items.borrow();
+            if let Some(m) = ranked.get(idx)
+                && let Some(item) = items.get(m.index)
+            {
+                if item.kind == PickerKind::Tab
+                    && let Some(tab_id) = item.tab_id
+                {
+                    return Some(PickerTarget::OpenTab(tab_id));
+                }
+                if !item.url.is_empty() {
+                    return Some(PickerTarget::Url(item.url.clone()));
+                }
+            }
+        }
+
+        if !raw_query.trim().is_empty() {
+            Some(PickerTarget::Url(resolve_input(
+                raw_query,
+                search_url_template,
+            )))
+        } else {
+            None
+        }
+    }
+
+    fn clear_rows(&self) {
+        while let Some(child) = self.list_box.first_child() {
+            self.list_box.remove(&child);
+        }
+    }
+}
+
+fn build_row(item: &PickerItem) -> ListBoxRow {
+    let badge_text = match item.kind {
+        PickerKind::Bookmark => "[B]",
+        PickerKind::History => "[H]",
+        PickerKind::Tab => "[T]",
+    };
+
+    let row_box = GtkBox::new(Orientation::Horizontal, 8);
+    row_box.set_margin_start(4);
+    row_box.set_margin_end(4);
+    row_box.set_margin_top(2);
+    row_box.set_margin_bottom(2);
+
+    let badge = Label::new(Some(badge_text));
+    badge.set_width_chars(3);
+    badge.set_halign(Align::Start);
+
+    let display_title = if item.title.trim().is_empty() {
+        &item.url
+    } else {
+        &item.title
+    };
+    let title = Label::new(Some(display_title));
+    title.set_halign(Align::Start);
+    title.set_ellipsize(EllipsizeMode::End);
+    title.set_max_width_chars(48);
+
+    row_box.append(&badge);
+    row_box.append(&title);
+
+    if !item.url.is_empty() && item.url != *display_title {
+        let url = Label::new(Some(&item.url));
+        url.set_halign(Align::Start);
+        url.set_hexpand(true);
+        url.set_ellipsize(EllipsizeMode::End);
+        url.add_css_class("dim-label");
+        row_box.append(&url);
+    }
+
+    let row = ListBoxRow::new();
+    row.set_child(Some(&row_box));
+    row
+}
