@@ -1,6 +1,8 @@
+pub const HINTS_WORLD: &str = "browser_hints";
+
 pub const CLEAR_HINTS_JS: &str = r#"(function() {
-  var root = document.getElementById("__browser_hints_root");
-  if (root) root.remove();
+  var roots = document.querySelectorAll('[id="__browser_hints_root"]');
+  for (var i = 0; i < roots.length; i++) roots[i].remove();
   delete window.__browser_hints;
   return "ok";
 })();"#;
@@ -11,8 +13,8 @@ pub fn show_hints_js(new_tab: bool) -> String {
     let new_tab_lit = if new_tab { "true" } else { "false" };
     format!(
         r##"(function() {{
-  var old = document.getElementById("__browser_hints_root");
-  if (old) old.remove();
+  var oldRoots = document.querySelectorAll('[id="__browser_hints_root"]');
+  for (var r = 0; r < oldRoots.length; r++) oldRoots[r].remove();
   delete window.__browser_hints;
 
   var selector = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [onclick], [contenteditable="true"]';
@@ -129,8 +131,8 @@ pub fn filter_hints_js(prefix: &str) -> String {
   }}
 
   if (matches.length === 0) {{
-    var root = document.getElementById("__browser_hints_root");
-    if (root) root.remove();
+    var roots = document.querySelectorAll('[id="__browser_hints_root"]');
+    for (var r = 0; r < roots.length; r++) roots[r].remove();
     delete window.__browser_hints;
     return "miss";
   }}
@@ -138,20 +140,34 @@ pub fn filter_hints_js(prefix: &str) -> String {
   if (matches.length === 1 && matches[0].label === prefix) {{
     var target = matches[0].el;
     var newTab = state.newTab;
-    var rootDone = document.getElementById("__browser_hints_root");
-    if (rootDone) rootDone.remove();
+    var rootsDone = document.querySelectorAll('[id="__browser_hints_root"]');
+    for (var d = 0; d < rootsDone.length; d++) rootsDone[d].remove();
     delete window.__browser_hints;
 
-    if (newTab && typeof target.href === "string" && target.href) {{
-      return "new_tab:" + target.href;
+    var href = "";
+    if (typeof target.href === "string") {{
+      href = target.href;
+    }} else if (target.href && typeof target.href.baseVal === "string") {{
+      href = target.href.baseVal;
+    }}
+    if (newTab && href) {{
+      return "new_tab:" + href;
     }}
     var tag = (target.tagName || "").toLowerCase();
     var isEditable = tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
     if (!newTab && isEditable) {{
-      target.focus();
+      try {{
+        target.focus();
+      }} catch (_) {{}}
       return "input";
     }}
-    target.click();
+    try {{
+      if (typeof target.click === "function") {{
+        target.click();
+      }} else {{
+        target.dispatchEvent(new MouseEvent("click", {{ bubbles: true, cancelable: true, view: window }}));
+      }}
+    }} catch (_) {{}}
     return "click";
   }}
 
