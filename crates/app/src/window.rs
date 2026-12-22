@@ -155,6 +155,8 @@ struct BrowserState {
     hint_input: String,
     hint_gen: u64,
     hints_dirty: bool,
+    hints_show_ready: bool,
+    hints_in_flight: bool,
     last_block_enabled: bool,
     restoring_session: bool,
     last_blocked_permission: Option<(String, PermissionKind)>,
@@ -312,6 +314,8 @@ pub fn open_window(
         hint_input: String::new(),
         hint_gen: 0,
         hints_dirty: false,
+        hints_show_ready: false,
+        hints_in_flight: false,
         last_block_enabled,
         restoring_session: false,
         last_blocked_permission: None,
@@ -629,32 +633,13 @@ pub fn open_window(
                     return Propagation::Stop;
                 }
                 if chord.mods.is_empty() && chord.key == Key::Backspace {
-                    let target = {
+                    {
                         let mut st = state.borrow_mut();
                         st.hint_input.pop();
-                        let prefix = st.hint_input.clone();
-                        let hint_gen = st.hint_gen;
-                        set_status(&st, &format!("Hint: {prefix}"));
-                        st.tabs
-                            .get(st.active_index)
-                            .map(|t| (t.id, t.web_view.clone(), prefix, hint_gen))
-                    };
-                    if let Some((tab_id, wv, prefix, hint_gen)) = target {
-                        let script = hints::filter_hints_js(&prefix);
-                        let state_ref = Rc::clone(&state);
-                        wv.evaluate_javascript(
-                            &script,
-                            None,
-                            None,
-                            None::<&gio::Cancellable>,
-                            move |res| {
-                                let outcome = res
-                                    .map(|val| val.to_str().to_string())
-                                    .map_err(|err| err.to_string());
-                                handle_hint_filter_result(&state_ref, tab_id, hint_gen, outcome);
-                            },
-                        );
+                        let status = format!("Hint: {}", st.hint_input);
+                        set_status(&st, &status);
                     }
+                    dispatch_hint_filter(&state);
                     return Propagation::Stop;
                 }
                 if !chord.mods.ctrl
@@ -663,31 +648,13 @@ pub fn open_window(
                     && let Key::Char(ch) = chord.key
                     && ch.is_ascii_alphabetic()
                 {
-                    let target = {
+                    {
                         let mut st = state.borrow_mut();
                         st.hint_input.push(ch.to_ascii_lowercase());
-                        let prefix = st.hint_input.clone();
-                        let hint_gen = st.hint_gen;
-                        st.tabs
-                            .get(st.active_index)
-                            .map(|t| (t.id, t.web_view.clone(), prefix, hint_gen))
-                    };
-                    if let Some((tab_id, wv, prefix, hint_gen)) = target {
-                        let script = hints::filter_hints_js(&prefix);
-                        let state_ref = Rc::clone(&state);
-                        wv.evaluate_javascript(
-                            &script,
-                            None,
-                            None,
-                            None::<&gio::Cancellable>,
-                            move |res| {
-                                let outcome = res
-                                    .map(|val| val.to_str().to_string())
-                                    .map_err(|err| err.to_string());
-                                handle_hint_filter_result(&state_ref, tab_id, hint_gen, outcome);
-                            },
-                        );
+                        let status = format!("Hint: {}", st.hint_input);
+                        set_status(&st, &status);
                     }
+                    dispatch_hint_filter(&state);
                     return Propagation::Stop;
                 }
                 return Propagation::Stop;
@@ -2102,6 +2069,47 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
     }
 }
 
+fn reset_hint_state(st: &mut BrowserState) {
+    st.hint_input.clear();
+    st.hint_gen = st.hint_gen.wrapping_add(1);
+    st.hints_dirty = false;
+    st.hints_show_ready = false;
+    st.hints_in_flight = false;
+}
+
+fn dispatch_hint_filter(state: &Rc<RefCell<BrowserState>>) {
+    let target = {
+        let mut st = state.borrow_mut();
+        if st.mode != Mode::Hint || !st.hints_show_ready || st.hints_in_flight {
+            return;
+        }
+        let prefix = st.hint_input.clone();
+        let hint_gen = st.hint_gen;
+        let Some(tab) = st.tabs.get(st.active_index) else {
+            return;
+        };
+        let (tab_id, wv) = (tab.id, tab.web_view.clone());
+        st.hints_in_flight = true;
+        (tab_id, wv, prefix, hint_gen)
+    };
+    let (tab_id, wv, prefix, hint_gen) = target;
+    let sent_prefix = prefix.clone();
+    let script = hints::filter_hints_js(&prefix);
+    let state_ref = Rc::clone(state);
+    wv.evaluate_javascript(
+        &script,
+        None,
+        None,
+        None::<&gio::Cancellable>,
+        move |res| {
+            let outcome = res
+                .map(|val| val.to_str().to_string())
+                .map_err(|err| err.to_string());
+            handle_hint_filter_result(&state_ref, tab_id, hint_gen, &sent_prefix, outcome);
+        },
+    );
+}
+
 fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
     let target = {
         let st = state.borrow();
@@ -2109,14 +2117,24 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
             let js_on = WebViewExt::settings(&tab.web_view)
                 .map(|s| s.enables_javascript())
                 .unwrap_or(true);
-            (tab.id, tab.web_view.clone(), js_on)
+            let live_uri = tab.web_view.uri().map(|u| u.to_string()).unwrap_or_default();
+            (tab.id, tab.web_view.clone(), js_on, tab.url.clone(), live_uri)
         })
     };
-    let Some((tab_id, wv, js_on)) = target else {
+    let Some((tab_id, wv, js_on, tab_url, live_uri)) = target else {
         return;
     };
     if !js_on {
         set_status(&state.borrow(), "Link hints require JavaScript on this tab");
+        return;
+    }
+    let effective_url = if !live_uri.is_empty() {
+        live_uri.as_str()
+    } else {
+        tab_url.as_str()
+    };
+    if effective_url.is_empty() || effective_url == "about:blank" {
+        set_status(&state.borrow(), "No clickable elements in view");
         return;
     }
 
@@ -2127,6 +2145,8 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         st.hint_input.clear();
         st.hint_gen = st.hint_gen.wrapping_add(1);
         st.hints_dirty = true;
+        st.hints_show_ready = false;
+        st.hints_in_flight = false;
         set_mode(&mut st, Mode::Hint);
         set_status(&st, "Hint: ");
         (Rc::clone(&st.picker), st.hint_gen)
@@ -2143,7 +2163,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         None,
         None::<&gio::Cancellable>,
         move |res| {
-            let need_clear = {
+            let (need_clear, flush_pending) = {
                 let Ok(mut st) = state_ref.try_borrow_mut() else {
                     return;
                 };
@@ -2154,7 +2174,8 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
                     Ok(val) => {
                         let raw = val.to_str();
                         if raw.starts_with("ok:") {
-                            false
+                            st.hints_show_ready = true;
+                            (false, !st.hint_input.is_empty())
                         } else if let Some(msg) = raw.strip_prefix("err:") {
                             let url = st
                                 .tabs
@@ -2163,40 +2184,36 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
                                 .map(|t| t.url.as_str())
                                 .unwrap_or("");
                             eprintln!("[hints] show JS error on {url}: {msg}");
-                            st.hint_input.clear();
-                            st.hint_gen = st.hint_gen.wrapping_add(1);
-                            st.hints_dirty = false;
+                            reset_hint_state(&mut st);
                             set_mode(&mut st, Mode::Normal);
                             set_status(&st, &format!("Hint failed: {msg}"));
-                            true
+                            (true, false)
                         } else {
-                            st.hint_input.clear();
-                            st.hint_gen = st.hint_gen.wrapping_add(1);
-                            st.hints_dirty = false;
+                            reset_hint_state(&mut st);
                             set_mode(&mut st, Mode::Normal);
                             set_status(&st, "No clickable elements in view");
-                            true
+                            (true, false)
                         }
                     }
                     Err(err) => {
-                        let url = st
-                            .tabs
-                            .iter()
-                            .find(|t| t.id == tab_id)
-                            .map(|t| t.url.as_str())
-                            .unwrap_or("");
+                        let url = wv_cb
+                            .uri()
+                            .map(|u| u.to_string())
+                            .filter(|u| !u.is_empty())
+                            .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
+                            .unwrap_or_default();
                         eprintln!("[hints] show evaluate_javascript failed on {url}: {err}");
-                        st.hint_input.clear();
-                        st.hint_gen = st.hint_gen.wrapping_add(1);
-                        st.hints_dirty = false;
+                        reset_hint_state(&mut st);
                         set_mode(&mut st, Mode::Normal);
                         set_status(&st, &format!("Hint failed: {err}"));
-                        true
+                        (true, false)
                     }
                 }
             };
             if need_clear {
                 clear_hints_on_webview(&wv_cb);
+            } else if flush_pending {
+                dispatch_hint_filter(&state_ref);
             }
         },
     );
@@ -2206,32 +2223,30 @@ fn handle_hint_filter_result(
     state: &Rc<RefCell<BrowserState>>,
     tab_id: u64,
     hint_gen: u64,
+    sent_prefix: &str,
     outcome: Result<String, String>,
 ) {
-    let (open_new_tab, clear_wv, focus_wv) = {
+    let (open_new_tab, clear_wv, focus_wv, flush_pending) = {
         let Ok(mut st) = state.try_borrow_mut() else {
             return;
         };
         if st.hint_gen != hint_gen || st.mode != Mode::Hint || !is_active_tab(&st, tab_id) {
             return;
         }
+        st.hints_in_flight = false;
         let active_wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
         match outcome.as_deref() {
             Ok("click") => {
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "Ready");
-                (None, None, active_wv)
+                (None, None, active_wv, false)
             }
             Ok("input") => {
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Insert);
                 set_status(&st, "Insert");
-                (None, None, None)
+                (None, None, None, false)
             }
             Ok(s) if s.starts_with("new_tab:") => {
                 let url = s.strip_prefix("new_tab:").unwrap_or_default().to_string();
@@ -2240,68 +2255,62 @@ fn handle_hint_filter_result(
                     .iter()
                     .find(|t| t.id == tab_id)
                     .map(|t| (t.container.clone(), t.private));
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "Ready");
                 (
                     tab_meta.map(|(container, private)| (url, container, private)),
                     None,
                     None,
+                    false,
                 )
             }
             Ok("miss") => {
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "No matching hint");
-                (None, active_wv.clone(), active_wv)
+                (None, active_wv.clone(), active_wv, false)
             }
             Ok("pending") => {
                 let status = format!("Hint: {}", st.hint_input);
                 set_status(&st, &status);
-                (None, None, None)
+                let dirty_prefix = st.hint_input != sent_prefix;
+                (None, None, None, dirty_prefix)
             }
             Ok(s) if s.starts_with("err:") => {
                 let msg = s.strip_prefix("err:").unwrap_or_default();
-                let url = st
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| t.url.as_str())
-                    .unwrap_or("");
+                let url = active_wv
+                    .as_ref()
+                    .and_then(WebViewExt::uri)
+                    .map(|u| u.to_string())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
+                    .unwrap_or_default();
                 eprintln!("[hints] filter JS error on {url}: {msg}");
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, &format!("Hint failed: {msg}"));
-                (None, active_wv.clone(), active_wv)
+                (None, active_wv.clone(), active_wv, false)
             }
             Ok(_) => {
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "Hint cancelled");
-                (None, active_wv.clone(), active_wv)
+                (None, active_wv.clone(), active_wv, false)
             }
             Err(err) => {
-                let url = st
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| t.url.as_str())
-                    .unwrap_or("");
+                let url = active_wv
+                    .as_ref()
+                    .and_then(WebViewExt::uri)
+                    .map(|u| u.to_string())
+                    .filter(|u| !u.is_empty())
+                    .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
+                    .unwrap_or_default();
                 eprintln!("[hints] filter evaluate_javascript failed on {url}: {err}");
-                st.hint_input.clear();
-                st.hint_gen = st.hint_gen.wrapping_add(1);
-                st.hints_dirty = false;
+                reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, &format!("Hint failed: {err}"));
-                (None, active_wv.clone(), active_wv)
+                (None, active_wv.clone(), active_wv, false)
             }
         }
     };
@@ -2313,6 +2322,8 @@ fn handle_hint_filter_result(
     }
     if let Some((url, container, private)) = open_new_tab {
         add_tab(state, Some(url), Some(container), private);
+    } else if flush_pending {
+        dispatch_hint_filter(state);
     }
 }
 
@@ -2332,9 +2343,7 @@ fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> 
         if st.mode != Mode::Hint && !st.hints_dirty {
             return None;
         }
-        st.hint_input.clear();
-        st.hint_gen = st.hint_gen.wrapping_add(1);
-        st.hints_dirty = false;
+        reset_hint_state(&mut st);
         if st.mode == Mode::Hint {
             set_mode(&mut st, Mode::Normal);
         }
