@@ -38,6 +38,7 @@ fn main() {
     let filters: Rc<RefCell<Option<Rc<blocking::FilterManager>>>> = Rc::new(RefCell::new(None));
     let session_coord = window::SessionCoordinator::new();
     let session_restored = Rc::new(Cell::new(false));
+    let web_context_configured = Rc::new(Cell::new(false));
     let app = Application::builder().application_id(APP_ID).build();
 
     let runtime_ref = Rc::clone(&runtime);
@@ -46,6 +47,7 @@ fn main() {
     let filters_ref = Rc::clone(&filters);
     let coord_ref = Rc::clone(&session_coord);
     let restored_ref = Rc::clone(&session_restored);
+    let configured_ref = Rc::clone(&web_context_configured);
     app.connect_activate(move |app| {
         let filter_mgr = {
             let mut slot = filters_ref.borrow_mut();
@@ -58,6 +60,11 @@ fn main() {
             }
         };
         let opts = runtime_ref.options();
+        if !configured_ref.replace(true) {
+            let paths = runtime_ref.paths();
+            blocking::sync_shield_disabled_file(&history_ref, &paths.shield_disabled_file);
+            blocking::configure_web_context(&paths, opts.block_enabled);
+        }
         let saved_sessions = if !restored_ref.replace(true) && opts.restore_session {
             history_ref
                 .load_sessions()

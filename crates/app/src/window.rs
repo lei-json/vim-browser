@@ -26,7 +26,7 @@ use webkit6::{
     UserMediaPermissionRequest, WebView,
 };
 
-use crate::blocking::FilterManager;
+use crate::blocking::{FilterManager, sync_shield_disabled_file};
 use crate::downloads::DownloadTracker;
 use crate::hints;
 use crate::keys::gdk_to_key_chord;
@@ -1903,7 +1903,7 @@ fn sync_all_shields(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
-    let (history, url, global_enabled, active_wv) = {
+    let (history, shield_disabled_file, url, global_enabled, active_wv) = {
         let st = state.borrow();
         let url = st
             .tabs
@@ -1911,8 +1911,10 @@ fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
             .map(|t| t.url.clone())
             .unwrap_or_default();
         let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let shield_disabled_file = st.runtime.paths().shield_disabled_file;
         (
             Rc::clone(&st.history),
+            shield_disabled_file,
             url,
             st.runtime.options().block_enabled,
             wv,
@@ -1936,6 +1938,7 @@ fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
         return;
     }
 
+    sync_shield_disabled_file(&history, &shield_disabled_file);
     sync_all_shields(state);
 
     let status = if !global_enabled {

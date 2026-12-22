@@ -1,6 +1,6 @@
 # Browser
 
-Minimal Linux browser workspace built on Wayland, GTK4, WebKitGTK 6.0, SQLite, and LuaJIT (`mlua`). It separates pure logic (`browser-core`) from the GTK4 shell (`browser-app`).
+Minimal Linux browser workspace built on Wayland, GTK4, WebKitGTK 6.0, SQLite, and LuaJIT (`mlua`). It separates pure logic (`browser-core`), the GTK4 shell (`browser-app`), and the optional WebKitGTK web-process adblock extension (`browser-adblock`).
 
 ## Dependencies
 
@@ -12,17 +12,17 @@ sudo pacman -S webkitgtk-6.0 gtk4 luajit sqlite
 
 ## Build and Test
 
-Run unit tests and lints for the headless core crate without launching a window.
+Run unit tests and lints for the headless core and adblock engine crates without launching a window.
 
 ```bash
-cargo test -p browser-core
-cargo clippy -p browser-core --all-targets
+cargo test -p browser-core -p browser-adblock
+cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Check and run the GTK4 desktop shell.
+Build the full workspace (including `target/debug/libbrowser_adblock.so`) and run the GTK4 desktop shell.
 
 ```bash
-cargo check -p browser-app
+cargo build --workspace
 cargo run -p browser-app
 ```
 
@@ -33,10 +33,12 @@ Config lives at `$XDG_CONFIG_HOME/browser/init.lua` (fallback `~/.config/browser
 Persistent state lives under `$XDG_DATA_HOME/browser` and caches live under `$XDG_CACHE_HOME/browser`.
 
 - `history.sqlite3` stores browsing history, bookmarks, per-host shield overrides, per-host allowed permissions, and saved session tabs in WAL mode.
+- `shield/shield_disabled.txt` mirrors the persisted per-host shield overrides atomically (one lowercase host per line) inside its own sandboxed read-only directory so the web-process adblock extension picks up `:shield` changes on reload without exposing `history.sqlite3` or container cookies.
+- `extensions/` holds optional web-process extensions such as `libbrowser_adblock.so`. On startup, `browser-app` checks `$XDG_DATA_HOME/browser/extensions/libbrowser_adblock.so` first and falls back to the directory containing the `browser` executable.
 - Downloads save to `$XDG_DOWNLOAD_DIR` (fallback `~/Downloads`) with sanitized, collision-free filenames.
 - `containers/<name>/` isolates cookies, storage, and caches per named container via `webkit6::NetworkSession`.
 - Private windows and tabs use an ephemeral `NetworkSession`.
-- Content blocker lists load from `$XDG_CONFIG_HOME/browser/filters/*.json` (Safari/WebKit JSON format) alongside the built-in starter list, with compiled filters cached under `$XDG_CACHE_HOME/browser/filters/`. An atomic `manifest.tsv` records each filter's size and stamp (FNV-1a hash for `starter`, mtime for user JSON) so warm launches call `store.load(...)` without reading unchanged rule files. Set `BROWSER_PROFILE=1` to print per-filter load/compile timings to stderr. Run `scripts/update-filters.py` to fetch EasyList, EasyPrivacy, and Peter Lowe host rules, apply `@@||domain^` allowlist subtractions, skip protected Google API/CDN hosts, and write chunked files (`<= 40,000` rules each) atomically.
+- Content blocker lists load from `$XDG_CONFIG_HOME/browser/filters/*.json` (Safari/WebKit JSON format) alongside the built-in starter list, with compiled filters cached under `$XDG_CACHE_HOME/browser/filters/`. An atomic `manifest.tsv` records each filter's size and stamp (FNV-1a hash for `starter`, mtime for user JSON) so warm launches call `store.load(...)` without reading unchanged rule files. When `libbrowser_adblock.so` is present and `block_enabled` is true, `crates/adblock-ext` also loads all `*.txt` ABP/uBlock filter lists from `$XDG_CONFIG_HOME/browser/filters/` inside the WebKit web process for request blocking, cosmetic element hiding, and scriptlet injection wrapped in `try/catch`. Tier-1 JSON rules keep working cleanly even if `libbrowser_adblock.so` is absent. Set `BROWSER_PROFILE=1` to print per-filter and extension load timings to stderr. Run `scripts/update-filters.py --save-raw` to fetch EasyList, EasyPrivacy, and Peter Lowe host rules, apply `@@||domain^` allowlist subtractions, skip protected Google API/CDN hosts, write chunked JSON files (`<= 40,000` rules each) atomically, and save raw ABP lists (`easylist-raw.txt`, `easyprivacy-raw.txt`) atomically for `browser-adblock`.
 - Lua modules load from `$XDG_CONFIG_HOME/browser/lua/` and `$XDG_DATA_HOME/browser/plugins/*/lua/`.
 
 ## Keybinds and Reload Model

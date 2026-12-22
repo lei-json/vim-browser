@@ -6,14 +6,15 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant, UNIX_EPOCH};
 
-use browser_core::{STARTER_FILTERS_JSON, XdgPaths};
+use browser_core::{HistoryStore, STARTER_FILTERS_JSON, XdgPaths};
 use gtk4::{gio, glib};
-use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager};
+use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager, WebContext};
 
 type FilterReadyListener = Rc<dyn Fn()>;
 type ManifestMap = HashMap<String, (u64, String)>;
 
 const MANIFEST_FILENAME: &str = "manifest.tsv";
+const ADBLOCK_EXT_LIB: &str = "libbrowser_adblock.so";
 
 enum FilterSource {
     Static(&'static [u8]),
@@ -348,6 +349,91 @@ fn sanitize_filter_id(raw: &str) -> String {
     }
 }
 
+pub fn sync_shield_disabled_file(history: &HistoryStore, path: &Path) {
+    let hosts = match history.list_shield_disabled() {
+        Ok(hosts) => hosts,
+        Err(err) => {
+            eprintln!("failed to list shield-disabled hosts: {err}");
+            return;
+        }
+    };
+    if let Err(err) = write_hosts_atomic(path, &hosts) {
+        eprintln!("failed to sync {}: {err}", path.display());
+    }
+}
+
+fn write_hosts_atomic(path: &Path, hosts: &[String]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("shield_disabled"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    let mut content = hosts.join("\n");
+    if !content.is_empty() {
+        content.push('\n');
+    }
+    fs::write(&tmp_path, content)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+pub fn find_adblock_extension_dir(paths: &XdgPaths) -> Option<PathBuf> {
+    let exe_dir = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    find_adblock_extension_dir_in(paths, exe_dir.as_deref())
+}
+
+fn find_adblock_extension_dir_in(paths: &XdgPaths, exe_dir: Option<&Path>) -> Option<PathBuf> {
+    if paths.extensions_dir.join(ADBLOCK_EXT_LIB).is_file() {
+        return Some(paths.extensions_dir.clone());
+    }
+    if let Some(dir) = exe_dir
+        && dir.join(ADBLOCK_EXT_LIB).is_file()
+    {
+        return Some(dir.to_path_buf());
+    }
+    None
+}
+
+pub fn configure_web_context(paths: &XdgPaths, block_enabled: bool) {
+    if !block_enabled {
+        return;
+    }
+    let Some(ext_dir) = find_adblock_extension_dir(paths) else {
+        return;
+    };
+    let Some(ctx) = WebContext::default() else {
+        return;
+    };
+    ctx.add_path_to_sandbox(&ext_dir, true);
+    ctx.add_path_to_sandbox(&paths.filters_dir, true);
+    if let Some(shield_dir) = paths.shield_disabled_file.parent() {
+        let _ = fs::create_dir_all(shield_dir);
+        ctx.add_path_to_sandbox(shield_dir, true);
+    }
+
+    let ext_dir_str = ext_dir.to_string_lossy().into_owned();
+    let user_data = glib::Variant::from(format!(
+        "1\t{}\t{}",
+        paths.filters_dir.to_string_lossy(),
+        paths.shield_disabled_file.to_string_lossy()
+    ));
+    ctx.connect_initialize_web_process_extensions(move |web_ctx| {
+        web_ctx.set_web_process_extensions_directory(&ext_dir_str);
+        web_ctx.set_web_process_extensions_initialization_user_data(&user_data);
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -380,5 +466,43 @@ mod tests {
         assert_eq!(a, b);
         assert_ne!(a, c);
         assert_eq!(a.len(), 16);
+    }
+
+    #[test]
+    fn finds_adblock_extension_and_syncs_shield_disabled_file() {
+        let base = env::temp_dir().join(format!("browser-app-blocking-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let paths = XdgPaths::from_base_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+        let exe_dir = base.join("bin");
+        fs::create_dir_all(&exe_dir).unwrap();
+        assert_eq!(find_adblock_extension_dir_in(&paths, Some(&exe_dir)), None);
+
+        fs::write(exe_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
+        assert_eq!(
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir)),
+            Some(exe_dir.clone())
+        );
+
+        fs::create_dir_all(&paths.extensions_dir).unwrap();
+        fs::write(paths.extensions_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
+        assert_eq!(
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir)),
+            Some(paths.extensions_dir.clone())
+        );
+
+        let history = HistoryStore::open_in_memory().unwrap();
+        history.set_shield_disabled("Z.Example", true).unwrap();
+        history.set_shield_disabled("a.example", true).unwrap();
+        sync_shield_disabled_file(&history, &paths.shield_disabled_file);
+        assert_eq!(
+            fs::read_to_string(&paths.shield_disabled_file).unwrap(),
+            "a.example\nz.example\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
