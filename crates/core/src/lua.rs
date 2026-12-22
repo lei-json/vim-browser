@@ -391,6 +391,7 @@ impl BrowserRuntime {
             ParsedCommand::Bookmark(_) => self.push_effect(HostEffect::BookmarkPage),
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
             ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
+            ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
             ParsedCommand::Help => {
                 let bindings = self.inner.borrow().live.keymap.list_all();
                 self.push_effect(HostEffect::ShowKeymapList(bindings));
@@ -533,6 +534,17 @@ impl BrowserRuntime {
                     "search_url_template" => {
                         Value::String(lua.create_string(&o.search_url_template)?)
                     }
+                    "password_provider" => {
+                        Value::String(lua.create_string(&o.password_provider)?)
+                    }
+                    "password_db" => match &o.password_db {
+                        Some(db) => Value::String(lua.create_string(db)?),
+                        None => Value::Nil,
+                    },
+                    "password_command" => match &o.password_command {
+                        Some(cmd) => Value::String(lua.create_string(cmd)?),
+                        None => Value::Nil,
+                    },
                     _ => Value::Nil,
                 };
                 Ok(val)
@@ -603,6 +615,18 @@ impl BrowserRuntime {
                     "search_url_template" => {
                         state.options.search_url_template =
                             expect_string(val, "search_url_template")?;
+                    }
+                    "password_provider" => {
+                        state.options.password_provider =
+                            expect_string(val, "password_provider")?;
+                    }
+                    "password_db" => {
+                        state.options.password_db =
+                            expect_optional_string(val, "password_db")?;
+                    }
+                    "password_command" => {
+                        state.options.password_command =
+                            expect_optional_string(val, "password_command")?;
                     }
                     other => {
                         return Err(mlua::Error::external(format!("unknown option '{other}'")));
@@ -1024,6 +1048,24 @@ fn expect_string(value: Value, name: &str) -> LuaResult<String> {
     }
 }
 
+fn expect_optional_string(value: Value, name: &str) -> LuaResult<Option<String>> {
+    match value {
+        Value::Nil => Ok(None),
+        Value::String(s) => {
+            let owned = s.to_str()?.to_owned();
+            if owned.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(owned))
+            }
+        }
+        other => Err(mlua::Error::external(format!(
+            "option '{name}' expects string or nil, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 fn expect_bool(value: Value, name: &str) -> LuaResult<bool> {
     match value {
         Value::Boolean(b) => Ok(b),
@@ -1370,6 +1412,74 @@ mod tests {
         assert_eq!(
             rt.handle_key(Mode::Normal, big_r),
             (KeyHandleResult::Matched, vec![HostEffect::ToggleReader])
+        );
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn exposes_password_options_commands_and_actions() {
+        let paths = temp_paths("passwords");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        assert_eq!(rt.options().password_provider, "auto");
+        assert_eq!(rt.options().password_db, None);
+        assert_eq!(rt.options().password_command, None);
+
+        rt.load_lua(
+            r#"
+            assert(b.opt.password_provider == "auto")
+            assert(b.opt.password_db == nil)
+            assert(b.opt.password_command == nil)
+            b.opt.password_provider = "keepassxc"
+            b.opt.password_db = "/tmp/vault.kdbx"
+            b.opt.password_command = "my-pw-cmd"
+            assert(b.opt.password_provider == "keepassxc")
+            assert(b.opt.password_db == "/tmp/vault.kdbx")
+            assert(b.opt.password_command == "my-pw-cmd")
+            b.opt.password_command = nil
+            assert(b.opt.password_command == nil)
+            b.keymap.set("n", "<Leader>pf", "pw_fill")
+            b.keymap.set("n", "<Leader>pu", "pw_user")
+            b.keymap.set("n", "<Leader>pc", "pw_copy")
+            b.keymap.set("n", "<Leader>pg", "pw_generate")
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+
+        assert_eq!(rt.options().password_provider, "keepassxc");
+        assert_eq!(rt.options().password_db.as_deref(), Some("/tmp/vault.kdbx"));
+        assert_eq!(rt.options().password_command, None);
+
+        assert_eq!(
+            rt.run_command(":pw"),
+            (
+                Ok(()),
+                vec![HostEffect::Password(crate::passwords::PasswordMode::Fill)]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":pw user"),
+            (
+                Ok(()),
+                vec![HostEffect::Password(crate::passwords::PasswordMode::User)]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":pw copy"),
+            (
+                Ok(()),
+                vec![HostEffect::Password(crate::passwords::PasswordMode::Copy)]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":pw gen 24"),
+            (
+                Ok(()),
+                vec![HostEffect::Password(
+                    crate::passwords::PasswordMode::Generate(Some(24))
+                )]
+            )
         );
 
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());

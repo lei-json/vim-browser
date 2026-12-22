@@ -4,6 +4,7 @@ use crate::config::ContainerId;
 use crate::fuzzy::PickerSource;
 use crate::keymap::{BindingInfo, CallbackId};
 use crate::mode::Mode;
+use crate::passwords::PasswordMode;
 use crate::permissions::PermissionKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,6 +100,7 @@ pub enum Action {
     ClearHistoryPrompt,
     SavePage,
     PrintPage,
+    Password(PasswordMode),
 
     // Find
     FindOpen { links_only: bool },
@@ -180,6 +182,11 @@ impl Action {
             Action::ClearHistoryPrompt => "clear_history_prompt".to_string(),
             Action::SavePage => "save_page".to_string(),
             Action::PrintPage => "print_page".to_string(),
+            Action::Password(PasswordMode::Fill) => "pw_fill".to_string(),
+            Action::Password(PasswordMode::User) => "pw_user".to_string(),
+            Action::Password(PasswordMode::Copy) => "pw_copy".to_string(),
+            Action::Password(PasswordMode::Generate(None)) => "pw_generate".to_string(),
+            Action::Password(PasswordMode::Generate(Some(len))) => format!("pw_generate({len})"),
             Action::FindOpen { links_only: false } => "find_open".to_string(),
             Action::FindOpen { links_only: true } => "find_links".to_string(),
             Action::FindNext => "find_next".to_string(),
@@ -254,6 +261,7 @@ impl Action {
             Action::ClearHistoryPrompt => HostEffect::ClearHistoryPrompt,
             Action::SavePage => HostEffect::SavePage,
             Action::PrintPage => HostEffect::PrintPage,
+            Action::Password(mode) => HostEffect::Password(*mode),
             Action::FindOpen { links_only } => HostEffect::FindOpen {
                 links_only: *links_only,
             },
@@ -324,6 +332,10 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "clear_history_prompt" | "clear_history" => Some(Action::ClearHistoryPrompt),
         "save_page" => Some(Action::SavePage),
         "print_page" | "print" => Some(Action::PrintPage),
+        "pw_fill" => Some(Action::Password(PasswordMode::Fill)),
+        "pw_user" => Some(Action::Password(PasswordMode::User)),
+        "pw_copy" => Some(Action::Password(PasswordMode::Copy)),
+        "pw_generate" | "pw_gen" => Some(Action::Password(PasswordMode::Generate(None))),
         "find_open" | "find" => Some(Action::FindOpen { links_only: false }),
         "find_links" => Some(Action::FindOpen { links_only: true }),
         "find_next" => Some(Action::FindNext),
@@ -414,6 +426,7 @@ pub enum HostEffect {
     ClearHistoryPrompt,
     SavePage,
     PrintPage,
+    Password(PasswordMode),
     FindOpen {
         links_only: bool,
     },
@@ -503,6 +516,37 @@ mod tests {
         assert_eq!(
             Action::ToggleReader.to_host_effect(),
             Some(HostEffect::ToggleReader)
+        );
+        assert_eq!(
+            parse_action_name("pw_fill"),
+            Some(Action::Password(PasswordMode::Fill))
+        );
+        assert_eq!(
+            parse_action_name("pw_user"),
+            Some(Action::Password(PasswordMode::User))
+        );
+        assert_eq!(
+            parse_action_name("pw_copy"),
+            Some(Action::Password(PasswordMode::Copy))
+        );
+        assert_eq!(
+            parse_action_name("pw_generate"),
+            Some(Action::Password(PasswordMode::Generate(None)))
+        );
+        assert_eq!(Action::Password(PasswordMode::Fill).label(), "pw_fill");
+        assert_eq!(Action::Password(PasswordMode::User).label(), "pw_user");
+        assert_eq!(Action::Password(PasswordMode::Copy).label(), "pw_copy");
+        assert_eq!(
+            Action::Password(PasswordMode::Generate(None)).label(),
+            "pw_generate"
+        );
+        assert_eq!(
+            Action::Password(PasswordMode::Generate(Some(24))).label(),
+            "pw_generate(24)"
+        );
+        assert_eq!(
+            Action::Password(PasswordMode::Copy).to_host_effect(),
+            Some(HostEffect::Password(PasswordMode::Copy))
         );
         assert_eq!(parse_action_name("does_not_exist"), None);
     }

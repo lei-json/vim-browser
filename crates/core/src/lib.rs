@@ -10,6 +10,7 @@ pub mod key;
 pub mod keymap;
 pub mod lua;
 pub mod mode;
+pub mod passwords;
 pub mod permissions;
 pub mod url;
 
@@ -27,5 +28,9 @@ pub use key::{Key, KeyChord, KeyParseError, KeySeq, Modifiers, parse_key_seq};
 pub use keymap::{Binding, BindingId, BindingInfo, CallbackId, KeyMatch, Keymap};
 pub use lua::{BrowserRuntime, KeyHandleResult};
 pub use mode::{Mode, ModeMask};
+pub use passwords::{
+    DEFAULT_PASSWORD_LEN, PasswordEntry, PasswordMode, PasswordProvider, generate_password,
+    parse_credential_output, suggest_save_filename,
+};
 pub use permissions::PermissionKind;
 pub use url::{resolve_input, sanitize_navigation_url, strip_tracking_params, upgrade_to_https};

@@ -87,6 +87,9 @@ pub struct Options {
     pub https_only: bool,
     pub restore_session: bool,
     pub search_url_template: String,
+    pub password_provider: String,
+    pub password_db: Option<String>,
+    pub password_command: Option<String>,
 }
 
 impl Default for Options {
@@ -104,6 +107,9 @@ impl Default for Options {
             https_only: true,
             restore_session: true,
             search_url_template: "https://duckduckgo.com/?q={query}".to_string(),
+            password_provider: "auto".to_string(),
+            password_db: None,
+            password_command: None,
         }
     }
 }

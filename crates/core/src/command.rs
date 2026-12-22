@@ -4,6 +4,7 @@ use std::fmt;
 use crate::action::{PermAction, ShieldArg};
 use crate::config::ContainerId;
 use crate::mode::Mode;
+use crate::passwords::PasswordMode;
 use crate::permissions::PermissionKind;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +50,7 @@ pub enum ParsedCommand {
     Bookmark(Option<String>),
     Source,
     Reader,
+    Password(PasswordMode),
     Help,
     Custom {
         name: String,
@@ -256,6 +258,43 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
+        "pw" | "passwords" => {
+            let parts = split_args(rest);
+            match parts.as_slice() {
+                [] => Ok(ParsedCommand::Password(PasswordMode::Fill)),
+                [sub] if sub.eq_ignore_ascii_case("fill") => {
+                    Ok(ParsedCommand::Password(PasswordMode::Fill))
+                }
+                [sub] if sub.eq_ignore_ascii_case("user") => {
+                    Ok(ParsedCommand::Password(PasswordMode::User))
+                }
+                [sub] if sub.eq_ignore_ascii_case("copy") || sub.eq_ignore_ascii_case("pass") => {
+                    Ok(ParsedCommand::Password(PasswordMode::Copy))
+                }
+                [sub]
+                    if sub.eq_ignore_ascii_case("gen") || sub.eq_ignore_ascii_case("generate") =>
+                {
+                    Ok(ParsedCommand::Password(PasswordMode::Generate(None)))
+                }
+                [sub, len_raw]
+                    if sub.eq_ignore_ascii_case("gen") || sub.eq_ignore_ascii_case("generate") =>
+                {
+                    let len = len_raw.parse::<usize>().ok().filter(|&n| n > 0).ok_or_else(
+                        || CommandParseError::InvalidArg {
+                            cmd: "pw",
+                            detail: format!("expected positive length (got '{len_raw}')"),
+                        },
+                    )?;
+                    Ok(ParsedCommand::Password(PasswordMode::Generate(Some(len))))
+                }
+                _ => Err(CommandParseError::InvalidArg {
+                    cmd: "pw",
+                    detail: format!(
+                        "expected fill, user, copy, or gen [len] (got '{rest}')"
+                    ),
+                }),
+            }
+        }
         "help" => Ok(ParsedCommand::Help),
         _ => Ok(ParsedCommand::Custom {
             name,
@@ -385,6 +424,38 @@ mod tests {
         assert_eq!(parse_command(":reload-config").unwrap(), ParsedCommand::Source);
         assert_eq!(parse_command(":reader").unwrap(), ParsedCommand::Reader);
         assert_eq!(
+            parse_command(":pw").unwrap(),
+            ParsedCommand::Password(PasswordMode::Fill)
+        );
+        assert_eq!(
+            parse_command(":pw fill").unwrap(),
+            ParsedCommand::Password(PasswordMode::Fill)
+        );
+        assert_eq!(
+            parse_command(":pw user").unwrap(),
+            ParsedCommand::Password(PasswordMode::User)
+        );
+        assert_eq!(
+            parse_command(":pw copy").unwrap(),
+            ParsedCommand::Password(PasswordMode::Copy)
+        );
+        assert_eq!(
+            parse_command(":pw pass").unwrap(),
+            ParsedCommand::Password(PasswordMode::Copy)
+        );
+        assert_eq!(
+            parse_command(":passwords copy").unwrap(),
+            ParsedCommand::Password(PasswordMode::Copy)
+        );
+        assert_eq!(
+            parse_command(":pw gen").unwrap(),
+            ParsedCommand::Password(PasswordMode::Generate(None))
+        );
+        assert_eq!(
+            parse_command(":pw generate 24").unwrap(),
+            ParsedCommand::Password(PasswordMode::Generate(Some(24)))
+        );
+        assert_eq!(
             parse_command(":work docs \"rust book\"").unwrap(),
             ParsedCommand::Custom {
                 name: "work".into(),
@@ -402,6 +473,10 @@ mod tests {
         assert!(parse_command(":shield maybe").is_err());
         assert!(parse_command(":session save").is_err());
         assert!(parse_command(":reader extra").is_err());
+        assert!(parse_command(":pw foo").is_err());
+        assert!(parse_command(":pw gen 0").is_err());
+        assert!(parse_command(":pw gen abc").is_err());
+        assert!(parse_command(":pw fill extra").is_err());
         assert!(parse_command(":perm bogus").is_err());
         assert!(parse_command(":perm allow bogus").is_err());
         assert!(parse_command(":perm deny bogus").is_err());
