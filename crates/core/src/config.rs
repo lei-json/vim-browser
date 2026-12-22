@@ -128,6 +128,7 @@ pub struct XdgPaths {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub filter_store_dir: PathBuf,
+    pub adblock_cache_dir: PathBuf,
     pub plugins_dir: PathBuf,
     pub extensions_dir: PathBuf,
     pub history_db: PathBuf,
@@ -169,6 +170,7 @@ impl XdgPaths {
         let history_db = data_dir.join("history.sqlite3");
         let shield_disabled_file = data_dir.join("shield").join("shield_disabled.txt");
         let filter_store_dir = cache_dir.join("filters");
+        let adblock_cache_dir = cache_dir.join("adblock");
         let downloads_dir = data_dir.join("downloads");
         Self {
             config_dir,
@@ -177,6 +179,7 @@ impl XdgPaths {
             data_dir,
             cache_dir,
             filter_store_dir,
+            adblock_cache_dir,
             plugins_dir,
             extensions_dir,
             history_db,

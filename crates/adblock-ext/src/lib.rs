@@ -79,8 +79,13 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
     let started = Instant::now();
     let engine = AdblockEngine::load(config);
     if profile {
+        let mode = if engine.loaded_from_cache() {
+            "cached"
+        } else {
+            "parsed"
+        };
         eprintln!(
-            "[adblock-ext] loaded {} rule file(s) in {}ms",
+            "[adblock-ext] loaded {} rule file(s) ({mode}) in {}ms",
             engine.rule_file_count(),
             started.elapsed().as_millis()
         );

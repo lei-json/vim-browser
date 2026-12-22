@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant, UNIX_EPOCH};
 
+use adblock::Engine;
+use adblock::lists::{FilterSet, ParseOptions};
 use browser_core::{HistoryStore, STARTER_FILTERS_JSON, XdgPaths};
 use gtk4::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager, WebContext};
@@ -15,6 +17,8 @@ type ManifestMap = HashMap<String, (u64, String)>;
 
 const MANIFEST_FILENAME: &str = "manifest.tsv";
 const ADBLOCK_EXT_LIB: &str = "libbrowser_adblock.so";
+const ADBLOCK_CACHE_DATA_FILENAME: &str = "engine.dat";
+const ADBLOCK_CACHE_STAMP_FILENAME: &str = "engine.stamp";
 
 enum FilterSource {
     Static(&'static [u8]),
@@ -414,23 +418,143 @@ pub fn configure_web_context(paths: &XdgPaths, block_enabled: bool) {
     let Some(ctx) = WebContext::default() else {
         return;
     };
+    let _ = fs::create_dir_all(&paths.adblock_cache_dir);
     ctx.add_path_to_sandbox(&ext_dir, true);
     ctx.add_path_to_sandbox(&paths.filters_dir, true);
+    ctx.add_path_to_sandbox(&paths.adblock_cache_dir, true);
     if let Some(shield_dir) = paths.shield_disabled_file.parent() {
         let _ = fs::create_dir_all(shield_dir);
         ctx.add_path_to_sandbox(shield_dir, true);
     }
 
+    let filters_dir = paths.filters_dir.clone();
+    let cache_dir = paths.adblock_cache_dir.clone();
+    let profile = env::var("BROWSER_PROFILE").is_ok_and(|v| v == "1");
+    std::thread::spawn(move || {
+        refresh_adblock_engine_cache(&filters_dir, &cache_dir, profile);
+    });
+
     let ext_dir_str = ext_dir.to_string_lossy().into_owned();
     let user_data = glib::Variant::from(format!(
-        "1\t{}\t{}",
+        "1\t{}\t{}\t{}",
         paths.filters_dir.to_string_lossy(),
-        paths.shield_disabled_file.to_string_lossy()
+        paths.shield_disabled_file.to_string_lossy(),
+        paths.adblock_cache_dir.to_string_lossy()
     ));
     ctx.connect_initialize_web_process_extensions(move |web_ctx| {
         web_ctx.set_web_process_extensions_directory(&ext_dir_str);
         web_ctx.set_web_process_extensions_initialization_user_data(&user_data);
     });
+}
+
+fn refresh_adblock_engine_cache(filters_dir: &Path, cache_dir: &Path, profile: bool) {
+    let (files, stamp) = list_abp_filter_files_and_stamp(filters_dir);
+    if files.is_empty() {
+        return;
+    }
+    let data_path = cache_dir.join(ADBLOCK_CACHE_DATA_FILENAME);
+    let stamp_path = cache_dir.join(ADBLOCK_CACHE_STAMP_FILENAME);
+    if data_path.is_file()
+        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
+    {
+        return;
+    }
+
+    let started = Instant::now();
+    let mut filter_set = FilterSet::new(false);
+    let mut loaded = 0usize;
+    for path in &files {
+        match fs::read_to_string(path) {
+            Ok(content) => {
+                filter_set.add_filter_list(content, ParseOptions::default());
+                loaded += 1;
+            }
+            Err(err) => {
+                eprintln!("[adblock-cache] failed to read {}: {err}", path.display());
+            }
+        }
+    }
+    if loaded == 0 {
+        return;
+    }
+    let bytes = Engine::new_with_filter_set(filter_set).serialize();
+    if let Err(err) = write_bytes_atomic(&data_path, &bytes) {
+        eprintln!("[adblock-cache] failed to write {}: {err}", data_path.display());
+        return;
+    }
+    if let Err(err) = write_bytes_atomic(&stamp_path, stamp.as_bytes()) {
+        eprintln!("[adblock-cache] failed to write {}: {err}", stamp_path.display());
+        return;
+    }
+    if profile {
+        eprintln!(
+            "[adblock-cache] built {} ({} bytes from {} file(s)) in {}ms",
+            data_path.display(),
+            bytes.len(),
+            loaded,
+            started.elapsed().as_millis()
+        );
+    }
+}
+
+fn list_abp_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String) {
+    let Ok(entries) = fs::read_dir(filters_dir) else {
+        return (Vec::new(), String::new());
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        })
+        .collect();
+    files.sort();
+
+    let mut stamp = String::new();
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        let (len, mtime_str) = match fs::metadata(path) {
+            Ok(meta) => {
+                let mtime = metadata_mtime_stamp(&meta).unwrap_or_else(|| "0:0".to_string());
+                (meta.len(), mtime)
+            }
+            Err(_) => (0, "0:0".to_string()),
+        };
+        stamp.push_str(name);
+        stamp.push('\t');
+        stamp.push_str(&len.to_string());
+        stamp.push('\t');
+        stamp.push_str(&mtime_str);
+        stamp.push('\n');
+    }
+    (files, stamp)
+}
+
+fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cache"),
+        std::process::id()
+    );
+    let tmp_path = path.with_file_name(tmp_name);
+    fs::write(&tmp_path, content)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
 }
 
 #[cfg(test)]

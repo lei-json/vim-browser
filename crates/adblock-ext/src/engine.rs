@@ -8,12 +8,15 @@ use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 
 const DISABLED_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
+const CACHE_DATA_FILENAME: &str = "engine.dat";
+const CACHE_STAMP_FILENAME: &str = "engine.stamp";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdblockConfig {
     pub enabled: bool,
     pub filters_dir: PathBuf,
     pub shield_disabled_file: PathBuf,
+    pub cache_dir: Option<PathBuf>,
 }
 
 pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
@@ -21,6 +24,7 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
     let enabled_raw = parts.next()?;
     let filters_dir = parts.next()?;
     let shield_disabled_file = parts.next()?;
+    let cache_dir = parts.next();
     if parts.next().is_some() {
         return None;
     }
@@ -32,10 +36,16 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
     if filters_dir.is_empty() || shield_disabled_file.is_empty() {
         return None;
     }
+    let cache_dir = match cache_dir {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        Some(_) => return None,
+        None => None,
+    };
     Some(AdblockConfig {
         enabled,
         filters_dir: PathBuf::from(filters_dir),
         shield_disabled_file: PathBuf::from(shield_disabled_file),
+        cache_dir,
     })
 }
 
@@ -47,14 +57,15 @@ pub struct AdblockEngine {
     disabled_hosts: HashSet<String>,
     last_disabled_check: Option<Instant>,
     rule_file_count: usize,
+    loaded_from_cache: bool,
 }
 
 impl AdblockEngine {
     pub fn load(config: AdblockConfig) -> Self {
-        let (engine, rule_file_count) = if config.enabled {
-            load_engine_from_dir(&config.filters_dir)
+        let (engine, rule_file_count, loaded_from_cache) = if config.enabled {
+            load_engine_from_cache_or_dir(&config.filters_dir, config.cache_dir.as_deref())
         } else {
-            (Engine::default(), 0)
+            (Engine::default(), 0, false)
         };
         let mut instance = Self {
             enabled: config.enabled,
@@ -64,6 +75,7 @@ impl AdblockEngine {
             disabled_hosts: HashSet::new(),
             last_disabled_check: None,
             rule_file_count,
+            loaded_from_cache,
         };
         instance.refresh_disabled_hosts();
         instance
@@ -71,6 +83,10 @@ impl AdblockEngine {
 
     pub fn rule_file_count(&self) -> usize {
         self.rule_file_count
+    }
+
+    pub fn loaded_from_cache(&self) -> bool {
+        self.loaded_from_cache
     }
 
     pub fn refresh_disabled_hosts(&mut self) {
@@ -147,9 +163,41 @@ impl AdblockEngine {
     }
 }
 
-fn load_engine_from_dir(filters_dir: &Path) -> (Engine, usize) {
+fn load_engine_from_cache_or_dir(
+    filters_dir: &Path,
+    cache_dir: Option<&Path>,
+) -> (Engine, usize, bool) {
+    let (files, stamp) = list_filter_files_and_stamp(filters_dir);
+    if files.is_empty() {
+        return (Engine::default(), 0, false);
+    }
+
+    if let Some(dir) = cache_dir
+        && let Some(engine) = try_load_cached_engine(dir, &stamp)
+    {
+        return (engine, files.len(), true);
+    }
+
+    let (engine, loaded) = load_engine_from_files(&files);
+    (engine, loaded, false)
+}
+
+fn try_load_cached_engine(cache_dir: &Path, expected_stamp: &str) -> Option<Engine> {
+    let stamp_path = cache_dir.join(CACHE_STAMP_FILENAME);
+    let data_path = cache_dir.join(CACHE_DATA_FILENAME);
+    let saved_stamp = fs::read_to_string(stamp_path).ok()?;
+    if saved_stamp != expected_stamp {
+        return None;
+    }
+    let bytes = fs::read(data_path).ok()?;
+    let mut engine = Engine::default();
+    engine.deserialize(&bytes).ok()?;
+    Some(engine)
+}
+
+fn list_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String) {
     let Ok(entries) = fs::read_dir(filters_dir) else {
-        return (Engine::default(), 0);
+        return (Vec::new(), String::new());
     };
     let mut files: Vec<PathBuf> = entries
         .flatten()
@@ -164,10 +212,41 @@ fn load_engine_from_dir(filters_dir: &Path) -> (Engine, usize) {
         .collect();
     files.sort();
 
+    let mut stamp = String::new();
+    for path in &files {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        let (len, mtime_str) = match fs::metadata(path) {
+            Ok(meta) => {
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or_else(
+                        || "0:0".to_string(),
+                        |d| format!("{}:{}", d.as_secs(), d.subsec_nanos()),
+                    );
+                (meta.len(), mtime)
+            }
+            Err(_) => (0, "0:0".to_string()),
+        };
+        stamp.push_str(name);
+        stamp.push('\t');
+        stamp.push_str(&len.to_string());
+        stamp.push('\t');
+        stamp.push_str(&mtime_str);
+        stamp.push('\n');
+    }
+    (files, stamp)
+}
+
+fn load_engine_from_files(files: &[PathBuf]) -> (Engine, usize) {
     let mut filter_set = FilterSet::new(false);
     let mut loaded = 0usize;
     for path in files {
-        match fs::read_to_string(&path) {
+        match fs::read_to_string(path) {
             Ok(content) => {
                 filter_set.add_filter_list(content, ParseOptions::default());
                 loaded += 1;
@@ -315,13 +394,23 @@ mod tests {
             enabled.shield_disabled_file,
             PathBuf::from("/var/shield_disabled.txt")
         );
+        assert_eq!(enabled.cache_dir, None);
+
+        let with_cache =
+            parse_user_data("1\t/etc/filters\t/var/shield_disabled.txt\t/var/cache/adblock")
+                .unwrap();
+        assert_eq!(
+            with_cache.cache_dir,
+            Some(PathBuf::from("/var/cache/adblock"))
+        );
 
         let disabled = parse_user_data("0\t/a\t/b").unwrap();
         assert!(!disabled.enabled);
 
         assert!(parse_user_data("").is_none());
         assert!(parse_user_data("1\t/a").is_none());
-        assert!(parse_user_data("1\t/a\t/b\textra").is_none());
+        assert!(parse_user_data("1\t/a\t/b\t").is_none());
+        assert!(parse_user_data("1\t/a\t/b\t/c\textra").is_none());
         assert!(parse_user_data("2\t/a\t/b").is_none());
         assert!(parse_user_data("1\t\t/b").is_none());
         assert!(parse_user_data("1\t/a\t").is_none());
@@ -334,11 +423,65 @@ mod tests {
             enabled: true,
             filters_dir: dir.clone(),
             shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: None,
         };
         let mut engine = AdblockEngine::load(cfg);
         assert_eq!(engine.rule_file_count(), 0);
+        assert!(!engine.loaded_from_cache());
         assert!(!engine.should_block("https://ads.example/a.js", "https://news.example/", "script"));
         assert!(engine.cosmetic_payload("https://news.example/").is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deserializes_valid_cache_and_falls_back_on_stale_or_corrupt() {
+        let dir = make_temp_dir("cache");
+        let filters = dir.join("filters");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&filters).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(filters.join("rules.txt"), "||ads.example^$third-party\n").unwrap();
+
+        let (files, stamp) = list_filter_files_and_stamp(&filters);
+        let (built, _) = load_engine_from_files(&files);
+        fs::write(cache.join(CACHE_DATA_FILENAME), built.serialize()).unwrap();
+        fs::write(cache.join(CACHE_STAMP_FILENAME), &stamp).unwrap();
+
+        let mut cached = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters.clone(),
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: Some(cache.clone()),
+        });
+        assert!(cached.loaded_from_cache());
+        assert!(cached.should_block("https://ads.example/a.js", "https://news.example/", "script"));
+
+        // Corrupt payload falls back cleanly to raw text parsing.
+        fs::write(cache.join(CACHE_DATA_FILENAME), b"not-valid-cache").unwrap();
+        let mut corrupt_fallback = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters.clone(),
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: Some(cache.clone()),
+        });
+        assert!(!corrupt_fallback.loaded_from_cache());
+        assert!(corrupt_fallback.should_block(
+            "https://ads.example/a.js",
+            "https://news.example/",
+            "script"
+        ));
+
+        // Stale stamp falls back cleanly to raw text parsing.
+        fs::write(cache.join(CACHE_DATA_FILENAME), built.serialize()).unwrap();
+        fs::write(cache.join(CACHE_STAMP_FILENAME), "rules.txt\t1\t0:0\n").unwrap();
+        let stale_fallback = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters,
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: Some(cache),
+        });
+        assert!(!stale_fallback.loaded_from_cache());
+
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -358,6 +501,7 @@ mod tests {
             enabled: true,
             filters_dir: filters.clone(),
             shield_disabled_file: shield_file.clone(),
+            cache_dir: None,
         });
         assert_eq!(engine.rule_file_count(), 1);
         assert!(engine.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
@@ -391,6 +535,7 @@ mod tests {
             enabled: false,
             filters_dir: filters,
             shield_disabled_file: shield_file,
+            cache_dir: None,
         });
         assert!(!disabled.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
 
@@ -409,6 +554,7 @@ mod tests {
             enabled: true,
             filters_dir: filters,
             shield_disabled_file: shield_file.clone(),
+            cache_dir: None,
         });
 
         let (selectors, _) = engine.cosmetic_payload("https://news.example/article").unwrap();
