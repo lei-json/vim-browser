@@ -1,0 +1,41 @@
+# Noodle overnight loop — Cursor cloud path (option C)
+#
+# BLOCKED: poteto/noodle plan #69 — CursorBackend is still a stub in v0.1.5
+# and main. Do NOT run `noodle start` expecting Cursor cloud agents until that
+# ships. Track: https://github.com/poteto/noodle (brain/todos.md item 69 /
+# plans/69-cursor-dispatcher).
+#
+# When #69 lands:
+#   1. Create a Cloud Agents API key:
+#      https://cursor.com/dashboard?tab=cloud-agents → My Settings → API Keys
+#      (not the generic dashboard settings key)
+#   2. export CURSOR_API_KEY=...
+#   3. Set runtime.default = "cursor" and fill runtime.cursor.repository
+#   4. noodle start
+#
+# Intentionally not wiring Claude/Codex process providers in this workspace.
+
+mode = "supervised"
+
+[routing.defaults]
+# Schema default only; unused while waiting on Cursor cloud dispatch.
+provider = "claude"
+model = "claude-opus-4-6"
+
+[runtime]
+# Keep "process" so config validates. Flip to "cursor" only after #69 ships.
+default = "process"
+
+[runtime.cursor]
+api_key_env = "CURSOR_API_KEY"
+# repository = "https://github.com/OWNER/REPO"
+max_concurrent = 10
+
+[skills]
+paths = [".agents/skills"]
+
+[adapters.backlog.scripts]
+sync = "adapters/backlog-sync"
+add = "adapters/backlog-add"
+done = "adapters/backlog-done"
+edit = "adapters/backlog-edit"

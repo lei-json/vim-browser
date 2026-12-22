@@ -1,0 +1,12 @@
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+.DS_Store
+
+# Noodle runtime state
+.noodle/
+
+# Upstream clones — run scripts/clone-deps.sh instead of committing them
+repos/
+
+# Rust build artifacts
+/target
