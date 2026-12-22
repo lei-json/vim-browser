@@ -1,11 +1,13 @@
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
+
+const DISABLED_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdblockConfig {
@@ -43,6 +45,7 @@ pub struct AdblockEngine {
     shield_disabled_file: PathBuf,
     disabled_mtime: Option<SystemTime>,
     disabled_hosts: HashSet<String>,
+    last_disabled_check: Option<Instant>,
     rule_file_count: usize,
 }
 
@@ -59,6 +62,7 @@ impl AdblockEngine {
             shield_disabled_file: config.shield_disabled_file,
             disabled_mtime: None,
             disabled_hosts: HashSet::new(),
+            last_disabled_check: None,
             rule_file_count,
         };
         instance.refresh_disabled_hosts();
@@ -70,6 +74,7 @@ impl AdblockEngine {
     }
 
     pub fn refresh_disabled_hosts(&mut self) {
+        self.last_disabled_check = Some(Instant::now());
         let mtime = match fs::metadata(&self.shield_disabled_file) {
             Ok(meta) => meta.modified().ok(),
             Err(_) => {
@@ -93,16 +98,33 @@ impl AdblockEngine {
         self.disabled_mtime = mtime;
     }
 
+    fn refresh_disabled_hosts_if_stale(&mut self) {
+        if self
+            .last_disabled_check
+            .is_some_and(|last| last.elapsed() < DISABLED_REFRESH_INTERVAL)
+        {
+            return;
+        }
+        self.refresh_disabled_hosts();
+    }
+
     pub fn is_host_disabled(&mut self, page_url: &str) -> bool {
         self.refresh_disabled_hosts();
         host_from_url(page_url).is_some_and(|host| self.disabled_hosts.contains(&host))
     }
 
     pub fn should_block(&mut self, request_url: &str, source_url: &str, resource_type: &str) -> bool {
-        if !self.enabled || source_url.is_empty() || request_url == source_url {
+        if !self.enabled || source_url.is_empty() {
             return false;
         }
-        if self.is_host_disabled(source_url) {
+        // Top-level navigations/reloads refresh immediately so :shield toggles
+        // apply on the very first subresource without stat-ing on every request.
+        if request_url == source_url {
+            self.refresh_disabled_hosts();
+            return false;
+        }
+        self.refresh_disabled_hosts_if_stale();
+        if host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host)) {
             return false;
         }
         let Ok(req) = Request::new(request_url, source_url, resource_type, "get") else {
@@ -344,11 +366,13 @@ mod tests {
         assert!(!engine.should_block("https://ads.example/banner.js", "", "script"));
         assert!(!engine.should_block("https://ok.example/track.js", "https://news.example/", "script"));
 
-        // Write shield_disabled.txt with a distinct mtime so refresh detects the change.
+        // Write shield_disabled.txt with a distinct mtime, then simulate a top-level
+        // navigation so refresh runs immediately without waiting for the 1s throttle.
         fs::write(&shield_file, "News.Example\n").unwrap();
         let f = fs::File::options().write(true).open(&shield_file).unwrap();
         f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000)).unwrap();
         drop(f);
+        assert!(!engine.should_block("https://news.example/", "https://news.example/", "document"));
 
         assert!(!engine.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
         assert!(engine.should_block("https://ads.example/banner.js", "https://other.example/", "script"));
@@ -358,6 +382,7 @@ mod tests {
         let f = fs::File::options().write(true).open(&shield_file).unwrap();
         f.set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_010)).unwrap();
         drop(f);
+        assert!(!engine.should_block("https://news.example/", "https://news.example/", "document"));
 
         assert!(engine.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
 
