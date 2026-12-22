@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Fetch and convert filter lists into chunked WebKit Content Blocker JSON."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_SOURCES = (
+    "https://easylist.to/easylist/easylist.txt",
+    "https://easylist.to/easylist/easyprivacy.txt",
+    "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+)
+
+WEBKIT_MAX_RULES = 50_000
+DEFAULT_MAX_RULES = 40_000
+PART_PREFIX = "easylist-part"
+PART_SUFFIX = ".json"
+
+PROTECTED_DOMAINS = (
+    "googleapis.com",
+    "gstatic.com",
+    "googleusercontent.com",
+    "accounts.google.com",
+    "docs.google.com",
+)
+
+SKIP_HOSTS = frozenset(
+    {
+        "localhost",
+        "localhost.localdomain",
+        "local",
+        "localdomain",
+        "broadcasthost",
+        "ip6-localhost",
+        "ip6-loopback",
+    }
+)
+
+ALLOWED_BLOCK_OPTIONS = frozenset({"third-party"})
+ALLOWED_ALLOWLIST_OPTIONS = frozenset({"third-party", "document", "all", "important"})
+
+HOSTS_RE = re.compile(r"^(?:0\.0\.0\.0|127\.0\.0\.1)\s+(\S+)")
+ABP_ALLOW_RE = re.compile(r"^@@\|\|([A-Za-z0-9.-]+)\^(?:\$(.*))?$")
+ABP_BLOCK_RE = re.compile(r"^\|\|([A-Za-z0-9.-]+)\^(?:\$(.*))?$")
+LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+ALPHA_RE = re.compile(r"[a-z]")
+
+
+def default_output_dir() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME", "")
+    if xdg and os.path.isabs(xdg):
+        return Path(xdg) / "browser" / "filters"
+    return Path.home() / ".config" / "browser" / "filters"
+
+
+def normalize_domain(raw: str) -> str | None:
+    domain = raw.strip().lower().rstrip(".")
+    if not domain or len(domain) > 253 or "." not in domain:
+        return None
+    if domain in SKIP_HOSTS or is_protected_domain(domain):
+        return None
+    labels = domain.split(".")
+    if not all(LABEL_RE.match(label) for label in labels):
+        return None
+    if not ALPHA_RE.search(labels[-1]):
+        return None
+    return domain
+
+
+def is_protected_domain(domain: str) -> bool:
+    return any(
+        domain == protected or domain.endswith("." + protected)
+        for protected in PROTECTED_DOMAINS
+    )
+
+
+def is_allowlisted(domain: str, allowed_domains: set[str]) -> bool:
+    current = domain
+    while True:
+        if current in allowed_domains:
+            return True
+        dot = current.find(".")
+        if dot == -1:
+            return False
+        current = current[dot + 1 :]
+
+
+def options_subset_of(raw_options: str | None, permitted: frozenset[str]) -> bool:
+    if not raw_options:
+        return True
+    parts = [part.strip().lower() for part in raw_options.split(",") if part.strip()]
+    return all(part in permitted for part in parts)
+
+
+def parse_lines(lines: list[str]) -> tuple[set[str], set[str], int]:
+    blocked: set[str] = set()
+    allowed: set[str] = set()
+    skipped = 0
+
+    for raw_line in lines:
+        line = raw_line.strip()
+        if not line or line.startswith("!") or line.startswith("#") or line.startswith("["):
+            continue
+        if any(marker in line for marker in ("##", "#@#", "#?#", "#%#", "#$#")):
+            skipped += 1
+            continue
+
+        allow_match = ABP_ALLOW_RE.match(line)
+        if allow_match:
+            raw_domain, raw_opts = allow_match.group(1), allow_match.group(2)
+            if options_subset_of(raw_opts, ALLOWED_ALLOWLIST_OPTIONS):
+                domain = raw_domain.strip().lower().rstrip(".")
+                if domain and "." in domain and not is_protected_domain(domain):
+                    allowed.add(domain)
+                continue
+            skipped += 1
+            continue
+
+        block_match = ABP_BLOCK_RE.match(line)
+        if block_match:
+            raw_domain, raw_opts = block_match.group(1), block_match.group(2)
+            if not options_subset_of(raw_opts, ALLOWED_BLOCK_OPTIONS):
+                skipped += 1
+                continue
+            domain = normalize_domain(raw_domain)
+            if domain:
+                blocked.add(domain)
+            else:
+                skipped += 1
+            continue
+
+        hosts_match = HOSTS_RE.match(line)
+        if hosts_match:
+            token = hosts_match.group(1).split("#", 1)[0]
+            domain = normalize_domain(token)
+            if domain:
+                blocked.add(domain)
+            else:
+                skipped += 1
+            continue
+
+        skipped += 1
+
+    return blocked, allowed, skipped
+
+
+def build_rule(domain: str) -> dict[str, object]:
+    escaped = domain.replace(".", r"\.")
+    return {
+        "trigger": {
+            "url-filter": f"^https?://([^/]+\\.)?{escaped}[:/]",
+            "load-type": ["third-party"],
+        },
+        "action": {
+            "type": "block",
+        },
+    }
+
+
+def validate_chunk_json(payload: str, max_rules: int) -> int:
+    parsed = json.loads(payload)
+    if not isinstance(parsed, list):
+        raise ValueError("compiled chunk must be a JSON array")
+    if len(parsed) > max_rules:
+        raise ValueError(f"chunk exceeds max_rules ({len(parsed)} > {max_rules})")
+    for entry in parsed:
+        if (
+            not isinstance(entry, dict)
+            or "trigger" not in entry
+            or "action" not in entry
+            or not isinstance(entry["trigger"], dict)
+            or not isinstance(entry["action"], dict)
+        ):
+            raise ValueError("invalid WebKit content blocker rule object")
+    return len(parsed)
+
+
+def fetch_url(url: str) -> list[str]:
+    req = urllib.request.Request(url, headers={"User-Agent": "browser-filter-updater/1.0"})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+    return raw.splitlines()
+
+
+def write_chunks_atomically(
+    output_dir: Path,
+    payloads: list[tuple[str, str]],
+) -> None:
+    output_dir.mkdir(parents=True, exist_ok=True)
+    staged: list[tuple[Path, Path]] = []
+    try:
+        for filename, payload in payloads:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=output_dir,
+                prefix=f".{PART_PREFIX}",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp.write(payload)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+                staged.append((Path(tmp.name), output_dir / filename))
+
+        for tmp_path, dest_path in staged:
+            os.replace(tmp_path, dest_path)
+    except Exception:
+        for tmp_path, _ in staged:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+    keep = {filename for filename, _ in payloads}
+    for entry in output_dir.iterdir():
+        if (
+            entry.is_file()
+            and entry.name.startswith(PART_PREFIX)
+            and entry.name.endswith(PART_SUFFIX)
+            and entry.name not in keep
+        ):
+            entry.unlink()
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Convert EasyList/EasyPrivacy/hosts lists into WebKit Content Blocker JSON."
+    )
+    parser.add_argument(
+        "--input",
+        dest="inputs",
+        action="append",
+        help="Local filter list file (repeatable; skips network fetch when set).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=Path,
+        default=default_output_dir(),
+        help="Directory for easylist-part*.json output files.",
+    )
+    parser.add_argument(
+        "--max-rules",
+        type=int,
+        default=DEFAULT_MAX_RULES,
+        help=f"Maximum rules per JSON chunk (1..={WEBKIT_MAX_RULES}).",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Parse and validate rules without writing output files.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    if args.max_rules < 1 or args.max_rules > WEBKIT_MAX_RULES:
+        print(
+            f"error: --max-rules must be between 1 and {WEBKIT_MAX_RULES}",
+            file=sys.stderr,
+        )
+        return 2
+
+    blocked_all: set[str] = set()
+    allowed_all: set[str] = set()
+    total_skipped = 0
+
+    if args.inputs:
+        for raw_path in args.inputs:
+            path = Path(raw_path)
+            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            blocked, allowed, skipped = parse_lines(lines)
+            print(
+                f"source {path}: {len(blocked)} blocked, {len(allowed)} allowed, {skipped} skipped"
+            )
+            blocked_all.update(blocked)
+            allowed_all.update(allowed)
+            total_skipped += skipped
+    else:
+        for url in DEFAULT_SOURCES:
+            try:
+                lines = fetch_url(url)
+            except (urllib.error.URLError, TimeoutError, OSError) as err:
+                print(f"error: failed to fetch {url}: {err}", file=sys.stderr)
+                return 1
+            blocked, allowed, skipped = parse_lines(lines)
+            print(
+                f"source {url}: {len(blocked)} blocked, {len(allowed)} allowed, {skipped} skipped"
+            )
+            blocked_all.update(blocked)
+            allowed_all.update(allowed)
+            total_skipped += skipped
+
+    final_domains = sorted(
+        domain for domain in blocked_all if not is_allowlisted(domain, allowed_all)
+    )
+    subtracted = len(blocked_all) - len(final_domains)
+    if not final_domains:
+        print("error: no usable rules produced; leaving existing files intact", file=sys.stderr)
+        return 1
+
+    rules = [build_rule(domain) for domain in final_domains]
+    payloads: list[tuple[str, str]] = []
+    chunk_counts: list[tuple[str, int]] = []
+    for idx in range(0, len(rules), args.max_rules):
+        chunk_num = (idx // args.max_rules) + 1
+        chunk = rules[idx : idx + args.max_rules]
+        filename = f"{PART_PREFIX}{chunk_num}{PART_SUFFIX}"
+        payload = json.dumps(chunk, separators=(",", ":")) + "\n"
+        count = validate_chunk_json(payload, args.max_rules)
+        payloads.append((filename, payload))
+        chunk_counts.append((filename, count))
+
+    if not args.dry_run:
+        write_chunks_atomically(args.output_dir, payloads)
+
+    mode_label = "dry-run" if args.dry_run else str(args.output_dir)
+    print(
+        f"summary ({mode_label}): {len(final_domains)} domains, "
+        f"{subtracted} allowlisted subtracted, {total_skipped} skipped, "
+        f"{len(chunk_counts)} file(s)"
+    )
+    for filename, count in chunk_counts:
+        print(f"  {filename}: {count} rules")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
