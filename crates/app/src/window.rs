@@ -1,7 +1,7 @@
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use browser_core::{
     BindingInfo, BrowserRuntime, ContainerId, HistoryStore, HostEffect, Key, KeyHandleResult, Mode,
@@ -28,12 +28,78 @@ use crate::downloads::DownloadTracker;
 use crate::hints;
 use crate::keys::gdk_to_key_chord;
 use crate::picker::{Picker, PickerTarget};
+use crate::reader;
 
 const ZOOM_STEP: f64 = 0.1;
 const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 5.0;
 const PICKER_HISTORY_LIMIT: usize = 500;
 const MAX_FIND_MATCHES: u32 = 1000;
+
+pub struct SessionCoordinator {
+    open_normal_windows: RefCell<HashSet<i64>>,
+    windows: RefCell<Vec<(i64, Weak<RefCell<BrowserState>>)>>,
+    next_window_id: Cell<i64>,
+    quitting: Cell<bool>,
+}
+
+impl SessionCoordinator {
+    pub fn new() -> Rc<Self> {
+        Rc::new(Self {
+            open_normal_windows: RefCell::new(HashSet::new()),
+            windows: RefCell::new(Vec::new()),
+            next_window_id: Cell::new(1),
+            quitting: Cell::new(false),
+        })
+    }
+
+    pub fn seed_next_window_id(&self, max_existing: i64) {
+        let candidate = max_existing.saturating_add(1).max(1);
+        if candidate > self.next_window_id.get() {
+            self.next_window_id.set(candidate);
+        }
+    }
+
+    pub fn alloc_window_id(&self) -> i64 {
+        let id = self.next_window_id.get().max(1);
+        self.next_window_id.set(id.saturating_add(1));
+        id
+    }
+
+    fn register_normal_window(&self, window_id: i64, state: &Rc<RefCell<BrowserState>>) {
+        self.open_normal_windows.borrow_mut().insert(window_id);
+        let mut windows = self.windows.borrow_mut();
+        windows.retain(|(id, weak)| *id != window_id && weak.strong_count() > 0);
+        windows.push((window_id, Rc::downgrade(state)));
+    }
+
+    fn mark_quitting(&self) {
+        self.quitting.set(true);
+    }
+
+    fn should_delete_on_close(&self) -> bool {
+        !self.quitting.get() && self.open_normal_windows.borrow().len() > 1
+    }
+
+    fn unregister_normal_window(&self, window_id: i64) {
+        self.open_normal_windows.borrow_mut().remove(&window_id);
+        self.windows
+            .borrow_mut()
+            .retain(|(id, weak)| *id != window_id && weak.strong_count() > 0);
+    }
+
+    fn persist_all_normal_windows(&self) {
+        let live: Vec<Rc<RefCell<BrowserState>>> = self
+            .windows
+            .borrow()
+            .iter()
+            .filter_map(|(_, weak)| weak.upgrade())
+            .collect();
+        for st_rc in live {
+            persist_session(&st_rc);
+        }
+    }
+}
 
 struct Tab {
     id: u64,
@@ -54,6 +120,8 @@ struct BrowserState {
     filter_listener_id: u64,
     downloads: Rc<DownloadTracker>,
     download_listener_id: u64,
+    session_coord: Rc<SessionCoordinator>,
+    window_id: i64,
     picker: Rc<Picker>,
     mode_label: Label,
     container_label: Label,
@@ -90,6 +158,8 @@ pub fn open_window(
     history: Rc<HistoryStore>,
     filters: Rc<FilterManager>,
     downloads: Rc<DownloadTracker>,
+    session_coord: Rc<SessionCoordinator>,
+    window_id: i64,
     initial_container: ContainerId,
     private: bool,
     initial_url: Option<String>,
@@ -203,6 +273,8 @@ pub fn open_window(
         filter_listener_id: 0,
         downloads: Rc::clone(&downloads),
         download_listener_id: 0,
+        session_coord: Rc::clone(&session_coord),
+        window_id,
         picker: Rc::clone(&picker),
         mode_label,
         container_label,
@@ -232,6 +304,10 @@ pub fn open_window(
         inspector_open: HashMap::new(),
     }));
 
+    if !private {
+        session_coord.register_normal_window(window_id, &state);
+    }
+
     // Re-apply compiled content filters to open tabs as soon as compilation finishes.
     {
         let weak_state = Rc::downgrade(&state);
@@ -256,20 +332,31 @@ pub fn open_window(
         state.borrow_mut().download_listener_id = listener_id;
     }
 
-    // Persist session and detach listeners when the window closes.
+    // Persist or prune session state and detach listeners when the window closes.
     {
         let state = Rc::clone(&state);
         window.connect_close_request(move |_| {
-            persist_session(&state);
-            let (filters, filter_id, downloads, download_id) = {
+            let (history, window_id, window_private, session_coord, filters, filter_id, downloads, download_id) = {
                 let st = state.borrow();
                 (
+                    Rc::clone(&st.history),
+                    st.window_id,
+                    st.window_private,
+                    Rc::clone(&st.session_coord),
                     Rc::clone(&st.filters),
                     st.filter_listener_id,
                     Rc::clone(&st.downloads),
                     st.download_listener_id,
                 )
             };
+            if !window_private {
+                if session_coord.should_delete_on_close() {
+                    let _ = history.delete_window_session(window_id);
+                } else {
+                    persist_session(&state);
+                }
+                session_coord.unregister_normal_window(window_id);
+            }
             filters.remove_listener(filter_id);
             downloads.remove_listener(download_id);
             Propagation::Proceed
@@ -1078,7 +1165,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 persist_session(state);
             }
             HostEffect::NewWindow => {
-                let (app, rt, hist, filters, downloads, cid) = {
+                let (app, rt, hist, filters, downloads, session_coord, cid) = {
                     let st = state.borrow();
                     (
                         st.app.clone(),
@@ -1086,13 +1173,27 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         Rc::clone(&st.history),
                         Rc::clone(&st.filters),
                         Rc::clone(&st.downloads),
+                        Rc::clone(&st.session_coord),
                         st.active_container.clone(),
                     )
                 };
-                open_window(&app, rt, hist, filters, downloads, cid, false, None, None);
+                let window_id = session_coord.alloc_window_id();
+                open_window(
+                    &app,
+                    rt,
+                    hist,
+                    filters,
+                    downloads,
+                    session_coord,
+                    window_id,
+                    cid,
+                    false,
+                    None,
+                    None,
+                );
             }
             HostEffect::NewPrivateWindow => {
-                let (app, rt, hist, filters, downloads, cid) = {
+                let (app, rt, hist, filters, downloads, session_coord, cid) = {
                     let st = state.borrow();
                     (
                         st.app.clone(),
@@ -1100,19 +1201,35 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         Rc::clone(&st.history),
                         Rc::clone(&st.filters),
                         Rc::clone(&st.downloads),
+                        Rc::clone(&st.session_coord),
                         st.active_container.clone(),
                     )
                 };
-                open_window(&app, rt, hist, filters, downloads, cid, true, None, None);
+                open_window(
+                    &app,
+                    rt,
+                    hist,
+                    filters,
+                    downloads,
+                    session_coord,
+                    0,
+                    cid,
+                    true,
+                    None,
+                    None,
+                );
             }
             HostEffect::CloseWindow => {
-                persist_session(state);
                 let win = state.borrow().window.clone();
                 win.close();
             }
             HostEffect::Quit => {
-                persist_session(state);
-                let app = state.borrow().app.clone();
+                let (session_coord, app) = {
+                    let st = state.borrow();
+                    (Rc::clone(&st.session_coord), st.app.clone())
+                };
+                session_coord.mark_quitting();
+                session_coord.persist_all_normal_windows();
                 app.quit();
             }
             HostEffect::Back => {
@@ -1340,6 +1457,43 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     set_status(&state.borrow(), "No active tab");
                 }
             }
+            HostEffect::ToggleReader => {
+                cancel_hints_if_active(state);
+                let target = {
+                    let st = state.borrow();
+                    st.tabs.get(st.active_index).map(|tab| {
+                        let js_on = WebViewExt::settings(&tab.web_view)
+                            .map(|s| s.enables_javascript())
+                            .unwrap_or(true);
+                        (tab.web_view.clone(), js_on)
+                    })
+                };
+                let Some((wv, js_on)) = target else {
+                    set_status(&state.borrow(), "No active tab");
+                    continue;
+                };
+                if !js_on {
+                    set_status(&state.borrow(), "Reader mode requires JavaScript on this tab");
+                    continue;
+                }
+                let state_ref = Rc::clone(state);
+                wv.evaluate_javascript(
+                    reader::TOGGLE_READER_JS,
+                    None,
+                    None,
+                    None::<&gio::Cancellable>,
+                    move |res| {
+                        if let Ok(st) = state_ref.try_borrow() {
+                            match res.ok().map(|v| v.to_str().to_string()).as_deref() {
+                                Some("on") => set_status(&st, "Reader mode on"),
+                                Some("off") => set_status(&st, "Reader mode off"),
+                                Some("empty") => set_status(&st, "No article text found"),
+                                _ => set_status(&st, "Reader mode failed"),
+                            }
+                        }
+                    },
+                );
+            }
             HostEffect::ToggleBookmarksBar => {
                 set_status(&state.borrow(), "Bookmarks bar is not built yet");
             }
@@ -1479,27 +1633,21 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::ScrollLine(delta) => {
-                run_js(
-                    state,
-                    &format!("window.scrollBy({{ top: {}, behavior: 'auto' }});", delta * 64),
-                );
+                run_js(state, &reader::scroll_by_js(&format!("{}", delta * 64)));
             }
             HostEffect::ScrollPage(delta) => {
                 run_js(
                     state,
-                    &format!(
-                        "window.scrollBy({{ top: Math.round(window.innerHeight * 0.85 * {delta}), behavior: 'auto' }});"
-                    ),
+                    &reader::scroll_by_js(&format!(
+                        "Math.round(window.innerHeight * 0.85 * {delta})"
+                    )),
                 );
             }
             HostEffect::ScrollTop => {
-                run_js(state, "window.scrollTo(0, 0);");
+                run_js(state, &reader::scroll_to_js(false));
             }
             HostEffect::ScrollBottom => {
-                run_js(
-                    state,
-                    "window.scrollTo(0, document.documentElement.scrollHeight);",
-                );
+                run_js(state, &reader::scroll_to_js(true));
             }
             HostEffect::SetMode(mode) => {
                 let mut st = state.borrow_mut();
@@ -1985,7 +2133,7 @@ fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn persist_session(state: &Rc<RefCell<BrowserState>>) {
-    let (history, tabs) = {
+    let (history, window_id, tabs) = {
         let st = state.borrow();
         if st.window_private || st.restoring_session {
             return;
@@ -2002,9 +2150,9 @@ fn persist_session(state: &Rc<RefCell<BrowserState>>) {
                 active: idx == st.active_index,
             })
             .collect();
-        (Rc::clone(&st.history), tabs)
+        (Rc::clone(&st.history), st.window_id, tabs)
     };
-    let _ = history.save_session(&tabs);
+    let _ = history.save_window_session(window_id, &tabs);
 }
 
 fn sync_active_tab_ui(st: &BrowserState) {

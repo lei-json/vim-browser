@@ -36,7 +36,7 @@ Persistent state lives under `$XDG_DATA_HOME/browser` and caches live under `$XD
 - Downloads save to `$XDG_DOWNLOAD_DIR` (fallback `~/Downloads`) with sanitized, collision-free filenames.
 - `containers/<name>/` isolates cookies, storage, and caches per named container via `webkit6::NetworkSession`.
 - Private windows and tabs use an ephemeral `NetworkSession`.
-- Content blocker lists load from `$XDG_CONFIG_HOME/browser/filters/*.json` (Safari/WebKit JSON format) alongside the built-in starter list, with compiled filters cached under `$XDG_CACHE_HOME/browser/filters/`.
+- Content blocker lists load from `$XDG_CONFIG_HOME/browser/filters/*.json` (Safari/WebKit JSON format) alongside the built-in starter list, with compiled filters cached under `$XDG_CACHE_HOME/browser/filters/`. Run `scripts/update-filters.py` to fetch EasyList, EasyPrivacy, and Peter Lowe host rules, apply `@@||domain^` allowlist subtractions, skip protected Google API/CDN hosts, and write chunked files (`<= 40,000` rules each) atomically.
 - Lua modules load from `$XDG_CONFIG_HOME/browser/lua/` and `$XDG_DATA_HOME/browser/plugins/*/lua/`.
 
 ## Keybinds and Reload Model
@@ -47,13 +47,13 @@ Content blocking is enabled globally via `b.opt.block_enabled` (default `true`).
 
 Navigation URLs are sanitized when `b.opt.strip_tracking` (default `true`) and `b.opt.https_only` (default `true`) are enabled. Tracking-parameter stripping drops known tracking query keys (`utm_*`, `fbclid`, `gclid`, `gclsrc`, `dclid`, `msclkid`, `mc_cid`, `mc_eid`, `yclid`, `igshid`, `mkt_tok`, `oly_anon_id`, `oly_enc_id`, `rb_clickid`, `vero_id`, `_ga`, `_gl`) while keeping app parameters and `#fragment` values intact. HTTPS-only upgrades public `http://` URLs while skipping `localhost`, `.localhost`, `.local`, loopback, private, and link-local IP addresses. In-page policy interception skips redirects, form submissions, reloads, back/forward navigations, and targeted frames to avoid redirect loops.
 
-Convenience actions `yank_url` (copy current URL), `paste_open` (open clipboard URL), and `paste_open_new_tab` (open clipboard URL in a new tab) are unbound by default so you can map them in `init.lua`. Press `<C-u>` to view the active page source in a read-only text window (via `WebResource::data`, working even with JavaScript disabled). The find bar displays live match counts (`1 match`, `N matches`, or `>1000`).
+Convenience actions `yank_url` (copy current URL), `paste_open` (open clipboard URL), `paste_open_new_tab` (open clipboard URL in a new tab), and `reader` (also `toggle_reader`) are unbound by default so you can map them in `init.lua`. Run `:reader` to toggle a non-destructive reader overlay that filters to safe semantic tags, adapts to `prefers-color-scheme`, and routes scroll binds to the overlay while open. Press `<C-u>` to view the active page source in a read-only text window (via `WebResource::data`, working even with JavaScript disabled). The find bar displays live match counts (`1 match`, `N matches`, or `>1000`).
 
 The inline fuzzy picker opens via `<C-h>` / `:history`, `<C-b>` / `<C-S-o>` / `:bookmarks`, `:pick`, or `b.picker.open(source)`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
 
 Press `f` in `Normal` mode to render prefix-free home-row link hints (`Mode::Hint`), or `F` to open the hinted link in a new tab. Use `<BS>` to step back and `<Esc>` to cancel.
 
-Non-default containers display `[<container>]` badges in the tab strip, and private tabs display `[P]`. Session restore persists non-private tabs when `b.opt.restore_session` is `true` (default). Use `:session clear` to wipe the stored session.
+Non-default containers display `[<container>]` badges in the tab strip, and private tabs display `[P]`. Multi-window session restore persists non-private tabs per `window_id` when `b.opt.restore_session` is `true` (default). Closing a normal window while another remains drops that window from the saved session, and quitting saves every open normal window. Legacy single-window `session_tabs` tables migrate automatically into window `1`. Use `:session clear` to wipe all stored windows.
 
 Press `<C-j>` or run `:downloads` to view tracked downloads and the active download directory. Download progress, completion, and failure notices appear in the status bar.
 
@@ -65,4 +65,4 @@ Use `b.keymap.del` to remove a default, `b.keymap.set` to override one, or `b.op
 
 ## Current Shell Gaps
 
-The GTK4 shell implements tabs, popup routing, container badges, session restore, closed-tab reopening, downloads tracking, quiet per-host permissions, content blocking with per-host overrides, tracking-parameter stripping, HTTPS-only upgrades, inline fuzzy picker, link hints, history/bookmark SQLite storage, containers, ephemeral private windows, address/command/find bars with match counts, zoom, scrolling, DevTools, view source, printing, clipboard copy/open, and Lua hot reload. Bookmarks bar, standalone library windows, clear-history dialog, save page, and link-only find currently report status-bar notices instead of fake UI.
+The GTK4 shell implements tabs, popup routing, container badges, multi-window session restore, closed-tab reopening, downloads tracking, quiet per-host permissions, content blocking with per-host overrides, tracking-parameter stripping, HTTPS-only upgrades, inline fuzzy picker, link hints, reader mode, history/bookmark SQLite storage, containers, ephemeral private windows, address/command/find bars with match counts, zoom, scrolling, DevTools, view source, printing, clipboard copy/open, and Lua hot reload. Bookmarks bar, standalone library windows, clear-history dialog, save page, and link-only find currently report status-bar notices instead of fake UI.

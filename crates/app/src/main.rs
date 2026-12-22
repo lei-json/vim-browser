@@ -3,6 +3,7 @@ mod downloads;
 mod hints;
 mod keys;
 mod picker;
+mod reader;
 mod window;
 
 use std::cell::{Cell, RefCell};
@@ -33,6 +34,7 @@ fn main() {
     let history = Rc::new(history);
     let downloads = downloads::DownloadTracker::new(downloads_dir);
     let filters: Rc<RefCell<Option<Rc<blocking::FilterManager>>>> = Rc::new(RefCell::new(None));
+    let session_coord = window::SessionCoordinator::new();
     let session_restored = Rc::new(Cell::new(false));
     let app = Application::builder().application_id(APP_ID).build();
 
@@ -40,6 +42,7 @@ fn main() {
     let history_ref = Rc::clone(&history);
     let downloads_ref = Rc::clone(&downloads);
     let filters_ref = Rc::clone(&filters);
+    let coord_ref = Rc::clone(&session_coord);
     let restored_ref = Rc::clone(&session_restored);
     app.connect_activate(move |app| {
         let filter_mgr = {
@@ -53,25 +56,48 @@ fn main() {
             }
         };
         let opts = runtime_ref.options();
-        let initial_tabs = if !restored_ref.replace(true) && opts.restore_session {
+        let saved_sessions = if !restored_ref.replace(true) && opts.restore_session {
             history_ref
-                .load_session()
+                .load_sessions()
                 .ok()
-                .filter(|tabs| !tabs.is_empty())
+                .filter(|sessions| !sessions.is_empty())
         } else {
             None
         };
-        window::open_window(
-            app,
-            Rc::clone(&runtime_ref),
-            Rc::clone(&history_ref),
-            filter_mgr,
-            Rc::clone(&downloads_ref),
-            opts.default_container,
-            false,
-            None,
-            initial_tabs,
-        );
+        if let Some(sessions) = saved_sessions {
+            let max_id = sessions.iter().map(|(id, _)| *id).max().unwrap_or(0);
+            coord_ref.seed_next_window_id(max_id);
+            for (window_id, tabs) in sessions {
+                window::open_window(
+                    app,
+                    Rc::clone(&runtime_ref),
+                    Rc::clone(&history_ref),
+                    Rc::clone(&filter_mgr),
+                    Rc::clone(&downloads_ref),
+                    Rc::clone(&coord_ref),
+                    window_id,
+                    opts.default_container.clone(),
+                    false,
+                    None,
+                    Some(tabs),
+                );
+            }
+        } else {
+            let window_id = coord_ref.alloc_window_id();
+            window::open_window(
+                app,
+                Rc::clone(&runtime_ref),
+                Rc::clone(&history_ref),
+                filter_mgr,
+                Rc::clone(&downloads_ref),
+                Rc::clone(&coord_ref),
+                window_id,
+                opts.default_container,
+                false,
+                None,
+                None,
+            );
+        }
     });
 
     app.run();
