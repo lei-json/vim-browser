@@ -114,6 +114,7 @@ struct Tab {
     ucm: UserContentManager,
     title: String,
     url: String,
+    applied_shield: Option<(bool, usize)>,
 }
 
 struct BrowserState {
@@ -796,6 +797,7 @@ fn add_tab(
         let target_url = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
         let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
         let filters = Rc::clone(&st.filters);
+        let filter_count = filters.filter_count();
         let downloads = Rc::clone(&st.downloads);
         let stack_name = format!("tab-{tab_id}");
         st.stack.add_named(&web_view, Some(&stack_name));
@@ -807,6 +809,7 @@ fn add_tab(
             ucm: ucm.clone(),
             title: "New Tab".to_string(),
             url: target_url.clone(),
+            applied_shield: Some((shield_enabled, filter_count)),
         });
         let idx = st.tabs.len() - 1;
         st.active_index = idx;
@@ -846,19 +849,23 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let shield_target = {
                 let mut st = state.borrow_mut();
+                let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
+                let filter_count = st.filters.filter_count();
+                let filters = Rc::clone(&st.filters);
                 let mut ucm = None;
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.url = uri.clone();
-                    ucm = Some(tab.ucm.clone());
+                    let next_shield = (enabled, filter_count);
+                    if tab.applied_shield != Some(next_shield) {
+                        tab.applied_shield = Some(next_shield);
+                        ucm = Some(tab.ucm.clone());
+                    }
                 }
                 if is_active_tab(&st, tab_id) {
                     st.address_entry.set_text(&uri);
                     sync_runtime_tab(&st);
                 }
-                ucm.map(|manager| {
-                    let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
-                    (Rc::clone(&st.filters), manager, enabled)
-                })
+                ucm.map(|manager| (filters, manager, enabled))
             };
             if let Some((filters, ucm, enabled)) = shield_target {
                 filters.apply_to_ucm(&ucm, enabled);
@@ -896,16 +903,22 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     if active && st.find_links_only {
                         reset_link_find_state(&mut st);
                     }
-                    let ucm = st.tabs.iter_mut().find(|t| t.id == tab_id).map(|tab| {
+                    let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
+                    let filter_count = st.filters.filter_count();
+                    let filters = Rc::clone(&st.filters);
+                    let ucm = st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|tab| {
                         if !uri.is_empty() {
                             tab.url = uri.clone();
                         }
-                        tab.ucm.clone()
+                        let next_shield = (enabled, filter_count);
+                        if tab.applied_shield == Some(next_shield) {
+                            None
+                        } else {
+                            tab.applied_shield = Some(next_shield);
+                            Some(tab.ucm.clone())
+                        }
                     });
-                    let shield = ucm.map(|manager| {
-                        let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
-                        (Rc::clone(&st.filters), manager, enabled)
-                    });
+                    let shield = ucm.map(|manager| (filters, manager, enabled));
                     (cancel_hints, shield)
                 };
                 if should_cancel_hints {
@@ -974,6 +987,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let shield_enabled =
                     shield_enabled_for_url(&st.runtime, &st.history, &initial_uri);
                 let filters = Rc::clone(&st.filters);
+                let filter_count = filters.filter_count();
                 let stack = st.stack.clone();
                 st.tabs.push(Tab {
                     id: new_tab_id,
@@ -983,6 +997,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     ucm: ucm.clone(),
                     title: "New Tab".to_string(),
                     url: initial_uri.clone(),
+                    applied_shield: Some((shield_enabled, filter_count)),
                 });
                 st.active_index = st.tabs.len() - 1;
                 rebuild_tab_strip(&state, &st);
@@ -1886,16 +1901,21 @@ fn shield_enabled_for_url(runtime: &BrowserRuntime, history: &HistoryStore, url:
 
 fn sync_all_shields(state: &Rc<RefCell<BrowserState>>) {
     let (filters, targets) = {
-        let st = state.borrow();
-        let targets: Vec<_> = st
-            .tabs
-            .iter()
-            .map(|tab| {
-                let enabled = shield_enabled_for_url(&st.runtime, &st.history, &tab.url);
-                (tab.ucm.clone(), enabled)
-            })
-            .collect();
-        (Rc::clone(&st.filters), targets)
+        let mut st = state.borrow_mut();
+        let filters = Rc::clone(&st.filters);
+        let filter_count = filters.filter_count();
+        let rt = Rc::clone(&st.runtime);
+        let history = Rc::clone(&st.history);
+        let mut targets = Vec::new();
+        for tab in &mut st.tabs {
+            let enabled = shield_enabled_for_url(&rt, &history, &tab.url);
+            let next_shield = (enabled, filter_count);
+            if tab.applied_shield != Some(next_shield) {
+                tab.applied_shield = Some(next_shield);
+                targets.push((tab.ucm.clone(), enabled));
+            }
+        }
+        (filters, targets)
     };
     for (ucm, enabled) in targets {
         filters.apply_to_ucm(&ucm, enabled);

@@ -118,7 +118,6 @@ impl FilterManager {
         }
     }
 
-    #[allow(dead_code)]
     pub fn filter_count(&self) -> usize {
         self.compiled.borrow().len()
     }
