@@ -240,6 +240,14 @@ impl HistoryStore {
         Ok(())
     }
 
+    pub fn list_shield_disabled(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT host FROM shield_disabled_hosts ORDER BY host ASC")?;
+        let rows = stmt.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
     pub fn is_permission_allowed(&self, host: &str, kind: &str) -> Result<bool> {
         let norm_host = host.trim().to_ascii_lowercase();
         let norm_kind = kind.trim().to_ascii_lowercase();
@@ -401,10 +409,20 @@ mod tests {
         assert_eq!(deduped[1].url, "https://b.example");
 
         assert!(!store.is_shield_disabled("Example.COM").unwrap());
+        assert!(store.list_shield_disabled().unwrap().is_empty());
         store.set_shield_disabled("Example.COM", true).unwrap();
+        store.set_shield_disabled("a.example", true).unwrap();
         assert!(store.is_shield_disabled("example.com").unwrap());
+        assert_eq!(
+            store.list_shield_disabled().unwrap(),
+            vec!["a.example".to_string(), "example.com".to_string()]
+        );
         store.set_shield_disabled("example.com", false).unwrap();
         assert!(!store.is_shield_disabled("example.com").unwrap());
+        assert_eq!(
+            store.list_shield_disabled().unwrap(),
+            vec!["a.example".to_string()]
+        );
 
         let tabs_win1 = vec![
             SessionTab {

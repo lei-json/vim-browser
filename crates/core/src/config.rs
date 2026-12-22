@@ -129,7 +129,9 @@ pub struct XdgPaths {
     pub cache_dir: PathBuf,
     pub filter_store_dir: PathBuf,
     pub plugins_dir: PathBuf,
+    pub extensions_dir: PathBuf,
     pub history_db: PathBuf,
+    pub shield_disabled_file: PathBuf,
     pub downloads_dir: PathBuf,
 }
 
@@ -163,7 +165,9 @@ impl XdgPaths {
         let init_lua = config_dir.join("init.lua");
         let filters_dir = config_dir.join("filters");
         let plugins_dir = data_dir.join("plugins");
+        let extensions_dir = data_dir.join("extensions");
         let history_db = data_dir.join("history.sqlite3");
+        let shield_disabled_file = data_dir.join("shield").join("shield_disabled.txt");
         let filter_store_dir = cache_dir.join("filters");
         let downloads_dir = data_dir.join("downloads");
         Self {
@@ -174,7 +178,9 @@ impl XdgPaths {
             cache_dir,
             filter_store_dir,
             plugins_dir,
+            extensions_dir,
             history_db,
+            shield_disabled_file,
             downloads_dir,
         }
     }
@@ -258,6 +264,11 @@ mod tests {
         assert_eq!(dirs.cache_dir, base.join("cache/containers/work"));
         assert_eq!(paths.filters_dir, base.join("config/filters"));
         assert_eq!(paths.filter_store_dir, base.join("cache/filters"));
+        assert_eq!(paths.extensions_dir, base.join("data/extensions"));
+        assert_eq!(
+            paths.shield_disabled_file,
+            base.join("data/shield/shield_disabled.txt")
+        );
         assert_eq!(paths.downloads_dir, base.join("data/downloads"));
 
         let lua_dirs = paths.lua_search_dirs();
