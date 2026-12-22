@@ -85,6 +85,7 @@ pub enum Action {
     ToggleFullscreen,
     ToggleDevTools,
     ViewSource,
+    ToggleReader,
     ToggleBookmarksBar,
     ToggleSidebar(SidebarKind),
     BookmarkPage,
@@ -160,6 +161,7 @@ impl Action {
             Action::ToggleFullscreen => "toggle_fullscreen".to_string(),
             Action::ToggleDevTools => "toggle_devtools".to_string(),
             Action::ViewSource => "view_source".to_string(),
+            Action::ToggleReader => "toggle_reader".to_string(),
             Action::ToggleBookmarksBar => "toggle_bookmarks_bar".to_string(),
             Action::ToggleSidebar(kind) => format!("toggle_sidebar({kind})"),
             Action::BookmarkPage => "bookmark_page".to_string(),
@@ -238,6 +240,7 @@ impl Action {
             Action::ToggleFullscreen => HostEffect::ToggleFullscreen,
             Action::ToggleDevTools => HostEffect::ToggleDevTools,
             Action::ViewSource => HostEffect::ViewSource,
+            Action::ToggleReader => HostEffect::ToggleReader,
             Action::ToggleBookmarksBar => HostEffect::ToggleBookmarksBar,
             Action::ToggleSidebar(kind) => HostEffect::ToggleSidebar(*kind),
             Action::BookmarkPage => HostEffect::BookmarkPage,
@@ -302,6 +305,7 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "toggle_fullscreen" | "fullscreen" => Some(Action::ToggleFullscreen),
         "toggle_devtools" | "devtools" => Some(Action::ToggleDevTools),
         "view_source" => Some(Action::ViewSource),
+        "reader" | "toggle_reader" => Some(Action::ToggleReader),
         "toggle_bookmarks_bar" => Some(Action::ToggleBookmarksBar),
         "toggle_bookmarks_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Bookmarks)),
         "toggle_history_sidebar" => Some(Action::ToggleSidebar(SidebarKind::History)),
@@ -396,6 +400,7 @@ pub enum HostEffect {
     ToggleFullscreen,
     ToggleDevTools,
     ViewSource,
+    ToggleReader,
     ToggleBookmarksBar,
     ToggleSidebar(SidebarKind),
     BookmarkPage,
@@ -491,6 +496,13 @@ mod tests {
         assert_eq!(
             parse_action_name("paste_open_new_tab"),
             Some(Action::PasteOpen { new_tab: true })
+        );
+        assert_eq!(parse_action_name("reader"), Some(Action::ToggleReader));
+        assert_eq!(parse_action_name("toggle_reader"), Some(Action::ToggleReader));
+        assert_eq!(Action::ToggleReader.label(), "toggle_reader");
+        assert_eq!(
+            Action::ToggleReader.to_host_effect(),
+            Some(HostEffect::ToggleReader)
         );
         assert_eq!(parse_action_name("does_not_exist"), None);
     }

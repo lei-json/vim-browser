@@ -390,6 +390,7 @@ impl BrowserRuntime {
             ParsedCommand::Perm(action) => self.push_effect(HostEffect::PermissionCommand(action)),
             ParsedCommand::Bookmark(_) => self.push_effect(HostEffect::BookmarkPage),
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
+            ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
             ParsedCommand::Help => {
                 let bindings = self.inner.borrow().live.keymap.list_all();
                 self.push_effect(HostEffect::ShowKeymapList(bindings));
@@ -1277,6 +1278,8 @@ mod tests {
             b.keymap.set("n", "<Leader>p", function() b.picker.open("all") end)
             b.keymap.set("n", "<Leader>b", function() b.picker.open("bookmarks") end)
             b.keymap.set("n", "<Leader>h", function() b.picker.open("history") end)
+            b.keymap.set("n", "<Leader>r", "reader")
+            b.keymap.set("n", "<Leader>R", "toggle_reader")
             "#,
             "init.lua",
         )
@@ -1329,12 +1332,19 @@ mod tests {
                 vec![HostEffect::PermissionCommand(crate::action::PermAction::List)]
             )
         );
+        assert_eq!(
+            rt.run_command(":reader"),
+            (Ok(()), vec![HostEffect::ToggleReader])
+        );
+        assert!(rt.run_command(":reader extra").0.is_err());
         assert!(rt.run_command(":perm bogus").0.is_err());
 
         let leader = parse_key_seq("<Space>", " ").unwrap().0.pop().unwrap();
         let p = parse_key_seq("p", " ").unwrap().0.pop().unwrap();
         let b = parse_key_seq("b", " ").unwrap().0.pop().unwrap();
         let h = parse_key_seq("h", " ").unwrap().0.pop().unwrap();
+        let r = parse_key_seq("r", " ").unwrap().0.pop().unwrap();
+        let big_r = parse_key_seq("R", " ").unwrap().0.pop().unwrap();
 
         assert_eq!(rt.handle_key(Mode::Normal, leader.clone()).0, KeyHandleResult::Pending);
         assert_eq!(
@@ -1346,10 +1356,20 @@ mod tests {
             rt.handle_key(Mode::Normal, b),
             (KeyHandleResult::Matched, vec![HostEffect::OpenPicker(PickerSource::Bookmarks)])
         );
-        assert_eq!(rt.handle_key(Mode::Normal, leader).0, KeyHandleResult::Pending);
+        assert_eq!(rt.handle_key(Mode::Normal, leader.clone()).0, KeyHandleResult::Pending);
         assert_eq!(
             rt.handle_key(Mode::Normal, h),
             (KeyHandleResult::Matched, vec![HostEffect::OpenPicker(PickerSource::History)])
+        );
+        assert_eq!(rt.handle_key(Mode::Normal, leader.clone()).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, r),
+            (KeyHandleResult::Matched, vec![HostEffect::ToggleReader])
+        );
+        assert_eq!(rt.handle_key(Mode::Normal, leader).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, big_r),
+            (KeyHandleResult::Matched, vec![HostEffect::ToggleReader])
         );
 
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());

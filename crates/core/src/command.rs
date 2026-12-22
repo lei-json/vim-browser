@@ -48,6 +48,7 @@ pub enum ParsedCommand {
     Perm(PermAction),
     Bookmark(Option<String>),
     Source,
+    Reader,
     Help,
     Custom {
         name: String,
@@ -245,6 +246,16 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             Some(rest.to_string())
         })),
         "source" | "reload-config" => Ok(ParsedCommand::Source),
+        "reader" => {
+            if rest.is_empty() {
+                Ok(ParsedCommand::Reader)
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "reader",
+                    detail: format!("unexpected argument '{rest}'"),
+                })
+            }
+        }
         "help" => Ok(ParsedCommand::Help),
         _ => Ok(ParsedCommand::Custom {
             name,
@@ -372,6 +383,7 @@ mod tests {
             ParsedCommand::Perm(PermAction::Deny(Some(PermissionKind::Media)))
         );
         assert_eq!(parse_command(":reload-config").unwrap(), ParsedCommand::Source);
+        assert_eq!(parse_command(":reader").unwrap(), ParsedCommand::Reader);
         assert_eq!(
             parse_command(":work docs \"rust book\"").unwrap(),
             ParsedCommand::Custom {
@@ -389,6 +401,7 @@ mod tests {
         assert!(parse_command(":js maybe").is_err());
         assert!(parse_command(":shield maybe").is_err());
         assert!(parse_command(":session save").is_err());
+        assert!(parse_command(":reader extra").is_err());
         assert!(parse_command(":perm bogus").is_err());
         assert!(parse_command(":perm allow bogus").is_err());
         assert!(parse_command(":perm deny bogus").is_err());

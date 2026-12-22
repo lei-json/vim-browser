@@ -76,15 +76,52 @@ impl HistoryStore {
                 host TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 PRIMARY KEY (host, kind)
-            );
-            CREATE TABLE IF NOT EXISTS session_tabs (
-                position INTEGER PRIMARY KEY,
-                url TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                container TEXT NOT NULL,
-                is_active INTEGER NOT NULL DEFAULT 0
             );",
-        )
+        )?;
+        self.ensure_session_tabs_schema()
+    }
+
+    fn ensure_session_tabs_schema(&self) -> Result<()> {
+        let mut stmt = self.conn.prepare("PRAGMA table_info(session_tabs)")?;
+        let columns: Vec<String> = stmt
+            .query_map([], |row| row.get::<_, String>(1))?
+            .collect::<Result<_>>()?;
+        drop(stmt);
+
+        if columns.is_empty() {
+            self.conn.execute_batch(
+                "CREATE TABLE session_tabs (
+                    window_id INTEGER NOT NULL,
+                    position INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    container TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (window_id, position)
+                );",
+            )?;
+        } else if !columns.iter().any(|col| col == "window_id") {
+            let tx = self.conn.unchecked_transaction()?;
+            tx.execute_batch(
+                "DROP TABLE IF EXISTS session_tabs_new;
+                CREATE TABLE session_tabs_new (
+                    window_id INTEGER NOT NULL,
+                    position INTEGER NOT NULL,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    container TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (window_id, position)
+                );
+                INSERT INTO session_tabs_new (window_id, position, url, title, container, is_active)
+                SELECT 1, position, url, title, container, is_active
+                FROM session_tabs;
+                DROP TABLE session_tabs;
+                ALTER TABLE session_tabs_new RENAME TO session_tabs;",
+            )?;
+            tx.commit()?;
+        }
+        Ok(())
     }
 
     pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
@@ -247,16 +284,17 @@ impl HistoryStore {
         rows.collect()
     }
 
-    pub fn save_session(&self, tabs: &[SessionTab]) -> Result<()> {
+    pub fn save_window_session(&self, window_id: i64, tabs: &[SessionTab]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute("DELETE FROM session_tabs", [])?;
+        tx.execute("DELETE FROM session_tabs WHERE window_id = ?1", params![window_id])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO session_tabs (position, url, title, container, is_active)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for (idx, tab) in tabs.iter().enumerate() {
                 stmt.execute(params![
+                    window_id,
                     idx as i64,
                     tab.url,
                     tab.title,
@@ -268,29 +306,45 @@ impl HistoryStore {
         tx.commit()
     }
 
-    pub fn load_session(&self) -> Result<Vec<SessionTab>> {
+    pub fn delete_window_session(&self, window_id: i64) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM session_tabs WHERE window_id = ?1",
+            params![window_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_sessions(&self) -> Result<Vec<(i64, Vec<SessionTab>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT url, title, container, is_active
+            "SELECT window_id, url, title, container, is_active
              FROM session_tabs
-             ORDER BY position ASC",
+             ORDER BY window_id ASC, position ASC",
         )?;
         let rows = stmt.query_map([], |row| {
-            let url: String = row.get(0)?;
-            let title: String = row.get(1)?;
-            let container: String = row.get(2)?;
-            let active: i64 = row.get(3)?;
-            Ok((url, title, container, active != 0))
+            let window_id: i64 = row.get(0)?;
+            let url: String = row.get(1)?;
+            let title: String = row.get(2)?;
+            let container: String = row.get(3)?;
+            let active: i64 = row.get(4)?;
+            Ok((window_id, url, title, container, active != 0))
         })?;
-        let mut out = Vec::new();
+        let mut out: Vec<(i64, Vec<SessionTab>)> = Vec::new();
         for row in rows {
-            let (url, title, raw_container, active) = row?;
+            let (window_id, url, title, raw_container, active) = row?;
             if let Ok(container) = ContainerId::new(&raw_container) {
-                out.push(SessionTab {
+                let tab = SessionTab {
                     url,
                     title,
                     container,
                     active,
-                });
+                };
+                if let Some((last_id, tabs)) = out.last_mut()
+                    && *last_id == window_id
+                {
+                    tabs.push(tab);
+                } else {
+                    out.push((window_id, vec![tab]));
+                }
             }
         }
         Ok(out)
@@ -352,7 +406,7 @@ mod tests {
         store.set_shield_disabled("example.com", false).unwrap();
         assert!(!store.is_shield_disabled("example.com").unwrap());
 
-        let tabs = vec![
+        let tabs_win1 = vec![
             SessionTab {
                 url: "https://a.example".into(),
                 title: "A".into(),
@@ -366,22 +420,134 @@ mod tests {
                 active: true,
             },
         ];
-        store.save_session(&tabs).unwrap();
-        assert_eq!(store.load_session().unwrap(), tabs);
+        let tabs_win2 = vec![SessionTab {
+            url: "https://c.example".into(),
+            title: "C".into(),
+            container: ContainerId::default(),
+            active: true,
+        }];
+        store.save_window_session(1, &tabs_win1).unwrap();
+        store.save_window_session(2, &tabs_win2).unwrap();
+        assert_eq!(
+            store.load_sessions().unwrap(),
+            vec![(1, tabs_win1.clone()), (2, tabs_win2.clone())]
+        );
 
         // Invalid container rows are skipped safely on load.
         store
             .conn
             .execute(
-                "INSERT INTO session_tabs (position, url, title, container, is_active)
-                 VALUES (99, 'https://bad.example', 'Bad', '../escape', 0)",
+                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active)
+                 VALUES (1, 99, 'https://bad.example', 'Bad', '../escape', 0)",
                 [],
             )
             .unwrap();
-        assert_eq!(store.load_session().unwrap(), tabs);
+        assert_eq!(
+            store.load_sessions().unwrap(),
+            vec![(1, tabs_win1), (2, tabs_win2.clone())]
+        );
+
+        store.delete_window_session(1).unwrap();
+        assert_eq!(store.load_sessions().unwrap(), vec![(2, tabs_win2)]);
 
         store.clear_session().unwrap();
-        assert!(store.load_session().unwrap().is_empty());
+        assert!(store.load_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_five_column_session_tabs_without_touching_other_tables() {
+        let dir = std::env::temp_dir().join(format!(
+            "browser-core-history-migrate-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("history.sqlite3");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    visited_at INTEGER NOT NULL
+                );
+                CREATE TABLE bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL DEFAULT '',
+                    created_at INTEGER NOT NULL
+                );
+                CREATE TABLE shield_disabled_hosts (
+                    host TEXT PRIMARY KEY
+                );
+                CREATE TABLE site_permissions (
+                    host TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    PRIMARY KEY (host, kind)
+                );
+                CREATE TABLE session_tabs (
+                    position INTEGER PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    title TEXT NOT NULL DEFAULT '',
+                    container TEXT NOT NULL,
+                    is_active INTEGER NOT NULL DEFAULT 0
+                );
+                INSERT INTO history (url, title, visited_at)
+                VALUES ('https://hist.example', 'Hist', 10);
+                INSERT INTO bookmarks (url, title, created_at)
+                VALUES ('https://bm.example', 'BM', 20);
+                INSERT INTO shield_disabled_hosts (host) VALUES ('off.example');
+                INSERT INTO site_permissions (host, kind) VALUES ('perm.example', 'media');
+                INSERT INTO session_tabs (position, url, title, container, is_active)
+                VALUES (0, 'https://one.example', 'One', 'default', 0),
+                       (1, 'https://two.example', 'Two', 'work', 1);",
+            )
+            .unwrap();
+        }
+
+        let store = HistoryStore::open(&db_path).unwrap();
+        assert_eq!(
+            store.load_sessions().unwrap(),
+            vec![(
+                1,
+                vec![
+                    SessionTab {
+                        url: "https://one.example".into(),
+                        title: "One".into(),
+                        container: ContainerId::default(),
+                        active: false,
+                    },
+                    SessionTab {
+                        url: "https://two.example".into(),
+                        title: "Two".into(),
+                        container: ContainerId::new("work").unwrap(),
+                        active: true,
+                    },
+                ],
+            )]
+        );
+        assert_eq!(store.recent_history(10).unwrap()[0].url, "https://hist.example");
+        assert_eq!(store.list_bookmarks().unwrap()[0].url, "https://bm.example");
+        assert!(store.is_shield_disabled("off.example").unwrap());
+        assert!(store.is_permission_allowed("perm.example", "media").unwrap());
+
+        // Saving a second window proves the migrated composite primary key works.
+        let win2 = vec![SessionTab {
+            url: "https://second.example".into(),
+            title: "Second".into(),
+            container: ContainerId::default(),
+            active: true,
+        }];
+        store.save_window_session(2, &win2).unwrap();
+        assert_eq!(store.load_sessions().unwrap().len(), 2);
+
+        // Re-opening is idempotent.
+        drop(store);
+        let reopened = HistoryStore::open(&db_path).unwrap();
+        assert_eq!(reopened.load_sessions().unwrap().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
