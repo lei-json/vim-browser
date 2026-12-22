@@ -14,9 +14,12 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_SOURCES = (
-    "https://easylist.to/easylist/easylist.txt",
-    "https://easylist.to/easylist/easyprivacy.txt",
-    "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+    ("https://easylist.to/easylist/easylist.txt", "easylist-raw.txt"),
+    ("https://easylist.to/easylist/easyprivacy.txt", "easyprivacy-raw.txt"),
+    (
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext",
+        None,
+    ),
 )
 
 WEBKIT_MAX_RULES = 50_000
@@ -183,14 +186,20 @@ def validate_chunk_json(payload: str, max_rules: int) -> int:
     return len(parsed)
 
 
-def fetch_url(url: str) -> list[str]:
+def fetch_url(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "browser-filter-updater/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    return raw.splitlines()
+        return resp.read().decode("utf-8", errors="replace")
 
 
-def write_chunks_atomically(
+def raw_filename_for_input(path: Path) -> str:
+    stem = path.stem
+    if stem.endswith("-raw"):
+        return f"{stem}.txt"
+    return f"{stem}-raw.txt"
+
+
+def write_files_atomically(
     output_dir: Path,
     payloads: list[tuple[str, str]],
 ) -> None:
@@ -202,7 +211,7 @@ def write_chunks_atomically(
                 mode="w",
                 encoding="utf-8",
                 dir=output_dir,
-                prefix=f".{PART_PREFIX}",
+                prefix=f".{filename}.",
                 suffix=".tmp",
                 delete=False,
             ) as tmp:
@@ -221,6 +230,12 @@ def write_chunks_atomically(
                 pass
         raise
 
+
+def write_chunks_atomically(
+    output_dir: Path,
+    payloads: list[tuple[str, str]],
+) -> None:
+    write_files_atomically(output_dir, payloads)
     keep = {filename for filename, _ in payloads}
     for entry in output_dir.iterdir():
         if (
@@ -259,6 +274,11 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
         action="store_true",
         help="Parse and validate rules without writing output files.",
     )
+    parser.add_argument(
+        "--save-raw",
+        action="store_true",
+        help="Also save ABP/uBlock raw filter lists as *-raw.txt in --output-dir.",
+    )
     return parser.parse_args(argv)
 
 
@@ -274,11 +294,13 @@ def main(argv: list[str]) -> int:
     blocked_all: set[str] = set()
     allowed_all: set[str] = set()
     total_skipped = 0
+    raw_payloads: list[tuple[str, str]] = []
 
     if args.inputs:
         for raw_path in args.inputs:
             path = Path(raw_path)
-            lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            raw_text = path.read_text(encoding="utf-8", errors="replace")
+            lines = raw_text.splitlines()
             blocked, allowed, skipped = parse_lines(lines)
             print(
                 f"source {path}: {len(blocked)} blocked, {len(allowed)} allowed, {skipped} skipped"
@@ -286,13 +308,19 @@ def main(argv: list[str]) -> int:
             blocked_all.update(blocked)
             allowed_all.update(allowed)
             total_skipped += skipped
+            if args.save_raw:
+                dest_name = raw_filename_for_input(path)
+                dest_path = (args.output_dir / dest_name).resolve()
+                if path.resolve() != dest_path:
+                    raw_payloads.append((dest_name, raw_text))
     else:
-        for url in DEFAULT_SOURCES:
+        for url, raw_name in DEFAULT_SOURCES:
             try:
-                lines = fetch_url(url)
+                raw_text = fetch_url(url)
             except (urllib.error.URLError, TimeoutError, OSError) as err:
                 print(f"error: failed to fetch {url}: {err}", file=sys.stderr)
                 return 1
+            lines = raw_text.splitlines()
             blocked, allowed, skipped = parse_lines(lines)
             print(
                 f"source {url}: {len(blocked)} blocked, {len(allowed)} allowed, {skipped} skipped"
@@ -300,6 +328,8 @@ def main(argv: list[str]) -> int:
             blocked_all.update(blocked)
             allowed_all.update(allowed)
             total_skipped += skipped
+            if args.save_raw and raw_name is not None:
+                raw_payloads.append((raw_name, raw_text))
 
     final_domains = sorted(
         domain for domain in blocked_all if not is_allowlisted(domain, allowed_all)
@@ -323,6 +353,8 @@ def main(argv: list[str]) -> int:
 
     if not args.dry_run:
         write_chunks_atomically(args.output_dir, payloads)
+        if raw_payloads:
+            write_files_atomically(args.output_dir, raw_payloads)
 
     mode_label = "dry-run" if args.dry_run else str(args.output_dir)
     print(
@@ -332,6 +364,10 @@ def main(argv: list[str]) -> int:
     )
     for filename, count in chunk_counts:
         print(f"  {filename}: {count} rules")
+    if args.save_raw:
+        action = "would save" if args.dry_run else "saved"
+        for filename, content in raw_payloads:
+            print(f"  raw ({action}): {filename} ({len(content)} bytes)")
     return 0
 
 
