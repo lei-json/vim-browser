@@ -2151,16 +2151,41 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
                     return;
                 }
                 match res {
-                    Ok(val) if val.to_str().starts_with("ok:") => false,
-                    Ok(_) => {
-                        st.hint_input.clear();
-                        st.hint_gen = st.hint_gen.wrapping_add(1);
-                        st.hints_dirty = false;
-                        set_mode(&mut st, Mode::Normal);
-                        set_status(&st, "No clickable elements in view");
-                        true
+                    Ok(val) => {
+                        let raw = val.to_str();
+                        if raw.starts_with("ok:") {
+                            false
+                        } else if let Some(msg) = raw.strip_prefix("err:") {
+                            let url = st
+                                .tabs
+                                .iter()
+                                .find(|t| t.id == tab_id)
+                                .map(|t| t.url.as_str())
+                                .unwrap_or("");
+                            eprintln!("[hints] show JS error on {url}: {msg}");
+                            st.hint_input.clear();
+                            st.hint_gen = st.hint_gen.wrapping_add(1);
+                            st.hints_dirty = false;
+                            set_mode(&mut st, Mode::Normal);
+                            set_status(&st, &format!("Hint failed: {msg}"));
+                            true
+                        } else {
+                            st.hint_input.clear();
+                            st.hint_gen = st.hint_gen.wrapping_add(1);
+                            st.hints_dirty = false;
+                            set_mode(&mut st, Mode::Normal);
+                            set_status(&st, "No clickable elements in view");
+                            true
+                        }
                     }
                     Err(err) => {
+                        let url = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .map(|t| t.url.as_str())
+                            .unwrap_or("");
+                        eprintln!("[hints] show evaluate_javascript failed on {url}: {err}");
                         st.hint_input.clear();
                         st.hint_gen = st.hint_gen.wrapping_add(1);
                         st.hints_dirty = false;
@@ -2239,6 +2264,22 @@ fn handle_hint_filter_result(
                 set_status(&st, &status);
                 (None, None, None)
             }
+            Ok(s) if s.starts_with("err:") => {
+                let msg = s.strip_prefix("err:").unwrap_or_default();
+                let url = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.as_str())
+                    .unwrap_or("");
+                eprintln!("[hints] filter JS error on {url}: {msg}");
+                st.hint_input.clear();
+                st.hint_gen = st.hint_gen.wrapping_add(1);
+                st.hints_dirty = false;
+                set_mode(&mut st, Mode::Normal);
+                set_status(&st, &format!("Hint failed: {msg}"));
+                (None, active_wv.clone(), active_wv)
+            }
             Ok(_) => {
                 st.hint_input.clear();
                 st.hint_gen = st.hint_gen.wrapping_add(1);
@@ -2248,6 +2289,13 @@ fn handle_hint_filter_result(
                 (None, active_wv.clone(), active_wv)
             }
             Err(err) => {
+                let url = st
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .map(|t| t.url.as_str())
+                    .unwrap_or("");
+                eprintln!("[hints] filter evaluate_javascript failed on {url}: {err}");
                 st.hint_input.clear();
                 st.hint_gen = st.hint_gen.wrapping_add(1);
                 st.hints_dirty = false;

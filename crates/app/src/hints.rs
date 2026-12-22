@@ -1,19 +1,26 @@
 pub const CLEAR_HINTS_JS: &str = r#"(function() {
-  var roots = document.querySelectorAll('[id="__browser_hints_root"]');
-  for (var i = 0; i < roots.length; i++) roots[i].remove();
-  delete window.__browser_hints;
+  try {
+    var roots = document.querySelectorAll('[id="__browser_hints_root"]');
+    for (var i = 0; i < roots.length; i++) roots[i].remove();
+    delete window.__browser_hints;
+  } catch (_) {}
   return "ok";
 })();"#;
 
 /// Builds JS that renders prefix-free home-row hint badges over visible
-/// clickable elements in the viewport and returns `"ok:<count>"` or `"empty"`.
+/// clickable elements in the viewport and returns `"ok:<count>"`, `"empty"`,
+/// or `"err:<message>"`.
 pub fn show_hints_js(new_tab: bool) -> String {
     let new_tab_lit = if new_tab { "true" } else { "false" };
     format!(
         r##"(function() {{
+  try {{
   var oldRoots = document.querySelectorAll('[id="__browser_hints_root"]');
   for (var r = 0; r < oldRoots.length; r++) oldRoots[r].remove();
   delete window.__browser_hints;
+
+  var mount = document.documentElement || document.body;
+  if (!mount) return "empty";
 
   var selector = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [onclick], [contenteditable="true"]';
   var nodes = document.querySelectorAll(selector);
@@ -24,11 +31,11 @@ pub fn show_hints_js(new_tab: bool) -> String {
   for (var i = 0; i < nodes.length; i++) {{
     var el = nodes[i];
     if (el.disabled) continue;
-    var style = window.getComputedStyle(el);
-    if (style.visibility === "hidden" || style.display === "none") continue;
     var rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) continue;
     if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
+    var style = window.getComputedStyle(el);
+    if (style.visibility === "hidden" || style.display === "none") continue;
     visible.push({{ el: el, rect: rect }});
   }}
 
@@ -86,9 +93,17 @@ pub fn show_hints_js(new_tab: bool) -> String {
     items.push({{ label: label, el: entry.el, badge: badge }});
   }}
 
-  (document.documentElement || document.body).appendChild(root);
+  mount.appendChild(root);
   window.__browser_hints = {{ items: items, newTab: {new_tab_lit} }};
   return "ok:" + items.length;
+  }} catch (err) {{
+    try {{
+      var errRoots = document.querySelectorAll('[id="__browser_hints_root"]');
+      for (var e = 0; e < errRoots.length; e++) errRoots[e].remove();
+      delete window.__browser_hints;
+    }} catch (_) {{}}
+    return "err:" + String(err);
+  }}
 }})();"##
     )
 }
@@ -96,11 +111,13 @@ pub fn show_hints_js(new_tab: bool) -> String {
 /// Builds JS that narrows visible hint badges to `prefix` and triggers the
 /// element on an exact unique match.
 ///
-/// Returns `"miss"`, `"pending"`, `"click"`, `"input"`, or `"new_tab:<url>"`.
+/// Returns `"miss"`, `"pending"`, `"click"`, `"input"`, `"new_tab:<url>"`,
+/// or `"err:<message>"`.
 pub fn filter_hints_js(prefix: &str) -> String {
     let prefix_lit = js_string_literal(prefix);
     format!(
         r#"(function() {{
+  try {{
   var state = window.__browser_hints;
   if (!state) return "miss";
   var prefix = {prefix_lit};
@@ -170,6 +187,14 @@ pub fn filter_hints_js(prefix: &str) -> String {
   }}
 
   return "pending";
+  }} catch (err) {{
+    try {{
+      var errRoots = document.querySelectorAll('[id="__browser_hints_root"]');
+      for (var e = 0; e < errRoots.length; e++) errRoots[e].remove();
+      delete window.__browser_hints;
+    }} catch (_) {{}}
+    return "err:" + String(err);
+  }}
 }})();"#
     )
 }
