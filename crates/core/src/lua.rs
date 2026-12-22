@@ -1,0 +1,1357 @@
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::rc::Rc;
+
+use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
+
+use crate::action::{Action, HostEffect, parse_action_name};
+use crate::command::{ParsedCommand, ZoomArg, parse_command};
+use crate::config::{ContainerId, Options, XdgPaths};
+use crate::defaults::load_firefox_defaults;
+use crate::fuzzy::PickerSource;
+use crate::key::{KeyChord, parse_key_seq};
+use crate::keymap::{CallbackId, KeyMatch, Keymap};
+use crate::mode::{Mode, ModeMask};
+use crate::url::resolve_input;
+
+const LIVE_CALLBACKS_KEY: &str = "browser.live_callbacks";
+const STAGED_CALLBACKS_KEY: &str = "browser.staged_callbacks";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyHandleResult {
+    Matched,
+    Pending,
+    Consumed,
+    Unmatched,
+}
+
+struct CommandEntry {
+    callback_id: CallbackId,
+    _desc: Option<String>,
+}
+
+struct AutocmdEntry {
+    event: String,
+    pattern: Option<String>,
+    callback_id: CallbackId,
+}
+
+struct RuntimeState {
+    options: Options,
+    keymap: Keymap,
+    commands: BTreeMap<String, CommandEntry>,
+    autocmds: Vec<AutocmdEntry>,
+    next_callback_id: u64,
+    defaults_loaded: bool,
+}
+
+impl RuntimeState {
+    fn new_with_defaults() -> Self {
+        let options = Options::default();
+        let mut keymap = Keymap::new();
+        let defaults_loaded = options.firefox_defaults;
+        if defaults_loaded {
+            load_firefox_defaults(&mut keymap, options.quit_shortcut);
+        }
+        Self {
+            options,
+            keymap,
+            commands: BTreeMap::new(),
+            autocmds: Vec::new(),
+            next_callback_id: 1,
+            defaults_loaded,
+        }
+    }
+
+    fn alloc_callback_id(&mut self) -> CallbackId {
+        let id = CallbackId(self.next_callback_id);
+        self.next_callback_id += 1;
+        id
+    }
+}
+
+struct LiveTabState {
+    tab_id: Option<u64>,
+    url: String,
+    title: String,
+    mode: Mode,
+}
+
+struct RuntimeInner {
+    paths: XdgPaths,
+    live: RuntimeState,
+    staging: Option<RuntimeState>,
+    tab: LiveTabState,
+    effects: Vec<HostEffect>,
+}
+
+impl RuntimeInner {
+    fn active_state(&self) -> &RuntimeState {
+        self.staging.as_ref().unwrap_or(&self.live)
+    }
+
+    fn active_state_mut(&mut self) -> &mut RuntimeState {
+        self.staging.as_mut().unwrap_or(&mut self.live)
+    }
+
+    fn active_callbacks_key(&self) -> &'static str {
+        if self.staging.is_some() {
+            STAGED_CALLBACKS_KEY
+        } else {
+            LIVE_CALLBACKS_KEY
+        }
+    }
+}
+
+pub struct BrowserRuntime {
+    lua: Lua,
+    inner: Rc<RefCell<RuntimeInner>>,
+    base_package_path: String,
+}
+
+impl BrowserRuntime {
+    pub fn new(paths: XdgPaths) -> LuaResult<Self> {
+        let lua = Lua::new();
+        let base_package_path = lua
+            .globals()
+            .get::<Table>("package")?
+            .get::<String>("path")?;
+
+        let live_callbacks = lua.create_table()?;
+        lua.set_named_registry_value(LIVE_CALLBACKS_KEY, live_callbacks)?;
+
+        let inner = Rc::new(RefCell::new(RuntimeInner {
+            paths,
+            live: RuntimeState::new_with_defaults(),
+            staging: None,
+            tab: LiveTabState {
+                tab_id: None,
+                url: "about:blank".to_string(),
+                title: String::new(),
+                mode: Mode::Normal,
+            },
+            effects: Vec::new(),
+        }));
+
+        let runtime = Self {
+            lua,
+            inner,
+            base_package_path,
+        };
+        runtime.refresh_package_path()?;
+        runtime.install_api()?;
+        Ok(runtime)
+    }
+
+    pub fn paths(&self) -> XdgPaths {
+        self.inner.borrow().paths.clone()
+    }
+
+    pub fn options(&self) -> Options {
+        self.inner.borrow().live.options.clone()
+    }
+
+    pub fn keymap(&self) -> Keymap {
+        self.inner.borrow().live.keymap.clone()
+    }
+
+    pub fn sync_active_tab(&self, tab_id: Option<u64>, url: String, title: String) {
+        let mut inner = self.inner.borrow_mut();
+        inner.tab.tab_id = tab_id;
+        inner.tab.url = url;
+        inner.tab.title = title;
+    }
+
+    pub fn set_mode(&self, mode: Mode) {
+        let mut inner = self.inner.borrow_mut();
+        inner.tab.mode = mode;
+        inner.live.keymap.reset_pending();
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.inner.borrow().tab.mode
+    }
+
+    /// Loads `paths.init_lua` if present, or resets to built-in defaults if missing.
+    pub fn reload(&self) -> Result<Vec<HostEffect>, String> {
+        let init_path = self.inner.borrow().paths.init_lua.clone();
+        if init_path.is_file() {
+            let src = fs::read_to_string(&init_path)
+                .map_err(|e| format!("failed to read {}: {e}", init_path.display()))?;
+            let chunk_name = init_path.to_string_lossy().into_owned();
+            self.load_lua(&src, &chunk_name)?;
+        } else {
+            self.load_lua("", "defaults")?;
+        }
+        Ok(self.drain_effects())
+    }
+
+    /// Evaluates a Lua chunk against a fresh staged state and callback table.
+    ///
+    /// Built-in Firefox defaults are loaded into the staged keymap before the
+    /// chunk runs. Setting `b.opt.firefox_defaults = false` removes only
+    /// default-origin bindings, preserving user bindings regardless of order.
+    /// On any error, the staged state and callbacks are discarded and the
+    /// previous live runtime stays intact.
+    pub fn load_lua(&self, src: &str, chunk_name: &str) -> Result<(), String> {
+        self.refresh_package_path().map_err(|e| e.to_string())?;
+
+        let staged_callbacks = self.lua.create_table().map_err(|e| e.to_string())?;
+        self.lua
+            .set_named_registry_value(STAGED_CALLBACKS_KEY, staged_callbacks)
+            .map_err(|e| e.to_string())?;
+
+        let saved_effects = {
+            let mut inner = self.inner.borrow_mut();
+            inner.staging = Some(RuntimeState::new_with_defaults());
+            std::mem::take(&mut inner.effects)
+        };
+
+        let result = self.lua.load(src).set_name(chunk_name).exec();
+
+        match result {
+            Ok(()) => {
+                let staged_table: Table = self
+                    .lua
+                    .named_registry_value(STAGED_CALLBACKS_KEY)
+                    .map_err(|e| e.to_string())?;
+                self.lua
+                    .set_named_registry_value(LIVE_CALLBACKS_KEY, staged_table)
+                    .map_err(|e| e.to_string())?;
+                let _ = self
+                    .lua
+                    .set_named_registry_value(STAGED_CALLBACKS_KEY, Value::Nil);
+
+                let mut inner = self.inner.borrow_mut();
+                if let Some(mut staged) = inner.staging.take() {
+                    staged.keymap.reset_pending();
+                    inner.live = staged;
+                }
+                inner.effects = saved_effects;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self
+                    .lua
+                    .set_named_registry_value(STAGED_CALLBACKS_KEY, Value::Nil);
+                let mut inner = self.inner.borrow_mut();
+                inner.staging = None;
+                inner.effects = saved_effects;
+                Err(err.to_string())
+            }
+        }
+    }
+
+    pub fn handle_key(&self, mode: Mode, chord: KeyChord) -> (KeyHandleResult, Vec<HostEffect>) {
+        let matched = {
+            let mut inner = self.inner.borrow_mut();
+            inner.tab.mode = mode;
+            inner.live.keymap.resolve(mode, chord)
+        };
+
+        let result = match matched {
+            KeyMatch::Pending => KeyHandleResult::Pending,
+            KeyMatch::Consumed => KeyHandleResult::Consumed,
+            KeyMatch::Unmatched => KeyHandleResult::Unmatched,
+            KeyMatch::Matched(action) => {
+                self.execute_action(action);
+                KeyHandleResult::Matched
+            }
+        };
+
+        (result, self.drain_effects())
+    }
+
+    pub fn run_command(&self, line: &str) -> (Result<(), String>, Vec<HostEffect>) {
+        let res = self.execute_command_line(line);
+        (res, self.drain_effects())
+    }
+
+    pub fn fire_autocmd(&self, event: &str, url: &str, tab_id: Option<u64>) -> Vec<HostEffect> {
+        let matching: Vec<CallbackId> = {
+            let inner = self.inner.borrow();
+            inner
+                .live
+                .autocmds
+                .iter()
+                .filter(|a| a.event == event)
+                .filter(|a| match &a.pattern {
+                    Some(pat) => wildcard_match(pat, url),
+                    None => true,
+                })
+                .map(|a| a.callback_id)
+                .collect()
+        };
+
+        for cb_id in matching {
+            if let Err(err) = self.invoke_autocmd_callback(cb_id, event, url, tab_id) {
+                self.push_effect(HostEffect::Notify(format!("autocmd error: {err}")));
+            }
+        }
+        self.drain_effects()
+    }
+
+    fn execute_action(&self, action: Action) {
+        match action {
+            Action::LuaCallback(id) => {
+                if let Err(err) = self.invoke_unit_callback(id) {
+                    self.push_effect(HostEffect::Notify(format!("lua error: {err}")));
+                }
+            }
+            Action::CommandString(cmd) => {
+                if let Err(err) = self.execute_command_line(&cmd) {
+                    self.push_effect(HostEffect::Notify(err));
+                }
+            }
+            Action::SetMode(mode) => {
+                self.set_mode(mode);
+                self.push_effect(HostEffect::SetMode(mode));
+            }
+            other => {
+                if let Some(effect) = other.to_host_effect() {
+                    self.push_effect(effect);
+                }
+            }
+        }
+    }
+
+    fn execute_command_line(&self, line: &str) -> Result<(), String> {
+        let cmd = parse_command(line).map_err(|e| e.to_string())?;
+        match cmd {
+            ParsedCommand::Open(raw) => {
+                let template = self.inner.borrow().live.options.search_url_template.clone();
+                let url = resolve_input(&raw, &template);
+                self.push_effect(HostEffect::OpenUrl(url));
+            }
+            ParsedCommand::TabNew(raw) => {
+                let url = raw.map(|r| {
+                    let template = self.inner.borrow().live.options.search_url_template.clone();
+                    resolve_input(&r, &template)
+                });
+                self.push_effect(HostEffect::NewTab {
+                    url,
+                    container: None,
+                    private: false,
+                });
+            }
+            ParsedCommand::TabClose => self.push_effect(HostEffect::CloseTab),
+            ParsedCommand::Reload => self.push_effect(HostEffect::Reload),
+            ParsedCommand::HardReload => self.push_effect(HostEffect::HardReload),
+            ParsedCommand::Back => self.push_effect(HostEffect::Back),
+            ParsedCommand::Forward => self.push_effect(HostEffect::Forward),
+            ParsedCommand::Stop => self.push_effect(HostEffect::Stop),
+            ParsedCommand::Container(id) => self.push_effect(HostEffect::SwitchContainer(id)),
+            ParsedCommand::Quit => self.push_effect(HostEffect::Quit),
+            ParsedCommand::Mode(mode) => {
+                self.set_mode(mode);
+                self.push_effect(HostEffect::SetMode(mode));
+            }
+            ParsedCommand::Map { modes, lhs, rhs } => {
+                let mask =
+                    ModeMask::parse(&modes).ok_or_else(|| format!("invalid mode '{modes}'"))?;
+                let leader = self.inner.borrow().live.options.leader.clone();
+                let seq = parse_key_seq(&lhs, &leader).map_err(|e| e.to_string())?;
+                let action = parse_rhs_string(&rhs)?;
+                self.inner.borrow_mut().live.keymap.set(mask, seq, action, None);
+            }
+            ParsedCommand::Unmap { modes, lhs } => {
+                let mask =
+                    ModeMask::parse(&modes).ok_or_else(|| format!("invalid mode '{modes}'"))?;
+                let leader = self.inner.borrow().live.options.leader.clone();
+                let seq = parse_key_seq(&lhs, &leader).map_err(|e| e.to_string())?;
+                self.inner.borrow_mut().live.keymap.del(mask, &seq);
+            }
+            ParsedCommand::Find(query) => {
+                if query.is_empty() {
+                    self.push_effect(HostEffect::FindOpen { links_only: false });
+                } else {
+                    self.push_effect(HostEffect::FindQuery(query));
+                }
+            }
+            ParsedCommand::Zoom(ZoomArg::In) => self.push_effect(HostEffect::ZoomIn),
+            ParsedCommand::Zoom(ZoomArg::Out) => self.push_effect(HostEffect::ZoomOut),
+            ParsedCommand::Zoom(ZoomArg::Reset) => self.push_effect(HostEffect::ZoomReset),
+            ParsedCommand::Zoom(ZoomArg::Set(v)) => self.push_effect(HostEffect::ZoomSet(v)),
+            ParsedCommand::Js(enabled) => {
+                let tab_id = self.inner.borrow().tab.tab_id;
+                self.push_effect(HostEffect::SetTabJs { tab_id, enabled });
+            }
+            ParsedCommand::Shield(arg) => self.push_effect(HostEffect::ToggleShield(arg)),
+            ParsedCommand::Pick => self.push_effect(HostEffect::OpenPicker(PickerSource::All)),
+            ParsedCommand::History => {
+                self.push_effect(HostEffect::OpenPicker(PickerSource::History));
+            }
+            ParsedCommand::Bookmarks => {
+                self.push_effect(HostEffect::OpenPicker(PickerSource::Bookmarks));
+            }
+            ParsedCommand::SessionClear => self.push_effect(HostEffect::ClearSession),
+            ParsedCommand::Downloads => self.push_effect(HostEffect::OpenDownloads),
+            ParsedCommand::Perm(action) => self.push_effect(HostEffect::PermissionCommand(action)),
+            ParsedCommand::Bookmark(_) => self.push_effect(HostEffect::BookmarkPage),
+            ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
+            ParsedCommand::Help => {
+                let bindings = self.inner.borrow().live.keymap.list_all();
+                self.push_effect(HostEffect::ShowKeymapList(bindings));
+            }
+            ParsedCommand::Custom { name, args } => {
+                let cb_id = self
+                    .inner
+                    .borrow()
+                    .live
+                    .commands
+                    .get(&name)
+                    .map(|entry| entry.callback_id)
+                    .ok_or_else(|| format!("unknown command ':{name}'"))?;
+                self.invoke_command_callback(cb_id, &name, &args)
+                    .map_err(|e| format!("command ':{name}' error: {e}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn invoke_unit_callback(&self, id: CallbackId) -> LuaResult<()> {
+        let tbl: Table = self.lua.named_registry_value(LIVE_CALLBACKS_KEY)?;
+        let func: Function = tbl.get(id.0)?;
+        func.call::<()>(())
+    }
+
+    fn invoke_command_callback(&self, id: CallbackId, name: &str, args: &[String]) -> LuaResult<()> {
+        let tbl: Table = self.lua.named_registry_value(LIVE_CALLBACKS_KEY)?;
+        let func: Function = tbl.get(id.0)?;
+        let ctx = self.lua.create_table()?;
+        ctx.set("name", name)?;
+        let args_tbl = self.lua.create_table()?;
+        for (i, arg) in args.iter().enumerate() {
+            args_tbl.set(i + 1, arg.as_str())?;
+        }
+        ctx.set("args", args_tbl)?;
+        ctx.set("raw", args.join(" "))?;
+        func.call::<()>(ctx)
+    }
+
+    fn invoke_autocmd_callback(
+        &self,
+        id: CallbackId,
+        event: &str,
+        url: &str,
+        tab_id: Option<u64>,
+    ) -> LuaResult<()> {
+        let tbl: Table = self.lua.named_registry_value(LIVE_CALLBACKS_KEY)?;
+        let func: Function = tbl.get(id.0)?;
+        let ctx = self.lua.create_table()?;
+        ctx.set("event", event)?;
+        ctx.set("url", url)?;
+        if let Some(tid) = tab_id {
+            ctx.set("tab_id", tid)?;
+        }
+        func.call::<()>(ctx)
+    }
+
+    fn push_effect(&self, effect: HostEffect) {
+        self.inner.borrow_mut().effects.push(effect);
+    }
+
+    fn drain_effects(&self) -> Vec<HostEffect> {
+        std::mem::take(&mut self.inner.borrow_mut().effects)
+    }
+
+    fn refresh_package_path(&self) -> LuaResult<()> {
+        let dirs = self.inner.borrow().paths.lua_search_dirs();
+        let mut segments = Vec::new();
+        for dir in dirs {
+            let dir_str = dir.to_string_lossy();
+            segments.push(format!("{dir_str}/?.lua"));
+            segments.push(format!("{dir_str}/?/init.lua"));
+        }
+        segments.push(self.base_package_path.clone());
+        let package: Table = self.lua.globals().get("package")?;
+        package.set("path", segments.join(";"))?;
+        Ok(())
+    }
+
+    fn install_api(&self) -> LuaResult<()> {
+        let b = self.lua.create_table()?;
+
+        b.set("opt", self.build_opt_table()?)?;
+        b.set("keymap", self.build_keymap_table()?)?;
+        b.set("cmd", self.build_cmd_table()?)?;
+        b.set("autocmd", self.build_autocmd_table()?)?;
+        b.set("tab", self.build_tab_table()?)?;
+        b.set("container", self.build_container_table()?)?;
+        b.set("mode", self.build_mode_table()?)?;
+        b.set("clipboard", self.build_clipboard_table()?)?;
+        b.set("picker", self.build_picker_table()?)?;
+
+        let inner = Rc::clone(&self.inner);
+        b.set(
+            "notify",
+            self.lua.create_function(move |_, msg: String| {
+                inner.borrow_mut().effects.push(HostEffect::Notify(msg));
+                Ok(())
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        b.set(
+            "reload",
+            self.lua.create_function(move |_, ()| {
+                inner.borrow_mut().effects.push(HostEffect::ReloadConfig);
+                Ok(())
+            })?,
+        )?;
+
+        self.lua.globals().set("b", b)?;
+        Ok(())
+    }
+
+    fn build_opt_table(&self) -> LuaResult<Table> {
+        let opt = self.lua.create_table()?;
+        let mt = self.lua.create_table()?;
+
+        let inner = Rc::clone(&self.inner);
+        mt.set(
+            "__index",
+            self.lua.create_function(move |lua, (_tbl, key): (Table, String)| {
+                let inner = inner.borrow();
+                let o = &inner.active_state().options;
+                let val = match key.as_str() {
+                    "home_url" => Value::String(lua.create_string(&o.home_url)?),
+                    "default_container" => {
+                        Value::String(lua.create_string(o.default_container.as_str())?)
+                    }
+                    "leader" => Value::String(lua.create_string(&o.leader)?),
+                    "firefox_defaults" => Value::Boolean(o.firefox_defaults),
+                    "quit_shortcut" => Value::Boolean(o.quit_shortcut),
+                    "autoplay" => Value::Boolean(o.autoplay),
+                    "js_enabled" => Value::Boolean(o.js_enabled),
+                    "block_enabled" => Value::Boolean(o.block_enabled),
+                    "strip_tracking" => Value::Boolean(o.strip_tracking),
+                    "https_only" => Value::Boolean(o.https_only),
+                    "restore_session" => Value::Boolean(o.restore_session),
+                    "search_url_template" => {
+                        Value::String(lua.create_string(&o.search_url_template)?)
+                    }
+                    _ => Value::Nil,
+                };
+                Ok(val)
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        mt.set(
+            "__newindex",
+            self.lua.create_function(move |_, (_tbl, key, val): (Table, String, Value)| {
+                let mut inner = inner.borrow_mut();
+                let state = inner.active_state_mut();
+                match key.as_str() {
+                    "home_url" => state.options.home_url = expect_string(val, "home_url")?,
+                    "default_container" => {
+                        let raw = expect_string(val, "default_container")?;
+                        state.options.default_container =
+                            ContainerId::new(&raw).map_err(mlua::Error::external)?;
+                    }
+                    "leader" => state.options.leader = expect_string(val, "leader")?,
+                    "firefox_defaults" => {
+                        let enabled = expect_bool(val, "firefox_defaults")?;
+                        let prev = state.options.firefox_defaults;
+                        state.options.firefox_defaults = enabled;
+                        if prev && !enabled {
+                            state.keymap.clear_defaults();
+                            state.defaults_loaded = false;
+                        } else if !prev && enabled && !state.defaults_loaded {
+                            load_firefox_defaults(&mut state.keymap, state.options.quit_shortcut);
+                            state.defaults_loaded = true;
+                        }
+                    }
+                    "quit_shortcut" => {
+                        let enabled = expect_bool(val, "quit_shortcut")?;
+                        let prev = state.options.quit_shortcut;
+                        state.options.quit_shortcut = enabled;
+                        if state.options.firefox_defaults && prev && !enabled {
+                            if let Ok(seq) = parse_key_seq("<C-q>", " ") {
+                                state.keymap.del_default(ModeMask::NORMAL_INSERT, &seq);
+                            }
+                        } else if state.options.firefox_defaults
+                            && !prev
+                            && enabled
+                            && let Ok(seq) = parse_key_seq("<C-q>", " ")
+                        {
+                            state.keymap.set_default(
+                                ModeMask::NORMAL_INSERT,
+                                seq,
+                                Action::Quit,
+                                Some("Quit browser".to_string()),
+                            );
+                        }
+                    }
+                    "autoplay" => state.options.autoplay = expect_bool(val, "autoplay")?,
+                    "js_enabled" => state.options.js_enabled = expect_bool(val, "js_enabled")?,
+                    "block_enabled" => {
+                        state.options.block_enabled = expect_bool(val, "block_enabled")?;
+                    }
+                    "strip_tracking" => {
+                        state.options.strip_tracking = expect_bool(val, "strip_tracking")?;
+                    }
+                    "https_only" => {
+                        state.options.https_only = expect_bool(val, "https_only")?;
+                    }
+                    "restore_session" => {
+                        state.options.restore_session = expect_bool(val, "restore_session")?;
+                    }
+                    "search_url_template" => {
+                        state.options.search_url_template =
+                            expect_string(val, "search_url_template")?;
+                    }
+                    other => {
+                        return Err(mlua::Error::external(format!("unknown option '{other}'")));
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+
+        opt.set_metatable(Some(mt))?;
+        Ok(opt)
+    }
+
+    fn build_keymap_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "set",
+            self.lua.create_function(
+                move |lua, (modes_val, lhs, rhs, opts): (Value, String, Value, Option<Table>)| {
+                    let modes = parse_modes_value(modes_val)?;
+                    let desc = match opts {
+                        Some(t) => t.get::<Option<String>>("desc")?,
+                        None => None,
+                    };
+
+                    let (action, cb_slot) = match rhs {
+                        Value::String(s) => {
+                            let s_str = s.to_str()?.to_owned();
+                            let action = parse_rhs_string(&s_str).map_err(mlua::Error::external)?;
+                            (action, None)
+                        }
+                        Value::Function(func) => {
+                            let mut inner_mut = inner.borrow_mut();
+                            let id = inner_mut.active_state_mut().alloc_callback_id();
+                            let key = inner_mut.active_callbacks_key();
+                            (Action::LuaCallback(id), Some((id, func, key)))
+                        }
+                        other => {
+                            return Err(mlua::Error::external(format!(
+                                "keymap rhs must be string or function, got {}",
+                                other.type_name()
+                            )));
+                        }
+                    };
+
+                    if let Some((id, func, reg_key)) = cb_slot {
+                        let cb_tbl: Table = lua.named_registry_value(reg_key)?;
+                        cb_tbl.set(id.0, func)?;
+                    }
+
+                    let mut inner_mut = inner.borrow_mut();
+                    let state = inner_mut.active_state_mut();
+                    let seq = parse_key_seq(&lhs, &state.options.leader)
+                        .map_err(mlua::Error::external)?;
+                    state.keymap.set(modes, seq, action, desc);
+                    Ok(())
+                },
+            )?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "del",
+            self.lua
+                .create_function(move |_, (modes_val, lhs): (Value, String)| {
+                    let modes = parse_modes_value(modes_val)?;
+                    let mut inner_mut = inner.borrow_mut();
+                    let state = inner_mut.active_state_mut();
+                    let seq = parse_key_seq(&lhs, &state.options.leader)
+                        .map_err(mlua::Error::external)?;
+                    Ok(state.keymap.del(modes, &seq))
+                })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "clear",
+            self.lua.create_function(move |_, modes_val: Option<Value>| {
+                let modes = match modes_val {
+                    Some(v) if !matches!(v, Value::Nil) => parse_modes_value(v)?,
+                    _ => ModeMask::ALL,
+                };
+                inner.borrow_mut().active_state_mut().keymap.clear(modes);
+                Ok(())
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "list",
+            self.lua
+                .create_function(move |lua, mode_val: Option<String>| {
+                    let inner = inner.borrow();
+                    let bindings = match mode_val {
+                        Some(m) => {
+                            let mode = Mode::parse(&m).ok_or_else(|| {
+                                mlua::Error::external(format!("unknown mode '{m}'"))
+                            })?;
+                            inner.active_state().keymap.list(mode)
+                        }
+                        None => inner.active_state().keymap.list_all(),
+                    };
+                    let out = lua.create_table()?;
+                    for (i, info) in bindings.into_iter().enumerate() {
+                        let row = lua.create_table()?;
+                        row.set("mode", info.mode.name())?;
+                        row.set("lhs", info.lhs)?;
+                        row.set("action", info.action)?;
+                        if let Some(desc) = info.desc {
+                            row.set("desc", desc)?;
+                        }
+                        out.set(i + 1, row)?;
+                    }
+                    Ok(out)
+                })?,
+        )?;
+
+        Ok(tbl)
+    }
+
+    fn build_cmd_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "create",
+            self.lua.create_function(
+                move |lua, (name, func, opts): (String, Function, Option<Table>)| {
+                    let clean = name.trim().strip_prefix(':').unwrap_or(name.trim()).to_ascii_lowercase();
+                    if clean.is_empty() {
+                        return Err(mlua::Error::external("command name cannot be empty"));
+                    }
+                    let desc = match opts {
+                        Some(t) => t.get::<Option<String>>("desc")?,
+                        None => None,
+                    };
+                    let (id, reg_key) = {
+                        let mut inner_mut = inner.borrow_mut();
+                        let id = inner_mut.active_state_mut().alloc_callback_id();
+                        let key = inner_mut.active_callbacks_key();
+                        inner_mut.active_state_mut().commands.insert(
+                            clean,
+                            CommandEntry {
+                                callback_id: id,
+                                _desc: desc,
+                            },
+                        );
+                        (id, key)
+                    };
+                    let cb_tbl: Table = lua.named_registry_value(reg_key)?;
+                    cb_tbl.set(id.0, func)?;
+                    Ok(())
+                },
+            )?,
+        )?;
+        Ok(tbl)
+    }
+
+    fn build_autocmd_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "on",
+            self.lua
+                .create_function(move |lua, (event, opts): (String, Table)| {
+                    let callback: Function = opts.get("callback")?;
+                    let pattern: Option<String> = opts.get("pattern")?;
+                    let (id, reg_key) = {
+                        let mut inner_mut = inner.borrow_mut();
+                        let id = inner_mut.active_state_mut().alloc_callback_id();
+                        let key = inner_mut.active_callbacks_key();
+                        inner_mut.active_state_mut().autocmds.push(AutocmdEntry {
+                            event,
+                            pattern,
+                            callback_id: id,
+                        });
+                        (id, key)
+                    };
+                    let cb_tbl: Table = lua.named_registry_value(reg_key)?;
+                    cb_tbl.set(id.0, callback)?;
+                    Ok(())
+                })?,
+        )?;
+        Ok(tbl)
+    }
+
+    fn build_tab_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "new",
+            self.lua
+                .create_function(move |_, (url, opts): (Option<String>, Option<Table>)| {
+                    let (container, private) = match opts {
+                        Some(t) => {
+                            let c: Option<String> = t.get("container")?;
+                            let cid = c
+                                .map(|raw| ContainerId::new(&raw).map_err(mlua::Error::external))
+                                .transpose()?;
+                            let priv_flag: bool = t.get::<Option<bool>>("private")?.unwrap_or(false);
+                            (cid, priv_flag)
+                        }
+                        None => (None, false),
+                    };
+                    let mut inner_mut = inner.borrow_mut();
+                    let resolved = url.map(|raw| {
+                        resolve_input(&raw, &inner_mut.active_state().options.search_url_template)
+                    });
+                    inner_mut.effects.push(HostEffect::NewTab {
+                        url: resolved,
+                        container,
+                        private,
+                    });
+                    Ok(())
+                })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "close",
+            self.lua.create_function(move |_, ()| {
+                inner.borrow_mut().effects.push(HostEffect::CloseTab);
+                Ok(())
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "next",
+            self.lua.create_function(move |_, ()| {
+                inner.borrow_mut().effects.push(HostEffect::NextTab);
+                Ok(())
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "prev",
+            self.lua.create_function(move |_, ()| {
+                inner.borrow_mut().effects.push(HostEffect::PrevTab);
+                Ok(())
+            })?,
+        )?;
+
+        // Named `focus` because `goto` is a reserved keyword in LuaJIT 2.1.
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "focus",
+            self.lua.create_function(move |_, index: u8| {
+                if index == 9 {
+                    inner.borrow_mut().effects.push(HostEffect::GotoLastTab);
+                } else {
+                    inner.borrow_mut().effects.push(HostEffect::GotoTab(index));
+                }
+                Ok(())
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "url",
+            self.lua.create_function(move |_, ()| Ok(inner.borrow().tab.url.clone()))?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "title",
+            self.lua.create_function(move |_, ()| Ok(inner.borrow().tab.title.clone()))?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "set_js",
+            self.lua
+                .create_function(move |_, (enabled, tab_id): (bool, Option<u64>)| {
+                    let mut inner_mut = inner.borrow_mut();
+                    let target = tab_id.or(inner_mut.tab.tab_id);
+                    inner_mut.effects.push(HostEffect::SetTabJs {
+                        tab_id: target,
+                        enabled,
+                    });
+                    Ok(())
+                })?,
+        )?;
+
+        Ok(tbl)
+    }
+
+    fn build_container_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "switch",
+            self.lua.create_function(move |_, name: String| {
+                let id = ContainerId::new(&name).map_err(mlua::Error::external)?;
+                inner
+                    .borrow_mut()
+                    .effects
+                    .push(HostEffect::SwitchContainer(id));
+                Ok(())
+            })?,
+        )?;
+        Ok(tbl)
+    }
+
+    fn build_mode_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "get",
+            self.lua.create_function(move |_, ()| Ok(inner.borrow().tab.mode.name()))?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "set",
+            self.lua.create_function(move |_, spec: String| {
+                let mode = Mode::parse(&spec)
+                    .ok_or_else(|| mlua::Error::external(format!("unknown mode '{spec}'")))?;
+                let mut inner_mut = inner.borrow_mut();
+                inner_mut.tab.mode = mode;
+                inner_mut.effects.push(HostEffect::SetMode(mode));
+                Ok(())
+            })?,
+        )?;
+
+        Ok(tbl)
+    }
+
+    fn build_clipboard_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "set",
+            self.lua.create_function(move |_, text: String| {
+                inner
+                    .borrow_mut()
+                    .effects
+                    .push(HostEffect::ClipboardSet(text));
+                Ok(())
+            })?,
+        )?;
+        Ok(tbl)
+    }
+
+    fn build_picker_table(&self) -> LuaResult<Table> {
+        let tbl = self.lua.create_table()?;
+        let inner = Rc::clone(&self.inner);
+        tbl.set(
+            "open",
+            self.lua
+                .create_function(move |_, source: Option<String>| {
+                    let parsed = match source.as_deref().map(str::trim) {
+                        None | Some("") | Some("all") => PickerSource::All,
+                        Some("bookmarks") => PickerSource::Bookmarks,
+                        Some("history") => PickerSource::History,
+                        Some(other) => {
+                            return Err(mlua::Error::external(format!(
+                                "unknown picker source '{other}' (expected all, bookmarks, or history)"
+                            )));
+                        }
+                    };
+                    inner
+                        .borrow_mut()
+                        .effects
+                        .push(HostEffect::OpenPicker(parsed));
+                    Ok(())
+                })?,
+        )?;
+        Ok(tbl)
+    }
+
+    pub fn eval_for_test(&self, src: &str) -> LuaResult<MultiValue> {
+        self.lua.load(src).eval()
+    }
+}
+
+fn parse_rhs_string(rhs: &str) -> Result<Action, String> {
+    let trimmed = rhs.trim();
+    if trimmed.starts_with(':') {
+        Ok(Action::CommandString(trimmed.to_string()))
+    } else {
+        parse_action_name(trimmed).ok_or_else(|| format!("unknown action '{trimmed}'"))
+    }
+}
+
+fn parse_modes_value(value: Value) -> LuaResult<ModeMask> {
+    match value {
+        Value::String(s) => {
+            let text = s.to_str()?;
+            ModeMask::parse(&text)
+                .ok_or_else(|| mlua::Error::external(format!("invalid mode spec '{text}'")))
+        }
+        Value::Table(t) => {
+            let mut items = Vec::new();
+            for pair in t.sequence_values::<String>() {
+                items.push(pair?);
+            }
+            ModeMask::parse_list(&items)
+                .ok_or_else(|| mlua::Error::external("invalid or empty mode list"))
+        }
+        other => Err(mlua::Error::external(format!(
+            "modes must be string or table, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn expect_string(value: Value, name: &str) -> LuaResult<String> {
+    match value {
+        Value::String(s) => Ok(s.to_str()?.to_owned()),
+        other => Err(mlua::Error::external(format!(
+            "option '{name}' expects string, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+fn expect_bool(value: Value, name: &str) -> LuaResult<bool> {
+    match value {
+        Value::Boolean(b) => Ok(b),
+        other => Err(mlua::Error::external(format!(
+            "option '{name}' expects boolean, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Simple glob matcher supporting `*` and `?`.
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_idx = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_idx += 1;
+            ti = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    fn temp_paths(tag: &str) -> XdgPaths {
+        let base = env::temp_dir().join(format!("browser-core-lua-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        XdgPaths::from_base_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        )
+    }
+
+    #[test]
+    fn overrides_firefox_defaults_and_registers_commands_and_autocmds() {
+        let paths = temp_paths("overrides");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.load_lua(
+            r#"
+            b.opt.leader = " "
+            b.keymap.del("ni", "<C-q>")
+            b.keymap.set("ni", "<C-k>", "focus_address_bar", { desc = "Address bar" })
+            b.keymap.set("n", "<Leader>w", function()
+                b.container.switch("work")
+            end)
+            b.keymap.set("n", "<Leader>2", function()
+                b.tab.focus(2)
+            end)
+            b.cmd.create("work", function(ctx)
+                b.notify("work:" .. ctx.raw)
+            end)
+            b.autocmd.on("page_load", {
+                pattern = "*example.com*",
+                callback = function(ctx)
+                    b.tab.set_js(false, ctx.tab_id)
+                end
+            })
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+
+        let cq = parse_key_seq("<C-q>", " ").unwrap().0.pop().unwrap();
+        assert_eq!(rt.handle_key(Mode::Normal, cq).0, KeyHandleResult::Unmatched);
+
+        let ck = parse_key_seq("<C-k>", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, ck),
+            (KeyHandleResult::Matched, vec![HostEffect::FocusAddressBar])
+        );
+
+        let leader = parse_key_seq("<Space>", " ").unwrap().0.pop().unwrap();
+        let w = parse_key_seq("w", " ").unwrap().0.pop().unwrap();
+        assert_eq!(rt.handle_key(Mode::Normal, leader.clone()).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, w),
+            (
+                KeyHandleResult::Matched,
+                vec![HostEffect::SwitchContainer(ContainerId::new("work").unwrap())]
+            )
+        );
+
+        let two = parse_key_seq("2", " ").unwrap().0.pop().unwrap();
+        assert_eq!(rt.handle_key(Mode::Normal, leader).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, two),
+            (KeyHandleResult::Matched, vec![HostEffect::GotoTab(2)])
+        );
+
+        assert_eq!(
+            rt.run_command(":work docs"),
+            (Ok(()), vec![HostEffect::Notify("work:docs".to_string())])
+        );
+
+        assert_eq!(
+            rt.fire_autocmd("page_load", "https://sub.example.com/a", Some(7)),
+            vec![HostEffect::SetTabJs {
+                tab_id: Some(7),
+                enabled: false,
+            }]
+        );
+        assert!(
+            rt.fire_autocmd("page_load", "https://other.org/", Some(7))
+                .is_empty()
+        );
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn failed_reload_preserves_prior_keymap_options_commands_and_callbacks() {
+        let paths = temp_paths("atomic");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+
+        rt.load_lua(
+            r#"
+            b.opt.home_url = "https://good.example"
+            b.keymap.set("n", "<C-y>", function()
+                b.notify("still-live")
+            end)
+            b.cmd.create("ping", function()
+                b.notify("pong")
+            end)
+            b.autocmd.on("page_load", {
+                pattern = "*",
+                callback = function()
+                    b.notify("auto-ok")
+                end
+            })
+            "#,
+            "good.lua",
+        )
+        .unwrap();
+
+        let err = rt.load_lua(
+            r#"
+            b.opt.home_url = "https://broken.example"
+            b.keymap.clear("n")
+            b.keymap.set("n", "<C-y>", function()
+                b.notify("must-not-activate")
+            end)
+            b.cmd.create("ping", function()
+                b.notify("bad-pong")
+            end)
+            error("boom")
+            "#,
+            "bad.lua",
+        );
+        assert!(err.is_err());
+        assert_eq!(rt.options().home_url, "https://good.example");
+
+        let cy = parse_key_seq("<C-y>", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, cy),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("still-live".into())])
+        );
+        assert_eq!(
+            rt.run_command(":ping"),
+            (Ok(()), vec![HostEffect::Notify("pong".into())])
+        );
+        assert_eq!(
+            rt.fire_autocmd("page_load", "https://example.com", Some(1)),
+            vec![HostEffect::Notify("auto-ok".into())]
+        );
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn loads_plugin_lua_directory_and_honors_firefox_defaults_toggle() {
+        let paths = temp_paths("plugin");
+        let plugin_lua = paths.plugins_dir.join("sample/lua");
+        fs::create_dir_all(&plugin_lua).unwrap();
+        fs::write(
+            plugin_lua.join("sample.lua"),
+            r#"
+            return {
+                setup = function()
+                    b.keymap.set("n", "X", function()
+                        b.notify("from-plugin")
+                    end)
+                end
+            }
+            "#,
+        )
+        .unwrap();
+
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.load_lua(
+            r#"
+            require("sample").setup()
+            b.opt.firefox_defaults = false
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+
+        let ct = parse_key_seq("<C-t>", " ").unwrap().0.pop().unwrap();
+        assert_eq!(rt.handle_key(Mode::Normal, ct).0, KeyHandleResult::Unmatched);
+
+        let big_x = parse_key_seq("X", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, big_x),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("from-plugin".into())])
+        );
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn exposes_shield_session_options_commands_and_picker_api() {
+        let paths = temp_paths("new-api");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        assert!(rt.options().block_enabled);
+        assert!(rt.options().strip_tracking);
+        assert!(rt.options().https_only);
+        assert!(rt.options().restore_session);
+
+        rt.load_lua(
+            r#"
+            b.opt.block_enabled = false
+            b.opt.strip_tracking = false
+            b.opt.https_only = false
+            b.opt.restore_session = false
+            assert(b.opt.block_enabled == false)
+            assert(b.opt.strip_tracking == false)
+            assert(b.opt.https_only == false)
+            assert(b.opt.restore_session == false)
+            b.keymap.set("n", "<Leader>p", function() b.picker.open("all") end)
+            b.keymap.set("n", "<Leader>b", function() b.picker.open("bookmarks") end)
+            b.keymap.set("n", "<Leader>h", function() b.picker.open("history") end)
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+
+        assert!(!rt.options().block_enabled);
+        assert!(!rt.options().strip_tracking);
+        assert!(!rt.options().https_only);
+        assert!(!rt.options().restore_session);
+
+        assert_eq!(
+            rt.run_command(":shield off"),
+            (Ok(()), vec![HostEffect::ToggleShield(crate::action::ShieldArg::Off)])
+        );
+        assert_eq!(
+            rt.run_command(":history"),
+            (Ok(()), vec![HostEffect::OpenPicker(PickerSource::History)])
+        );
+        assert_eq!(
+            rt.run_command(":bookmarks"),
+            (Ok(()), vec![HostEffect::OpenPicker(PickerSource::Bookmarks)])
+        );
+        assert_eq!(
+            rt.run_command(":pick"),
+            (Ok(()), vec![HostEffect::OpenPicker(PickerSource::All)])
+        );
+        assert_eq!(
+            rt.run_command(":session clear"),
+            (Ok(()), vec![HostEffect::ClearSession])
+        );
+        assert_eq!(
+            rt.run_command(":downloads"),
+            (Ok(()), vec![HostEffect::OpenDownloads])
+        );
+        assert_eq!(
+            rt.run_command(":perm allow notifications"),
+            (
+                Ok(()),
+                vec![HostEffect::PermissionCommand(
+                    crate::action::PermAction::Allow(Some(
+                        crate::permissions::PermissionKind::Notifications
+                    ))
+                )]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":perm list"),
+            (
+                Ok(()),
+                vec![HostEffect::PermissionCommand(crate::action::PermAction::List)]
+            )
+        );
+        assert!(rt.run_command(":perm bogus").0.is_err());
+
+        let leader = parse_key_seq("<Space>", " ").unwrap().0.pop().unwrap();
+        let p = parse_key_seq("p", " ").unwrap().0.pop().unwrap();
+        let b = parse_key_seq("b", " ").unwrap().0.pop().unwrap();
+        let h = parse_key_seq("h", " ").unwrap().0.pop().unwrap();
+
+        assert_eq!(rt.handle_key(Mode::Normal, leader.clone()).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, p),
+            (KeyHandleResult::Matched, vec![HostEffect::OpenPicker(PickerSource::All)])
+        );
+        assert_eq!(rt.handle_key(Mode::Normal, leader.clone()).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, b),
+            (KeyHandleResult::Matched, vec![HostEffect::OpenPicker(PickerSource::Bookmarks)])
+        );
+        assert_eq!(rt.handle_key(Mode::Normal, leader).0, KeyHandleResult::Pending);
+        assert_eq!(
+            rt.handle_key(Mode::Normal, h),
+            (KeyHandleResult::Matched, vec![HostEffect::OpenPicker(PickerSource::History)])
+        );
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+}

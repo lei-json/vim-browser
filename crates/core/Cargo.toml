@@ -1,0 +1,8 @@
+[package]
+name = "browser-core"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+mlua.workspace = true
+rusqlite.workspace = true

@@ -1,0 +1,398 @@
+use std::error::Error;
+use std::fmt;
+
+use crate::action::{PermAction, ShieldArg};
+use crate::config::ContainerId;
+use crate::mode::Mode;
+use crate::permissions::PermissionKind;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ZoomArg {
+    In,
+    Out,
+    Reset,
+    Set(f64),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ParsedCommand {
+    Open(String),
+    TabNew(Option<String>),
+    TabClose,
+    Reload,
+    HardReload,
+    Back,
+    Forward,
+    Stop,
+    Container(ContainerId),
+    Quit,
+    Mode(Mode),
+    Map {
+        modes: String,
+        lhs: String,
+        rhs: String,
+    },
+    Unmap {
+        modes: String,
+        lhs: String,
+    },
+    Find(String),
+    Zoom(ZoomArg),
+    Js(bool),
+    Shield(ShieldArg),
+    Pick,
+    History,
+    Bookmarks,
+    SessionClear,
+    Downloads,
+    Perm(PermAction),
+    Bookmark(Option<String>),
+    Source,
+    Help,
+    Custom {
+        name: String,
+        args: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandParseError {
+    Empty,
+    MissingArg(&'static str),
+    InvalidArg { cmd: &'static str, detail: String },
+}
+
+impl fmt::Display for CommandParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CommandParseError::Empty => f.write_str("empty command"),
+            CommandParseError::MissingArg(cmd) => write!(f, ":{cmd} requires an argument"),
+            CommandParseError::InvalidArg { cmd, detail } => {
+                write!(f, "invalid argument for :{cmd}: {detail}")
+            }
+        }
+    }
+}
+
+impl Error for CommandParseError {}
+
+pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
+    let trimmed = line.trim().strip_prefix(':').unwrap_or(line.trim()).trim();
+    if trimmed.is_empty() {
+        return Err(CommandParseError::Empty);
+    }
+
+    let (raw_name, rest) = match trimmed.find(char::is_whitespace) {
+        Some(pos) => (&trimmed[..pos], trimmed[pos..].trim()),
+        None => (trimmed, ""),
+    };
+    let name = raw_name.to_ascii_lowercase();
+
+    match name.as_str() {
+        "open" | "o" => {
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArg("open"));
+            }
+            Ok(ParsedCommand::Open(rest.to_string()))
+        }
+        "tabnew" | "t" => Ok(ParsedCommand::TabNew(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        })),
+        "tabclose" | "tc" => Ok(ParsedCommand::TabClose),
+        "reload" => Ok(ParsedCommand::Reload),
+        "hardreload" => Ok(ParsedCommand::HardReload),
+        "back" => Ok(ParsedCommand::Back),
+        "forward" => Ok(ParsedCommand::Forward),
+        "stop" => Ok(ParsedCommand::Stop),
+        "container" => {
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArg("container"));
+            }
+            let id = ContainerId::new(rest).map_err(|e| CommandParseError::InvalidArg {
+                cmd: "container",
+                detail: e.to_string(),
+            })?;
+            Ok(ParsedCommand::Container(id))
+        }
+        "quit" | "q" => Ok(ParsedCommand::Quit),
+        "mode" => {
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArg("mode"));
+            }
+            let mode = Mode::parse(rest).ok_or_else(|| CommandParseError::InvalidArg {
+                cmd: "mode",
+                detail: format!("unknown mode '{rest}'"),
+            })?;
+            Ok(ParsedCommand::Mode(mode))
+        }
+        "map" => {
+            let parts = split_args(rest);
+            if parts.len() < 3 {
+                return Err(CommandParseError::MissingArg("map <modes> <lhs> <rhs>"));
+            }
+            Ok(ParsedCommand::Map {
+                modes: parts[0].clone(),
+                lhs: parts[1].clone(),
+                rhs: parts[2..].join(" "),
+            })
+        }
+        "unmap" => {
+            let parts = split_args(rest);
+            if parts.len() != 2 {
+                return Err(CommandParseError::MissingArg("unmap <modes> <lhs>"));
+            }
+            Ok(ParsedCommand::Unmap {
+                modes: parts[0].clone(),
+                lhs: parts[1].clone(),
+            })
+        }
+        "find" => Ok(ParsedCommand::Find(rest.to_string())),
+        "zoom" => match rest.to_ascii_lowercase().as_str() {
+            "" | "reset" | "1" | "100%" => Ok(ParsedCommand::Zoom(ZoomArg::Reset)),
+            "in" | "+" => Ok(ParsedCommand::Zoom(ZoomArg::In)),
+            "out" | "-" => Ok(ParsedCommand::Zoom(ZoomArg::Out)),
+            other => {
+                let factor = if let Some(pct) = other.strip_suffix('%') {
+                    pct.parse::<f64>().ok().map(|v| v / 100.0)
+                } else {
+                    other.parse::<f64>().ok()
+                };
+                match factor {
+                    Some(v) if v.is_finite() && (0.25..=5.0).contains(&v) => {
+                        Ok(ParsedCommand::Zoom(ZoomArg::Set(v)))
+                    }
+                    _ => Err(CommandParseError::InvalidArg {
+                        cmd: "zoom",
+                        detail: format!("expected in, out, reset, or 0.25..5.0 (got '{rest}')"),
+                    }),
+                }
+            }
+        },
+        "js" => match rest.to_ascii_lowercase().as_str() {
+            "on" | "true" | "enable" | "1" => Ok(ParsedCommand::Js(true)),
+            "off" | "false" | "disable" | "0" => Ok(ParsedCommand::Js(false)),
+            _ => Err(CommandParseError::InvalidArg {
+                cmd: "js",
+                detail: format!("expected on or off (got '{rest}')"),
+            }),
+        },
+        "shield" => match rest.to_ascii_lowercase().as_str() {
+            "" | "toggle" => Ok(ParsedCommand::Shield(ShieldArg::Toggle)),
+            "on" | "true" | "enable" | "1" => Ok(ParsedCommand::Shield(ShieldArg::On)),
+            "off" | "false" | "disable" | "0" => Ok(ParsedCommand::Shield(ShieldArg::Off)),
+            _ => Err(CommandParseError::InvalidArg {
+                cmd: "shield",
+                detail: format!("expected on, off, or toggle (got '{rest}')"),
+            }),
+        },
+        "pick" | "picker" => Ok(ParsedCommand::Pick),
+        "history" => Ok(ParsedCommand::History),
+        "bookmarks" => Ok(ParsedCommand::Bookmarks),
+        "session" => {
+            if rest.eq_ignore_ascii_case("clear") {
+                Ok(ParsedCommand::SessionClear)
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "session",
+                    detail: format!("expected 'clear' (got '{rest}')"),
+                })
+            }
+        }
+        "session-clear" => Ok(ParsedCommand::SessionClear),
+        "downloads" => Ok(ParsedCommand::Downloads),
+        "perm" => {
+            let parts = split_args(rest);
+            match parts.as_slice() {
+                [] => Ok(ParsedCommand::Perm(PermAction::List)),
+                [sub] if sub.eq_ignore_ascii_case("list") => {
+                    Ok(ParsedCommand::Perm(PermAction::List))
+                }
+                [sub] if sub.eq_ignore_ascii_case("allow") => {
+                    Ok(ParsedCommand::Perm(PermAction::Allow(None)))
+                }
+                [sub, kind_raw] if sub.eq_ignore_ascii_case("allow") => {
+                    let kind = PermissionKind::parse(kind_raw).ok_or_else(|| {
+                        CommandParseError::InvalidArg {
+                            cmd: "perm",
+                            detail: format!("unknown permission '{kind_raw}'"),
+                        }
+                    })?;
+                    Ok(ParsedCommand::Perm(PermAction::Allow(Some(kind))))
+                }
+                [sub] if sub.eq_ignore_ascii_case("deny") => {
+                    Ok(ParsedCommand::Perm(PermAction::Deny(None)))
+                }
+                [sub, kind_raw] if sub.eq_ignore_ascii_case("deny") => {
+                    let kind = PermissionKind::parse(kind_raw).ok_or_else(|| {
+                        CommandParseError::InvalidArg {
+                            cmd: "perm",
+                            detail: format!("unknown permission '{kind_raw}'"),
+                        }
+                    })?;
+                    Ok(ParsedCommand::Perm(PermAction::Deny(Some(kind))))
+                }
+                _ => Err(CommandParseError::InvalidArg {
+                    cmd: "perm",
+                    detail: format!("expected allow [kind], deny [kind], or list (got '{rest}')"),
+                }),
+            }
+        }
+        "bookmark" => Ok(ParsedCommand::Bookmark(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        })),
+        "source" | "reload-config" => Ok(ParsedCommand::Source),
+        "help" => Ok(ParsedCommand::Help),
+        _ => Ok(ParsedCommand::Custom {
+            name,
+            args: split_args(rest),
+        }),
+    }
+}
+
+fn split_args(input: &str) -> Vec<String> {
+    let mut args = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote != Some('\'') {
+            escaped = true;
+            continue;
+        }
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => current.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !current.is_empty() {
+                    args.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        args.push(current);
+    }
+    args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_builtin_and_custom_commands() {
+        assert_eq!(
+            parse_command(":o https://example.com").unwrap(),
+            ParsedCommand::Open("https://example.com".into())
+        );
+        assert_eq!(parse_command(":t").unwrap(), ParsedCommand::TabNew(None));
+        assert_eq!(
+            parse_command("tabnew rust lang").unwrap(),
+            ParsedCommand::TabNew(Some("rust lang".into()))
+        );
+        assert_eq!(parse_command(":tc").unwrap(), ParsedCommand::TabClose);
+        assert_eq!(
+            parse_command(":container work").unwrap(),
+            ParsedCommand::Container(ContainerId::new("work").unwrap())
+        );
+        assert_eq!(parse_command(":q").unwrap(), ParsedCommand::Quit);
+        assert_eq!(parse_command(":mode p").unwrap(), ParsedCommand::Mode(Mode::Passthrough));
+        assert_eq!(
+            parse_command(":map n <C-k> focus_search").unwrap(),
+            ParsedCommand::Map {
+                modes: "n".into(),
+                lhs: "<C-k>".into(),
+                rhs: "focus_search".into(),
+            }
+        );
+        assert_eq!(
+            parse_command(":unmap ni <C-q>").unwrap(),
+            ParsedCommand::Unmap {
+                modes: "ni".into(),
+                lhs: "<C-q>".into(),
+            }
+        );
+        assert_eq!(parse_command(":zoom 125%").unwrap(), ParsedCommand::Zoom(ZoomArg::Set(1.25)));
+        assert_eq!(parse_command(":js off").unwrap(), ParsedCommand::Js(false));
+        assert_eq!(
+            parse_command(":shield").unwrap(),
+            ParsedCommand::Shield(ShieldArg::Toggle)
+        );
+        assert_eq!(
+            parse_command(":shield on").unwrap(),
+            ParsedCommand::Shield(ShieldArg::On)
+        );
+        assert_eq!(
+            parse_command(":shield off").unwrap(),
+            ParsedCommand::Shield(ShieldArg::Off)
+        );
+        assert_eq!(parse_command(":pick").unwrap(), ParsedCommand::Pick);
+        assert_eq!(parse_command(":picker").unwrap(), ParsedCommand::Pick);
+        assert_eq!(parse_command(":history").unwrap(), ParsedCommand::History);
+        assert_eq!(parse_command(":bookmarks").unwrap(), ParsedCommand::Bookmarks);
+        assert_eq!(
+            parse_command(":session clear").unwrap(),
+            ParsedCommand::SessionClear
+        );
+        assert_eq!(
+            parse_command(":session-clear").unwrap(),
+            ParsedCommand::SessionClear
+        );
+        assert_eq!(parse_command(":downloads").unwrap(), ParsedCommand::Downloads);
+        assert_eq!(
+            parse_command(":perm").unwrap(),
+            ParsedCommand::Perm(PermAction::List)
+        );
+        assert_eq!(
+            parse_command(":perm list").unwrap(),
+            ParsedCommand::Perm(PermAction::List)
+        );
+        assert_eq!(
+            parse_command(":perm allow").unwrap(),
+            ParsedCommand::Perm(PermAction::Allow(None))
+        );
+        assert_eq!(
+            parse_command(":perm allow notifications").unwrap(),
+            ParsedCommand::Perm(PermAction::Allow(Some(PermissionKind::Notifications)))
+        );
+        assert_eq!(
+            parse_command(":perm deny media").unwrap(),
+            ParsedCommand::Perm(PermAction::Deny(Some(PermissionKind::Media)))
+        );
+        assert_eq!(parse_command(":reload-config").unwrap(), ParsedCommand::Source);
+        assert_eq!(
+            parse_command(":work docs \"rust book\"").unwrap(),
+            ParsedCommand::Custom {
+                name: "work".into(),
+                args: vec!["docs".into(), "rust book".into()],
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_commands() {
+        assert!(parse_command("   ").is_err());
+        assert!(parse_command(":open").is_err());
+        assert!(parse_command(":container ../escape").is_err());
+        assert!(parse_command(":js maybe").is_err());
+        assert!(parse_command(":shield maybe").is_err());
+        assert!(parse_command(":session save").is_err());
+        assert!(parse_command(":perm bogus").is_err());
+        assert!(parse_command(":perm allow bogus").is_err());
+        assert!(parse_command(":perm deny bogus").is_err());
+        assert!(parse_command(":perm allow notifications extra").is_err());
+        assert!(parse_command(":zoom 99").is_err());
+    }
+}
