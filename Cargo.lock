@@ -85,6 +85,7 @@ dependencies = [
 name = "browser-app"
 version = "0.1.0"
 dependencies = [
+ "adblock",
  "browser-core",
  "gtk4",
  "webkit6",
