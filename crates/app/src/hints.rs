@@ -1,5 +1,3 @@
-pub const HINTS_WORLD: &str = "browser_hints";
-
 pub const CLEAR_HINTS_JS: &str = r#"(function() {
   var roots = document.querySelectorAll('[id="__browser_hints_root"]');
   for (var i = 0; i < roots.length; i++) roots[i].remove();

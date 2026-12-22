@@ -644,7 +644,7 @@ pub fn open_window(
                         let state_ref = Rc::clone(&state);
                         wv.evaluate_javascript(
                             &script,
-                            Some(hints::HINTS_WORLD),
+                            None,
                             None,
                             None::<&gio::Cancellable>,
                             move |res| {
@@ -677,7 +677,7 @@ pub fn open_window(
                         let state_ref = Rc::clone(&state);
                         wv.evaluate_javascript(
                             &script,
-                            Some(hints::HINTS_WORLD),
+                            None,
                             None,
                             None::<&gio::Cancellable>,
                             move |res| {
@@ -2139,7 +2139,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
     let wv_cb = wv.clone();
     wv.evaluate_javascript(
         &script,
-        Some(hints::HINTS_WORLD),
+        None,
         None,
         None::<&gio::Cancellable>,
         move |res| {
@@ -2271,7 +2271,7 @@ fn handle_hint_filter_result(
 fn clear_hints_on_webview(wv: &WebView) {
     wv.evaluate_javascript(
         hints::CLEAR_HINTS_JS,
-        Some(hints::HINTS_WORLD),
+        None,
         None,
         None::<&gio::Cancellable>,
         |_| {},
