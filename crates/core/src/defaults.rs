@@ -1,10 +1,10 @@
-use crate::action::{Action, HintMode};
+use crate::action::{Action, HintMode, SidebarKind};
 use crate::fuzzy::PickerSource;
 use crate::key::parse_key_seq;
 use crate::keymap::Keymap;
 use crate::mode::{Mode, ModeMask};
 
-/// Loads Firefox Linux default bindings into `Normal | Insert` and minimal
+/// Loads Firefox Linux default bindings into `Normal | Insert` and Vim-style
 /// modal bindings into `Normal`.
 ///
 /// Backspace-as-Back is intentionally omitted because modern Firefox disabled
@@ -97,7 +97,12 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
         Action::OpenPicker(PickerSource::Bookmarks),
         "Open bookmarks picker",
     );
-    bind(both, "<C-S-b>", Action::ToggleBookmarksBar, "Toggle bookmarks bar");
+    bind(
+        both,
+        "<C-S-b>",
+        Action::ToggleSidebar(SidebarKind::Bookmarks),
+        "Toggle bookmarks sidebar",
+    );
     bind(
         both,
         "<C-S-o>",
@@ -131,16 +136,41 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(both, "<C-S-i>", Action::ToggleDevTools, "Toggle developer tools");
     bind(both, "<F12>", Action::ToggleDevTools, "Toggle developer tools");
 
-    // Minimal modal bindings (Normal only)
+    // Vim-style modal bindings (Normal only)
     bind(normal, ":", Action::EnterCommand(String::new()), "Command line");
     bind(normal, "o", Action::OpenPrompt(String::new()), "Open URL or search");
     bind(normal, "i", Action::SetMode(Mode::Insert), "Enter insert mode");
+    bind(normal, "<Space>", Action::ToggleWhichKey, "Toggle which-key help");
+
+    // Scrolling
     bind(normal, "j", Action::ScrollLine(1), "Scroll down");
     bind(normal, "k", Action::ScrollLine(-1), "Scroll up");
-    bind(normal, "<Space>", Action::ToggleWhichKey, "Toggle which-key help");
+    bind(normal, "d", Action::ScrollPage(1), "Scroll page down");
+    bind(normal, "u", Action::ScrollPage(-1), "Scroll page up");
     bind(normal, "<S-Space>", Action::ScrollPage(-1), "Scroll page up");
     bind(normal, "gg", Action::ScrollTop, "Scroll to top");
     bind(normal, "G", Action::ScrollBottom, "Scroll to bottom");
+
+    // Search
+    bind(normal, "n", Action::FindNext, "Find next");
+    bind(normal, "N", Action::FindPrev, "Find previous");
+
+    // Navigation and reload
+    bind(normal, "H", Action::Back, "Back");
+    bind(normal, "L", Action::Forward, "Forward");
+    bind(normal, "r", Action::Reload, "Reload");
+    bind(normal, "R", Action::HardReload, "Reload bypassing cache");
+
+    // Tabs
+    bind(normal, "gt", Action::NextTab, "Next tab");
+    bind(normal, "gT", Action::PrevTab, "Previous tab");
+    bind(normal, "g0", Action::GotoTab(1), "First tab");
+    bind(normal, "g$", Action::GotoLastTab, "Last tab");
+    bind(normal, "t", Action::NewTab, "New tab");
+    bind(normal, "x", Action::CloseTab, "Close tab");
+    bind(normal, "X", Action::ReopenClosedTab, "Reopen closed tab");
+
+    // Hints, yank, and paste
     bind(
         normal,
         "f",
@@ -152,6 +182,31 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
         "F",
         Action::StartHints(HintMode::NewTab),
         "Open link hint in new tab",
+    );
+    bind(normal, "yy", Action::YankUrl, "Copy current URL");
+    bind(
+        normal,
+        "yf",
+        Action::StartHints(HintMode::YankText),
+        "Yank text block via hints",
+    );
+    bind(
+        normal,
+        "yl",
+        Action::StartHints(HintMode::YankLink),
+        "Yank link URL via hints",
+    );
+    bind(
+        normal,
+        "p",
+        Action::PasteOpen { new_tab: false },
+        "Open clipboard URL",
+    );
+    bind(
+        normal,
+        "P",
+        Action::PasteOpen { new_tab: true },
+        "Open clipboard URL in new tab",
     );
 }
 
@@ -212,12 +267,45 @@ mod tests {
         );
         assert_eq!(resolve(&mut km, Mode::Insert, "f"), KeyMatch::Unmatched);
         assert_eq!(resolve(&mut km, Mode::Insert, "F"), KeyMatch::Unmatched);
-        assert_eq!(resolve(&mut km, Mode::Normal, "yy"), KeyMatch::Unmatched);
-        assert_eq!(resolve(&mut km, Mode::Normal, "p"), KeyMatch::Unmatched);
-        assert_eq!(resolve(&mut km, Mode::Normal, "P"), KeyMatch::Unmatched);
+        assert_eq!(resolve(&mut km, Mode::Normal, "d"), KeyMatch::Matched(Action::ScrollPage(1)));
+        assert_eq!(resolve(&mut km, Mode::Normal, "u"), KeyMatch::Matched(Action::ScrollPage(-1)));
+        assert_eq!(resolve(&mut km, Mode::Normal, "n"), KeyMatch::Matched(Action::FindNext));
+        assert_eq!(resolve(&mut km, Mode::Normal, "N"), KeyMatch::Matched(Action::FindPrev));
+        assert_eq!(resolve(&mut km, Mode::Normal, "H"), KeyMatch::Matched(Action::Back));
+        assert_eq!(resolve(&mut km, Mode::Normal, "L"), KeyMatch::Matched(Action::Forward));
+        assert_eq!(resolve(&mut km, Mode::Normal, "r"), KeyMatch::Matched(Action::Reload));
+        assert_eq!(resolve(&mut km, Mode::Normal, "R"), KeyMatch::Matched(Action::HardReload));
+        assert_eq!(resolve(&mut km, Mode::Normal, "gt"), KeyMatch::Matched(Action::NextTab));
+        assert_eq!(resolve(&mut km, Mode::Normal, "gT"), KeyMatch::Matched(Action::PrevTab));
+        assert_eq!(resolve(&mut km, Mode::Normal, "g0"), KeyMatch::Matched(Action::GotoTab(1)));
+        assert_eq!(resolve(&mut km, Mode::Normal, "g$"), KeyMatch::Matched(Action::GotoLastTab));
+        assert_eq!(resolve(&mut km, Mode::Normal, "t"), KeyMatch::Matched(Action::NewTab));
+        assert_eq!(resolve(&mut km, Mode::Normal, "x"), KeyMatch::Matched(Action::CloseTab));
+        assert_eq!(resolve(&mut km, Mode::Normal, "X"), KeyMatch::Matched(Action::ReopenClosedTab));
+        assert_eq!(resolve(&mut km, Mode::Normal, "yy"), KeyMatch::Matched(Action::YankUrl));
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "yf"),
+            KeyMatch::Matched(Action::StartHints(HintMode::YankText))
+        );
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "yl"),
+            KeyMatch::Matched(Action::StartHints(HintMode::YankLink))
+        );
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "p"),
+            KeyMatch::Matched(Action::PasteOpen { new_tab: false })
+        );
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "P"),
+            KeyMatch::Matched(Action::PasteOpen { new_tab: true })
+        );
         assert_eq!(resolve(&mut km, Mode::Insert, "yy"), KeyMatch::Unmatched);
         assert_eq!(resolve(&mut km, Mode::Insert, "p"), KeyMatch::Unmatched);
         assert_eq!(resolve(&mut km, Mode::Insert, "P"), KeyMatch::Unmatched);
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "<C-S-b>"),
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Bookmarks))
+        );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-h>"),
             KeyMatch::Matched(Action::OpenPicker(PickerSource::History))

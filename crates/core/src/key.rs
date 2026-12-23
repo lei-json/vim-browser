@@ -284,6 +284,11 @@ fn looks_like_chord_notation(spec: &str) -> bool {
         if part.contains('+') {
             return true;
         }
+        // Keep `<lt>`/`<gt>` working in angle-bracket syntax without hijacking
+        // two-key Vim sequences like `gt` and `gT`.
+        if matches!(part.to_ascii_lowercase().as_str(), "lt" | "gt") {
+            return false;
+        }
         parse_named_key(part).is_some()
     })
 }
@@ -456,6 +461,24 @@ mod tests {
             vec![KeyChord::plain(Key::Space), KeyChord::plain(Key::Char('w'))]
         );
 
+        assert_eq!(
+            parse_key_seq("gt", " ").unwrap().0,
+            vec![
+                KeyChord::plain(Key::Char('g')),
+                KeyChord::plain(Key::Char('t')),
+            ]
+        );
+        assert_eq!(
+            parse_key_seq("gT", " ").unwrap().0,
+            vec![
+                KeyChord::plain(Key::Char('g')),
+                KeyChord::plain(Key::Char('T')),
+            ]
+        );
+        assert_eq!(
+            parse_key_seq("<gt>", " ").unwrap().0,
+            vec![KeyChord::plain(Key::Char('>'))]
+        );
         let comma = parse_key_seq("<leader>f", ",").unwrap();
         assert_eq!(
             comma.0,
