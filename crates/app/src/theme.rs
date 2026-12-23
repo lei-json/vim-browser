@@ -188,7 +188,7 @@ entry.nvim-entry.entry-locked {
 }
 
 .status-row {
-  padding-top: 2px;
+  padding: 2px 0 3px 0;
 }
 
 .status-line {
@@ -196,7 +196,7 @@ entry.nvim-entry.entry-locked {
 }
 
 .status-buffer {
-  color: #545454;
+  color: #888888;
 }
 
 .picker-box {

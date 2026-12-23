@@ -135,7 +135,6 @@ struct BrowserState {
     mode_label: Label,
     container_label: Label,
     tab_strip: GtkBox,
-    address_entry: Entry,
     stack: Stack,
     status_label: Label,
     status_buffer_label: Label,
@@ -196,9 +195,38 @@ pub fn open_window(
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.add_css_class("root-box");
 
-    // Compact top chrome bar: mode pill, container badge, workspace-style tabs, address bar.
+    // Compact top tab strip: Waybar-style workspace pills (no redundant URL bar).
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
     top_bar.add_css_class("top-bar");
+
+    let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
+    tab_strip.add_css_class("tab-strip");
+    let tab_scroll = ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Automatic)
+        .vscrollbar_policy(gtk4::PolicyType::Never)
+        .propagate_natural_width(true)
+        .propagate_natural_height(true)
+        .hexpand(true)
+        .child(&tab_strip)
+        .build();
+
+    top_bar.append(&tab_scroll);
+
+    let stack = Stack::new();
+    stack.add_css_class("nvim-stack");
+    stack.set_vexpand(true);
+    stack.set_hexpand(true);
+
+    let sidebar = Sidebar::new();
+    let content_row = GtkBox::new(Orientation::Horizontal, 0);
+    content_row.set_vexpand(true);
+    content_row.set_hexpand(true);
+    content_row.append(&sidebar.container);
+    content_row.append(&stack);
+
+    // Compact Neovim-style bottom bar: statusline (mode, container, status, URL), find bar, always-visible `:` cmdline.
+    let bottom_bar = GtkBox::new(Orientation::Vertical, 2);
+    bottom_bar.add_css_class("bottom-bar");
 
     let mode_label = Label::new(Some(Mode::Normal.short_label()));
     mode_label.add_css_class("mode-pill");
@@ -216,49 +244,12 @@ pub fn open_window(
         container_label.add_css_class("container-pill-private");
     }
 
-    let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
-    tab_strip.add_css_class("tab-strip");
-    let tab_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::Automatic)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(false)
-        .child(&tab_strip)
-        .build();
-
-    let address_entry = Entry::builder()
-        .placeholder_text("Enter URL or press <C-l> / i")
-        .hexpand(true)
-        .build();
-    address_entry.add_css_class("nvim-entry");
-    address_entry.set_editable(false);
-
-    top_bar.append(&mode_label);
-    top_bar.append(&container_label);
-    top_bar.append(&tab_scroll);
-    top_bar.append(&address_entry);
-
-    let stack = Stack::new();
-    stack.add_css_class("nvim-stack");
-    stack.set_vexpand(true);
-    stack.set_hexpand(true);
-
-    let sidebar = Sidebar::new();
-    let content_row = GtkBox::new(Orientation::Horizontal, 0);
-    content_row.set_vexpand(true);
-    content_row.set_hexpand(true);
-    content_row.append(&sidebar.container);
-    content_row.append(&stack);
-
-    // Compact Neovim-style bottom bar: always-visible `:` cmdline, find bar, statusline.
-    let bottom_bar = GtkBox::new(Orientation::Vertical, 2);
-    bottom_bar.add_css_class("bottom-bar");
-
     let command_bar = GtkBox::new(Orientation::Horizontal, 4);
     command_bar.add_css_class("command-bar");
     let command_prefix = Label::new(Some(":"));
     command_prefix.add_css_class("command-prefix");
     let command_entry = Entry::builder()
-        .placeholder_text("command (press : or o)")
+        .placeholder_text("command (press :, o, or <C-l>)")
         .hexpand(true)
         .build();
     command_entry.add_css_class("nvim-entry");
@@ -286,7 +277,7 @@ pub fn open_window(
     find_bar.append(&find_count_label);
     find_bar.set_visible(false);
 
-    let status_row = GtkBox::new(Orientation::Horizontal, 8);
+    let status_row = GtkBox::new(Orientation::Horizontal, 6);
     status_row.add_css_class("status-row");
     let status_label = Label::new(Some("Ready"));
     status_label.add_css_class("status-line");
@@ -294,18 +285,20 @@ pub fn open_window(
     status_label.set_hexpand(true);
     status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-    let status_buffer_label = Label::new(Some("New Tab"));
+    let status_buffer_label = Label::new(Some("about:blank"));
     status_buffer_label.add_css_class("status-buffer");
     status_buffer_label.set_halign(Align::End);
-    status_buffer_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    status_buffer_label.set_max_width_chars(48);
+    status_buffer_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    status_buffer_label.set_max_width_chars(64);
 
+    status_row.append(&mode_label);
+    status_row.append(&container_label);
     status_row.append(&status_label);
     status_row.append(&status_buffer_label);
 
-    bottom_bar.append(&command_bar);
-    bottom_bar.append(&find_bar);
     bottom_bar.append(&status_row);
+    bottom_bar.append(&find_bar);
+    bottom_bar.append(&command_bar);
 
     let picker = Picker::new();
 
@@ -332,7 +325,6 @@ pub fn open_window(
         mode_label,
         container_label,
         tab_strip,
-        address_entry: address_entry.clone(),
         stack,
         status_label,
         status_buffer_label,
@@ -442,28 +434,6 @@ pub fn open_window(
         let state = Rc::clone(&state);
         picker.list_box.connect_row_activated(move |_, _| {
             activate_picker(&state, false);
-        });
-    }
-
-    // Address bar submit.
-    {
-        let state = Rc::clone(&state);
-        address_entry.connect_activate(move |entry| {
-            let raw = entry.text().to_string();
-            let (target, wv) = {
-                let mut st = state.borrow_mut();
-                let opts = st.runtime.options();
-                let resolved = resolve_input(&raw, &opts.search_url_template);
-                let target =
-                    sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only);
-                set_mode(&mut st, Mode::Normal);
-                let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
-                (target, wv)
-            };
-            if let Some(wv) = wv {
-                wv.load_uri(&target);
-                wv.grab_focus();
-            }
         });
     }
 
@@ -614,7 +584,7 @@ pub fn open_window(
                 let picker_open = st.picker.is_visible();
                 let cmd_focused = st.command_entry.has_focus();
                 let find_focused = st.find_entry.has_focus();
-                let focused = cmd_focused || find_focused || st.address_entry.has_focus();
+                let focused = cmd_focused || find_focused;
                 (
                     picker_open,
                     focused,
@@ -716,14 +686,6 @@ pub fn open_window(
                             st.command_entry.set_text("");
                         }
                         st.find_bar.set_visible(false);
-                        if st.address_entry.has_focus() {
-                            let current_url = st
-                                .tabs
-                                .get(st.active_index)
-                                .map(|t| t.url.clone())
-                                .unwrap_or_default();
-                            st.address_entry.set_text(&current_url);
-                        }
                         set_mode(&mut st, Mode::Normal);
                         (fc, was_links_only, wv)
                     };
@@ -1000,8 +962,10 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let filter_count = st.filters.filter_count();
                 let filters = Rc::clone(&st.filters);
                 let mut ucm = None;
+                let mut tab_title = String::new();
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.url = uri.clone();
+                    tab_title = tab.title.clone();
                     let next_shield = (enabled, filter_count);
                     if tab.applied_shield != Some(next_shield) {
                         tab.applied_shield = Some(next_shield);
@@ -1009,7 +973,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     }
                 }
                 if is_active_tab(&st, tab_id) {
-                    st.address_entry.set_text(&uri);
+                    set_status_buffer(&st, &tab_title, &uri);
                     sync_runtime_tab(&st);
                 }
                 ucm.map(|manager| (filters, manager, enabled))
@@ -1030,12 +994,14 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let st_ref = Rc::clone(&state);
             let mut st = state.borrow_mut();
             let active = is_active_tab(&st, tab_id);
+            let mut tab_url = String::new();
             if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                 tab.title = title.clone();
+                tab_url = tab.url.clone();
             }
             rebuild_tab_strip(&st_ref, &st);
             if active {
-                st.status_buffer_label.set_text(&title);
+                set_status_buffer(&st, &title, &tab_url);
                 sync_runtime_tab(&st);
             }
         });
@@ -1152,7 +1118,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 });
                 st.active_index = st.tabs.len() - 1;
                 rebuild_tab_strip(&state, &st);
-                st.address_entry.set_text(&initial_uri);
+                set_status_buffer(&st, "New Tab", &initial_uri);
                 if !st.window_private {
                     st.container_label.set_text(container.as_str());
                 }
@@ -1590,13 +1556,32 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 entry.set_position(-1);
             }
             HostEffect::FocusAddressBar => {
-                let entry = {
+                let (picker, entry, select_url) = {
                     let mut st = state.borrow_mut();
-                    set_mode(&mut st, Mode::Insert);
-                    st.address_entry.clone()
+                    let current_url = st
+                        .tabs
+                        .get(st.active_index)
+                        .map(|t| t.url.clone())
+                        .unwrap_or_default();
+                    set_mode(&mut st, Mode::Command);
+                    st.find_bar.set_visible(false);
+                    st.command_bar.set_visible(true);
+                    let select_url = !current_url.is_empty() && current_url != "about:blank";
+                    let prefill = if select_url {
+                        format!("open {current_url}")
+                    } else {
+                        "open ".to_string()
+                    };
+                    st.command_entry.set_text(&prefill);
+                    (Rc::clone(&st.picker), st.command_entry.clone(), select_url)
                 };
+                picker.close();
                 entry.grab_focus();
-                entry.select_region(0, -1);
+                if select_url {
+                    entry.select_region(5, -1);
+                } else {
+                    entry.set_position(-1);
+                }
             }
             HostEffect::FocusSearch => {
                 let (picker, entry) = {
@@ -2582,13 +2567,7 @@ fn sync_active_tab_ui(st: &BrowserState) {
     st.find_count_label.set_text("");
     if let Some(tab) = st.tabs.get(st.active_index) {
         st.stack.set_visible_child_name(&format!("tab-{}", tab.id));
-        st.address_entry.set_text(&tab.url);
-        let display_title = if tab.title.trim().is_empty() {
-            tab.url.as_str()
-        } else {
-            tab.title.as_str()
-        };
-        st.status_buffer_label.set_text(display_title);
+        set_status_buffer(st, &tab.title, &tab.url);
         if !st.window_private {
             st.container_label.set_text(tab.container.as_str());
         }
@@ -3048,11 +3027,31 @@ fn set_mode(st: &mut BrowserState, mode: Mode) {
     let insert = mode == Mode::Insert;
     let cmd = mode == Mode::Command;
     let find = mode == Mode::Find;
-    sync_entry_editability(&st.address_entry, insert);
     sync_entry_editability(&st.picker.entry, insert);
     sync_entry_editability(&st.command_entry, insert || cmd);
     sync_entry_editability(&st.find_entry, insert || find);
     st.runtime.set_mode(mode);
+}
+
+fn format_status_buffer(title: &str, url: &str) -> (String, String) {
+    let clean_url = if url.trim().is_empty() {
+        "about:blank"
+    } else {
+        url
+    };
+    let clean_title = title.trim();
+    let tip = if clean_title.is_empty() || clean_title == clean_url {
+        clean_url.to_string()
+    } else {
+        format!("{clean_title}\n{clean_url}")
+    };
+    (clean_url.to_string(), tip)
+}
+
+fn set_status_buffer(st: &BrowserState, title: &str, url: &str) {
+    let (text, tip) = format_status_buffer(title, url);
+    st.status_buffer_label.set_text(&text);
+    st.status_buffer_label.set_tooltip_text(Some(&tip));
 }
 
 fn set_status(st: &BrowserState, message: &str) {
