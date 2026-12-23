@@ -128,7 +128,26 @@ def parse_lines(lines: list[str]) -> tuple[set[str], set[str], int]:
             if options_subset_of(raw_opts, ALLOWED_ALLOWLIST_OPTIONS):
                 domain = raw_domain.strip().lower().rstrip(".")
                 labels = domain.split(".") if domain else []
-                common_psl = {"co.uk", "org.uk", "com.au", "co.jp", "github.io", "gitlab.io", "vercel.app", "pages.dev", "netlify.app"}
+                common_psl = {
+                    "co.uk", "org.uk", "ac.uk", "gov.uk",
+                    "com.au", "net.au", "org.au",
+                    "co.jp", "ne.jp", "or.jp",
+                    "co.nz", "org.nz", "net.nz",
+                    "co.kr", "com.br", "com.mx", "co.za", "co.in",
+                    "com.cn", "com.tw", "com.hk", "com.sg",
+                    "eu.org",
+                    "github.io", "gitlab.io", "vercel.app", "pages.dev", "netlify.app",
+                    "amazonaws.com", "s3.amazonaws.com", "cloudfront.net",
+                    "blogspot.com", "herokuapp.com", "firebaseapp.com", "web.app",
+                    "azurewebsites.net", "googleusercontent.com", "workers.dev",
+                    "ddns.net", "duckdns.org", "ngrok.io", "trycloudflare.com",
+                    "glitch.me", "replit.app", "onrender.com", "fly.dev",
+                    "railway.app", "surge.sh", "itch.io", "myshopify.com",
+                    "wordpress.com", "tumblr.com", "medium.com", "substack.com",
+                    "notion.site", "webflow.io", "wixsite.com", "squarespace.com",
+                    "fastly.net", "akamaized.net", "akamaihd.net",
+                    "edgekey.net", "edgesuite.net", "r2.dev", "b-cdn.net",
+                }
                 if (
                     len(labels) >= 2
                     and domain not in common_psl
@@ -171,7 +190,7 @@ def build_rule(domain: str) -> dict[str, object]:
     escaped = domain.replace(".", r"\.")
     return {
         "trigger": {
-            "url-filter": f"^https?://([^/]+\\.)?{escaped}[:/]",
+            "url-filter": f"^(?:https?|wss?)://([^/]+\\.)?{escaped}\\.?[:/]",
             "load-type": ["third-party"],
         },
         "action": {
@@ -201,9 +220,19 @@ def validate_chunk_json(payload: str, max_rules: int) -> int:
 MAX_FETCH_BYTES = 25 * 1024 * 1024
 
 
+class HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.URLError(f"Refusing non-HTTPS redirect to {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch_url(url: str) -> str:
+    if not url.lower().startswith("https://"):
+        raise urllib.error.URLError(f"Refusing non-HTTPS URL {url}")
+    opener = urllib.request.build_opener(HttpsOnlyRedirectHandler())
     req = urllib.request.Request(url, headers={"User-Agent": "browser-filter-updater/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
+    with opener.open(req, timeout=30) as resp:
         data = resp.read(MAX_FETCH_BYTES + 1)
         if len(data) > MAX_FETCH_BYTES:
             raise ValueError(f"response exceeds {MAX_FETCH_BYTES} bytes")
