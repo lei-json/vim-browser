@@ -2,6 +2,13 @@
 
 All notable changes to `vim-browser` are documented in this file.
 
+## [0.1.1] - 2026-12-23
+
+### Added
+
+- Monochrome `#000000`/`#f2f2f2` scalable application icon (`packaging/io.github.lei_json.vim_browser.svg`), `Icon=io.github.lei_json.vim_browser` in the desktop entry, and `/usr/share/icons/hicolor/scalable/apps/io.github.lei_json.vim_browser.svg` installation in Arch `PKGBUILD`s.
+- Tagged `vim-browser` Arch `PKGBUILD` and `.SRCINFO` under `packaging/aur/vim-browser/`.
+
 ## [0.1.0] - 2026-12-23
 
 Initial public Linux release (Wayland, GTK4, WebKitGTK 6.0, SQLite, LuaJIT).

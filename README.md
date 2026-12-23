@@ -35,7 +35,8 @@ python3 scripts/test-webkit-security.py
 Packaging files live under [packaging/](packaging/):
 
 - `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` for `vim-browser-git`
-- `packaging/io.github.lei_json.vim_browser.desktop`
+- `packaging/aur/vim-browser/PKGBUILD` and `packaging/aur/vim-browser/.SRCINFO` for tagged `vim-browser` releases
+- `packaging/io.github.lei_json.vim_browser.desktop` and `packaging/io.github.lei_json.vim_browser.svg`
 
 On startup, `vim-browser` checks its executable directory, then `/usr/lib/vim-browser/libbrowser_adblock.so`, and falls back to `$XDG_DATA_HOME/browser/extensions/libbrowser_adblock.so`.
 
