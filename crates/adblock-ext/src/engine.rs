@@ -1,5 +1,7 @@
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Read;
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,10 +16,17 @@ const CACHE_STAMP_FILENAME: &str = "engine.stamp";
 const THREAT_CACHE_DATA_FILENAME: &str = "threat-engine.dat";
 const THREAT_CACHE_STAMP_FILENAME: &str = "threat-engine.stamp";
 const RESOURCES_FILENAME: &str = "resources.json";
+const MAX_ENGINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+/// Byte length of `adblock-0.13.11`'s DAT header prefix (4 magic + 1 version + 3 pad + 8 seahash + 16 crate version).
+const ADBLOCK_HEADER_PREFIX_LEN: usize = 32;
 /// Pinned SHA-256 of `brave/adblock-resources` commit `f86113be156df2728634820d8b53fbda6d7da84f`.
 pub const PINNED_RESOURCES_SHA256: &str =
     "c7e90e504479d8769778798ac7dec4fd6c386956271ed7ce14355daff7ffab6a";
-const THREAT_FILTER_FILENAMES: &[&str] = &["phishing-filter.txt", "urlhaus-domains.txt"];
+const THREAT_FILTER_FILENAMES: &[&str] = &[
+    "phishing-filter.txt",
+    "urlhaus-domains.txt",
+    "ublock-badware.txt",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdblockConfig {
@@ -26,6 +35,7 @@ pub struct AdblockConfig {
     pub shield_disabled_file: PathBuf,
     pub cache_dir: Option<PathBuf>,
     pub strip_cross_origin_referer: bool,
+    pub config_file: Option<PathBuf>,
 }
 
 pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
@@ -47,12 +57,18 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
             .get("strip_referer")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let config_file = match obj.get("config_file") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+            Some(serde_json::Value::Null) | None => None,
+            _ => return None,
+        };
         return Some(AdblockConfig {
             enabled,
             filters_dir: PathBuf::from(filters_dir),
             shield_disabled_file: PathBuf::from(shield_disabled_file),
             cache_dir,
             strip_cross_origin_referer,
+            config_file,
         });
     }
     let mut parts = raw.split('\t');
@@ -88,6 +104,7 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
         shield_disabled_file: PathBuf::from(shield_disabled_file),
         cache_dir,
         strip_cross_origin_referer,
+        config_file: None,
     })
 }
 
@@ -101,6 +118,8 @@ pub struct AdblockEngine {
     cache_stamp_mtime: Option<SystemTime>,
     threat_stamp_mtime: Option<SystemTime>,
     shield_disabled_file: PathBuf,
+    config_file: Option<PathBuf>,
+    config_mtime: Option<SystemTime>,
     disabled_mtime: Option<SystemTime>,
     disabled_hosts: HashSet<String>,
     last_disabled_check: Option<Instant>,
@@ -143,6 +162,8 @@ impl AdblockEngine {
             cache_stamp_mtime,
             threat_stamp_mtime,
             shield_disabled_file: config.shield_disabled_file,
+            config_file: config.config_file,
+            config_mtime: None,
             disabled_mtime: None,
             disabled_hosts: HashSet::new(),
             last_disabled_check: None,
@@ -150,6 +171,7 @@ impl AdblockEngine {
             resource_count,
             loaded_from_cache,
         };
+        instance.refresh_runtime_config();
         instance.refresh_disabled_hosts();
         instance
     }
@@ -160,6 +182,54 @@ impl AdblockEngine {
 
     pub fn resource_count(&self) -> usize {
         self.resource_count
+    }
+
+    pub fn refresh_runtime_config(&mut self) {
+        let Some(path) = self.config_file.clone() else {
+            return;
+        };
+        let mtime = fs::metadata(&path)
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if mtime.is_none() || mtime == self.config_mtime {
+            return;
+        }
+        let Ok(content) = fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
+            return;
+        };
+        let Some(obj) = val.as_object() else {
+            return;
+        };
+        if let Some(strip) = obj.get("strip_referer").and_then(|v| v.as_bool()) {
+            self.strip_cross_origin_referer = strip;
+        }
+        if let Some(next_enabled) = obj.get("enabled").and_then(|v| v.as_bool())
+            && next_enabled != self.enabled
+        {
+            self.enabled = next_enabled;
+            if next_enabled {
+                let (mut engine, rule_file_count, loaded_from_cache) =
+                    load_engine_from_cache_or_dir(&self.filters_dir, self.cache_dir.as_deref());
+                self.resource_count = load_and_attach_resources(&mut engine, &self.filters_dir);
+                self.engine = engine;
+                self.rule_file_count = rule_file_count;
+                self.loaded_from_cache = loaded_from_cache;
+                self.cache_stamp_mtime = self
+                    .cache_dir
+                    .as_deref()
+                    .and_then(|dir| fs::metadata(dir.join(CACHE_STAMP_FILENAME)).ok())
+                    .and_then(|meta| meta.modified().ok());
+            } else {
+                self.engine = Engine::default();
+                self.rule_file_count = 0;
+                self.resource_count = 0;
+                self.loaded_from_cache = false;
+            }
+        }
+        self.config_mtime = mtime;
     }
 
     /// Reloads the serialized adblock/threat engines if `:shield update` wrote a
@@ -232,6 +302,7 @@ impl AdblockEngine {
         {
             return;
         }
+        self.refresh_runtime_config();
         self.refresh_disabled_hosts();
     }
 
@@ -265,36 +336,115 @@ impl AdblockEngine {
         method: &str,
         is_document: bool,
     ) -> bool {
+        self.should_block_request_scoped(
+            request_url,
+            source_url,
+            resource_type,
+            method,
+            is_document,
+            true,
+        )
+    }
+
+    pub fn should_block_request_scoped(
+        &mut self,
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        method: &str,
+        is_document: bool,
+        allow_shield_bypass: bool,
+    ) -> bool {
         // Refresh caches immediately on top-level document navigations so
-        // :shield toggles and :shield update apply on the very first subresource.
+        // :shield toggles, :source flags, and :shield update apply immediately.
         if is_document {
+            self.refresh_runtime_config();
             self.refresh_disabled_hosts();
             self.refresh_engine_if_updated();
-            if is_http_or_https(request_url)
-                && let Ok(req) = Request::new(request_url, request_url, "document", method)
-            {
-                return self.threat_engine.check_network_request(&req).should_block();
+            if !looks_like_http_or_ws_raw(request_url) {
+                return false;
             }
-            return false;
+            let candidates = threat_check_candidates(request_url);
+            if candidates.is_empty() {
+                return true;
+            }
+            return self.check_threat_candidates(&candidates, None, "document", method, true);
         }
         self.refresh_disabled_hosts_if_stale();
-        if let Ok(req) = Request::new(request_url, source_url, resource_type, method) {
-            // Threat engine runs independently of adblock :shield off overrides.
-            if self.threat_engine.check_network_request(&req).should_block() {
+        if looks_like_http_or_ws_raw(request_url) {
+            let candidates = threat_check_candidates(request_url);
+            if candidates.is_empty() {
+                return true;
+            }
+            let check_as_document = resource_type.eq_ignore_ascii_case("subdocument");
+            if self.check_threat_candidates(
+                &candidates,
+                Some(source_url),
+                resource_type,
+                method,
+                check_as_document,
+            ) {
                 return true;
             }
             if !self.enabled {
                 return false;
             }
-            if host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host)) {
+            if allow_shield_bypass
+                && host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host))
+            {
                 return false;
             }
-            return self.engine.check_network_request(&req).should_block();
+            let canon_source = canonicalize_url_for_adblock(source_url).unwrap_or_default();
+            for candidate in &candidates {
+                match Request::new(candidate, &canon_source, resource_type, method) {
+                    Ok(req) => {
+                        if self.engine.check_network_request(&req).should_block() {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                }
+            }
+            return false;
+        }
+        false
+    }
+
+    fn check_threat_candidates(
+        &self,
+        candidates: &[String],
+        source_url: Option<&str>,
+        resource_type: &str,
+        method: &str,
+        also_check_document: bool,
+    ) -> bool {
+        let canon_source = source_url.and_then(canonicalize_url_for_adblock);
+        for candidate in candidates {
+            if also_check_document {
+                match Request::new(candidate, candidate, "document", method) {
+                    Ok(req) => {
+                        if self.threat_engine.check_network_request(&req).should_block() {
+                            return true;
+                        }
+                    }
+                    Err(_) => return true,
+                }
+            }
+            let src = canon_source.as_deref().unwrap_or(candidate.as_str());
+            match Request::new(candidate, src, resource_type, method) {
+                Ok(req) => {
+                    if self.threat_engine.check_network_request(&req).should_block() {
+                        return true;
+                    }
+                }
+                Err(_) => return true,
+            }
         }
         false
     }
 
     pub fn cosmetic_payload(&mut self, page_url: &str) -> Option<(Vec<String>, String)> {
+        self.refresh_runtime_config();
         if !self.enabled
             || !is_http_or_https(page_url)
             || self.is_host_disabled(page_url)
@@ -464,10 +614,34 @@ fn try_load_cached_named_engine(
     if saved_stamp != expected_stamp {
         return None;
     }
-    let bytes = fs::read(data_path).ok()?;
+    let file = File::open(data_path).ok()?;
+    if file.metadata().ok()?.len() > MAX_ENGINE_CACHE_BYTES {
+        eprintln!("[adblock-ext] refusing oversized cache file {data_name}");
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_ENGINE_CACHE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 > MAX_ENGINE_CACHE_BYTES || bytes.len() <= ADBLOCK_HEADER_PREFIX_LEN {
+        return None;
+    }
+    // Force `adblock-0.13.11` to take the verified FlatBuffer path instead of
+    // skipping verification when the crate-version header field matches.
+    bytes[ADBLOCK_HEADER_PREFIX_LEN - 1] ^= 1;
     let mut engine = Engine::default();
-    engine.deserialize(&bytes).ok()?;
-    Some(engine)
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| engine.deserialize(&bytes)));
+    match res {
+        Ok(Ok(())) => Some(engine),
+        Ok(Err(err)) => {
+            eprintln!("[adblock-ext] rejecting invalid cache {data_name}: {err}");
+            None
+        }
+        Err(_) => {
+            eprintln!("[adblock-ext] panic while verifying cache {data_name}; rebuilding");
+            None
+        }
+    }
 }
 
 fn list_named_filter_files_and_stamp(
@@ -571,6 +745,134 @@ pub fn is_http_or_https(url: &str) -> bool {
     parse_origin(url).is_some_and(|o| matches!(o.0, "http" | "https"))
 }
 
+pub fn is_hyperlink_audit_request(
+    ping_to: Option<&str>,
+    ping_from: Option<&str>,
+    content_type: Option<&str>,
+) -> bool {
+    if ping_to.is_some() || ping_from.is_some() {
+        return true;
+    }
+    content_type.is_some_and(|ct| ct.trim().to_ascii_lowercase().starts_with("text/ping"))
+}
+
+fn looks_like_http_or_ws_raw(url: &str) -> bool {
+    let b = url.trim().as_bytes();
+    b.get(..7).is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+        || b.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+        || b.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"ws://"))
+        || b.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"wss://"))
+}
+
+fn parse_ipv4_liberal(host: &str) -> Option<Ipv4Addr> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part
+            .strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+        {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        numbers.push(val);
+    }
+    let last = *numbers.last()?;
+    for &n in &numbers[..numbers.len() - 1] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let remaining_bits = 8 * (5 - numbers.len() as u32);
+    if last >= (1u64 << remaining_bits) {
+        return None;
+    }
+    let mut ipv4 = last;
+    for (i, &n) in numbers[..numbers.len() - 1].iter().enumerate() {
+        let shift = 8 * (3 - i as u32);
+        ipv4 += n << shift;
+    }
+    Some(Ipv4Addr::from(ipv4 as u32))
+}
+
+fn canonicalize_url_with_host(url: &str) -> Option<(String, Option<String>)> {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let origin = parse_origin(trimmed)?;
+    let rest = match origin.0 {
+        "http" => &trimmed[7..],
+        "https" => &trimmed[8..],
+        "ws" => &trimmed[5..],
+        "wss" => &trimmed[6..],
+        _ => return None,
+    };
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let tail = &rest[authority_end..];
+    let default_port = match origin.0 {
+        "http" | "ws" => 80u16,
+        _ => 443u16,
+    };
+    let canon_host = if let Some(v4) = parse_ipv4_liberal(&origin.1) {
+        v4.to_string()
+    } else {
+        origin.1.clone()
+    };
+    let mapped_v4 = canon_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|inner| inner.parse::<std::net::Ipv6Addr>().ok())
+        .and_then(|ip| ip.to_ipv4_mapped())
+        .map(|v4| v4.to_string());
+    let port_part = if origin.2 == default_port {
+        String::new()
+    } else {
+        format!(":{}", origin.2)
+    };
+    let primary = format!("{}://{canon_host}{port_part}{tail}", origin.0);
+    let alt = mapped_v4.map(|v4| format!("{}://{v4}{port_part}{tail}", origin.0));
+    Some((primary, alt))
+}
+
+fn canonicalize_url_for_adblock(url: &str) -> Option<String> {
+    canonicalize_url_with_host(url).map(|(primary, _)| primary)
+}
+
+fn threat_check_candidates(url: &str) -> Vec<String> {
+    let Some((primary, alt)) = canonicalize_url_with_host(url) else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(2);
+    out.push(primary);
+    if let Some(alt_url) = alt {
+        out.push(alt_url);
+    }
+    out
+}
+
 fn parse_origin(url: &str) -> Option<(&'static str, String, u16)> {
     let trimmed = url.trim();
     if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
@@ -589,21 +891,22 @@ fn parse_origin(url: &str) -> Option<(&'static str, String, u16)> {
         return None;
     };
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    if authority.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     let host_port = authority.rsplit('@').next().unwrap_or("");
     if host_port.is_empty() {
         return None;
     }
     let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
         let (inner, tail) = after.split_once(']')?;
-        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
+        let ip = inner.parse::<std::net::Ipv6Addr>().ok()?;
         let port = if tail.is_empty() {
             default_port
         } else {
             tail.strip_prefix(':')?.parse::<u16>().ok()?
         };
-        (format!("[{}]", inner.to_ascii_lowercase()), port)
+        (format!("[{ip}]"), port)
     } else {
         let (h, port) = match host_port.split_once(':') {
             Some((h, p)) if !p.is_empty() => (h, p.parse::<u16>().ok()?),
@@ -635,6 +938,12 @@ pub fn infer_resource_type_with_headers(
     sec_fetch_dest: Option<&str>,
     accept: Option<&str>,
 ) -> &'static str {
+    let b = url.trim().as_bytes();
+    if b.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"ws://"))
+        || b.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"wss://"))
+    {
+        return "websocket";
+    }
     if let Some(dest) = sec_fetch_dest {
         let lower = dest.trim().to_ascii_lowercase();
         match lower.as_str() {
@@ -835,6 +1144,7 @@ mod tests {
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: None,
             strip_cross_origin_referer: true,
+            config_file: None,
         };
         let mut engine = AdblockEngine::load(cfg);
         assert_eq!(engine.rule_file_count(), 0);
@@ -864,6 +1174,7 @@ mod tests {
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: Some(cache.clone()),
             strip_cross_origin_referer: true,
+            config_file: None,
         });
         assert!(cached.loaded_from_cache());
         assert!(cached.should_block("https://ads.example/a.js", "https://news.example/", "script"));
@@ -876,9 +1187,31 @@ mod tests {
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: Some(cache.clone()),
             strip_cross_origin_referer: true,
+            config_file: None,
         });
         assert!(!corrupt_fallback.loaded_from_cache());
         assert!(corrupt_fallback.should_block(
+            "https://ads.example/a.js",
+            "https://news.example/",
+            "script"
+        ));
+
+        // Forged FlatBuffer root offset with recomputed SeaHash must be rejected safely.
+        let mut forged = built.serialize();
+        forged[32..36].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        let new_hash = seahash_64(&forged[32..]);
+        forged[8..16].copy_from_slice(&new_hash.to_le_bytes());
+        fs::write(cache.join(CACHE_DATA_FILENAME), &forged).unwrap();
+        let mut forged_fallback = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters.clone(),
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: Some(cache.clone()),
+            strip_cross_origin_referer: true,
+            config_file: None,
+        });
+        assert!(!forged_fallback.loaded_from_cache());
+        assert!(forged_fallback.should_block(
             "https://ads.example/a.js",
             "https://news.example/",
             "script"
@@ -893,6 +1226,7 @@ mod tests {
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: Some(cache.clone()),
             strip_cross_origin_referer: true,
+            config_file: None,
         });
         assert!(!stale_fallback.loaded_from_cache());
 
@@ -943,6 +1277,7 @@ mod tests {
             shield_disabled_file: shield_file.clone(),
             cache_dir: None,
             strip_cross_origin_referer: true,
+            config_file: None,
         });
         assert_eq!(engine.rule_file_count(), 1);
         assert!(engine.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
@@ -978,6 +1313,7 @@ mod tests {
             shield_disabled_file: shield_file,
             cache_dir: None,
             strip_cross_origin_referer: true,
+            config_file: None,
         });
         assert!(!disabled.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
 
@@ -998,6 +1334,7 @@ mod tests {
             shield_disabled_file: shield_file.clone(),
             cache_dir: None,
             strip_cross_origin_referer: true,
+            config_file: None,
         });
 
         let (selectors, _) = engine.cosmetic_payload("https://news.example/article").unwrap();
@@ -1093,6 +1430,7 @@ mod tests {
             shield_disabled_file: shield_file.clone(),
             cache_dir: None,
             strip_cross_origin_referer: true,
+            config_file: None,
         });
         assert!(engine.should_block(
             "https://evil-phish.example/login",
@@ -1121,6 +1459,144 @@ mod tests {
             "https://shield-off.example/",
             "document",
             "get",
+            true
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn seahash_64(bytes: &[u8]) -> u64 {
+        fn diffuse(mut x: u64) -> u64 {
+            x = x.wrapping_mul(0x6eed_0e9d_a4d9_4a4f);
+            let a = x >> 32;
+            let b = x >> 60;
+            x ^= a >> b;
+            x.wrapping_mul(0x6eed_0e9d_a4d9_4a4f)
+        }
+        let mut a = 0x16f1_1fe8_9b0d_677cu64;
+        let mut b = 0xb480_a793_d8e6_c86cu64;
+        let mut c = 0x6fe2_e5aa_f078_ebc9u64;
+        let mut d = 0x14f9_94a4_c525_9381u64;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            let w = u64::from_le_bytes(*chunk);
+            a = diffuse(a ^ w);
+            (a, b, c, d) = (b, c, d, a);
+        }
+        if !rem.is_empty() {
+            let mut buf = [0u8; 8];
+            buf[..rem.len()].copy_from_slice(rem);
+            let w = u64::from_le_bytes(buf);
+            a = diffuse(a ^ w);
+            (a, b, c, d) = (b, c, d, a);
+        }
+        diffuse(a ^ b ^ c ^ d ^ (bytes.len() as u64))
+    }
+
+    #[test]
+    fn blocks_badware_iframe_docs_canonical_ips_ws_ping_and_live_config() {
+        let dir = make_temp_dir("hardened");
+        let filters = dir.join("filters");
+        fs::create_dir_all(&filters).unwrap();
+        fs::write(filters.join("ublock-badware.txt"), "||badware.example^$doc\n").unwrap();
+        fs::write(
+            filters.join("urlhaus-domains.txt"),
+            "||1.117.74.144^$all\n||127.0.0.1^$all\n",
+        )
+        .unwrap();
+        fs::write(
+            filters.join("phishing-filter.txt"),
+            "||evil-phish.example^$document\n",
+        )
+        .unwrap();
+        fs::write(filters.join("ads.txt"), "||tracker.example^$third-party\n").unwrap();
+        let shield_file = dir.join("shield_disabled.txt");
+        fs::write(&shield_file, "parent.example\n").unwrap();
+        let cfg_file = dir.join("adblock_config.json");
+        fs::write(&cfg_file, r#"{"enabled":false,"strip_referer":true}"#).unwrap();
+
+        let mut engine = AdblockEngine::load(AdblockConfig {
+            enabled: false,
+            filters_dir: filters,
+            shield_disabled_file: shield_file,
+            cache_dir: None,
+            strip_cross_origin_referer: true,
+            config_file: Some(cfg_file.clone()),
+        });
+
+        assert!(engine.should_block_request(
+            "https://badware.example/",
+            "",
+            "document",
+            "get",
+            true
+        ));
+        assert!(engine.should_block_request(
+            "https://evil-phish.example/frame",
+            "https://safe.example/",
+            "subdocument",
+            "get",
+            false
+        ));
+        for bypass in [
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://[::ffff:7f00:1]:8080/",
+            "http://0x01754a90/",
+            "http://24464016/",
+            "http://01.0165.0112.0220/",
+            "http://[::ffff:1.117.74.144]/",
+            "http://[::ffff:0175:4a90]/",
+            "https://EVIL-PHISH.EXAMPLE/login",
+            "https://evil-phish.example../login",
+            "https://evil\t-phish.example/login",
+        ] {
+            assert!(
+                engine.should_block_request(bypass, bypass, "document", "get", true),
+                "expected threat block for {bypass}"
+            );
+        }
+
+        assert_eq!(
+            infer_resource_type_with_headers("ws://evil.example/socket", None, None),
+            "websocket"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers("wss://evil.example/socket", None, None),
+            "websocket"
+        );
+        assert!(is_hyperlink_audit_request(Some("https://a/b"), None, None));
+        assert!(is_hyperlink_audit_request(None, Some("https://a/b"), None));
+        assert!(is_hyperlink_audit_request(None, None, Some("text/ping")));
+        assert!(!is_hyperlink_audit_request(None, None, Some("text/html")));
+
+        // Live runtime config flips enabled false -> true and strip_referer true -> false.
+        fs::write(&cfg_file, r#"{"enabled":true,"strip_referer":false}"#).unwrap();
+        let f = fs::File::options().write(true).open(&cfg_file).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_900_000_000)).unwrap();
+        drop(f);
+        assert!(!engine.should_block_request(
+            "https://safe.example/",
+            "",
+            "document",
+            "get",
+            true
+        ));
+        assert!(!engine.strip_cross_origin_referer());
+        // Cross-origin iframe without shield bypass stays blocked even when parent is disabled.
+        assert!(engine.should_block_request_scoped(
+            "https://tracker.example/ad.js",
+            "https://parent.example/",
+            "script",
+            "get",
+            false,
+            false
+        ));
+        assert!(!engine.should_block_request_scoped(
+            "https://tracker.example/ad.js",
+            "https://parent.example/",
+            "script",
+            "get",
+            false,
             true
         ));
 
