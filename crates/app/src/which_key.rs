@@ -1,4 +1,5 @@
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use browser_core::{BindingInfo, KeySeq, Mode};
@@ -13,7 +14,13 @@ const CYAN: &str = "#67d9f0";
 const AMBER: &str = "#fc951e";
 const FG: &str = "#bbbbbb";
 const FG_COMMENT: &str = "#545454";
-const MAX_PANEL_HEIGHT: i32 = 260;
+const MAX_PANEL_HEIGHT: i32 = 280;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DisplayBinding {
+    keys: String,
+    desc: String,
+}
 
 pub struct WhichKey {
     pub container: GtkBox,
@@ -49,9 +56,9 @@ impl WhichKey {
         flow.set_selection_mode(SelectionMode::None);
         flow.set_homogeneous(false);
         flow.set_min_children_per_line(2);
-        flow.set_max_children_per_line(6);
-        flow.set_column_spacing(20);
-        flow.set_row_spacing(4);
+        flow.set_max_children_per_line(4);
+        flow.set_column_spacing(24);
+        flow.set_row_spacing(6);
 
         let scroll = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
@@ -95,10 +102,11 @@ impl WhichKey {
         auto_pending: bool,
     ) {
         self.clear();
-        let header = format_header_markup(mode, prefix, bindings.len());
+        let display = collapse_bindings(bindings, prefix.is_empty());
+        let header = format_header_markup(mode, prefix, display.len());
         self.header_label.set_markup(&header);
 
-        if bindings.is_empty() {
+        if display.is_empty() {
             let empty = Label::new(None);
             empty.set_markup(&format!(
                 "<span foreground=\"{FG_COMMENT}\">-- no bindings</span>"
@@ -106,9 +114,9 @@ impl WhichKey {
             empty.set_halign(Align::Start);
             self.flow.insert(&empty, -1);
         } else {
-            for b in bindings {
+            for item in &display {
                 let label = Label::new(None);
-                label.set_markup(&format_binding_markup(b));
+                label.set_markup(&format_display_markup(item));
                 label.set_halign(Align::Start);
                 label.set_ellipsize(EllipsizeMode::End);
                 label.add_css_class("which-key-item");
@@ -127,28 +135,143 @@ impl WhichKey {
     }
 }
 
+fn shorten_lhs(lhs: &str) -> String {
+    lhs.replace("Ctrl+", "C-")
+        .replace("Shift+", "S-")
+        .replace("Alt+", "A-")
+        .replace("Super+", "M-")
+}
+
+fn is_alt_tab_digit(b: &BindingInfo) -> Option<u8> {
+    if !b.action.starts_with("goto_tab(") || !b.action.ends_with(')') {
+        return None;
+    }
+    let short = shorten_lhs(&b.lhs);
+    let digit = short.strip_prefix("A-")?;
+    if digit.len() == 1 {
+        digit.parse::<u8>().ok().filter(|n| (1..=8).contains(n))
+    } else {
+        None
+    }
+}
+
+fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<DisplayBinding> {
+    if !is_top_level {
+        return bindings
+            .iter()
+            .map(|b| DisplayBinding {
+                keys: shorten_lhs(&b.lhs),
+                desc: binding_desc(b).to_string(),
+            })
+            .collect();
+    }
+
+    let mut alt_digits: Vec<u8> = Vec::new();
+    let mut alt_digit_indices: Vec<usize> = Vec::new();
+    for (idx, b) in bindings.iter().enumerate() {
+        if let Some(d) = is_alt_tab_digit(b) {
+            alt_digits.push(d);
+            alt_digit_indices.push(idx);
+        }
+    }
+    let collapse_alt_digits = alt_digits.len() >= 3;
+    let min_digit = alt_digits.iter().copied().min().unwrap_or(1);
+    let max_digit = alt_digits.iter().copied().max().unwrap_or(8);
+
+    struct Group {
+        keys: Vec<String>,
+        desc: String,
+    }
+
+    let mut groups: Vec<Group> = Vec::new();
+    let mut index_by_action: HashMap<String, usize> = HashMap::new();
+    let mut inserted_alt_range = false;
+
+    for (idx, b) in bindings.iter().enumerate() {
+        if collapse_alt_digits && alt_digit_indices.contains(&idx) {
+            if !inserted_alt_range {
+                inserted_alt_range = true;
+                groups.push(Group {
+                    keys: vec![format!("A-{min_digit}..{max_digit}")],
+                    desc: format!("Switch to tab {min_digit}-{max_digit}"),
+                });
+            }
+            continue;
+        }
+
+        let short_key = shorten_lhs(&b.lhs);
+        let desc = binding_desc(b);
+        if let Some(&gi) = index_by_action.get(&b.action) {
+            let group = &mut groups[gi];
+            if !group.keys.iter().any(|k| k == &short_key) {
+                group.keys.push(short_key);
+            }
+            // Prefer shorter/Vim-style binding description if current is empty/raw.
+            if group.desc == b.action && desc != b.action {
+                group.desc = desc.to_string();
+            }
+        } else {
+            let gi = groups.len();
+            index_by_action.insert(b.action.clone(), gi);
+            groups.push(Group {
+                keys: vec![short_key],
+                desc: desc.to_string(),
+            });
+        }
+    }
+
+    groups
+        .into_iter()
+        .map(|mut g| {
+            // Put concise Vim keys before Ctrl/Alt/F-key aliases.
+            g.keys.sort_by_key(|k| (key_sort_rank(k), k.len()));
+            DisplayBinding {
+                keys: g.keys.join(" / "),
+                desc: g.desc,
+            }
+        })
+        .collect()
+}
+
+fn is_function_key(key: &str) -> bool {
+    key.strip_prefix('F')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
+fn key_sort_rank(key: &str) -> u8 {
+    if key.contains("..") {
+        3
+    } else if is_function_key(key) || key == "Space" {
+        2
+    } else if key.contains('-') {
+        1
+    } else {
+        0
+    }
+}
+
+fn binding_desc(b: &BindingInfo) -> &str {
+    b.desc
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or(b.action.as_str())
+}
+
 fn format_header_markup(mode: Mode, prefix: &[browser_core::KeyChord], count: usize) -> String {
     let mode_name = markup_escape_text(mode.name());
     if prefix.is_empty() {
-        format!(
-            "<span foreground=\"{FG_COMMENT}\">-- which-key ({mode_name}, {count})</span>"
-        )
+        format!("<span foreground=\"{FG_COMMENT}\">-- which-key ({mode_name}, {count})</span>")
     } else {
-        let prefix_str = markup_escape_text(&KeySeq(prefix.to_vec()).to_string());
+        let prefix_str = markup_escape_text(&shorten_lhs(&KeySeq(prefix.to_vec()).to_string()));
         format!(
             "<span foreground=\"{FG_COMMENT}\">-- which-key:</span> <span foreground=\"{AMBER}\" weight=\"bold\">{prefix_str}</span> <span foreground=\"{FG_COMMENT}\">({mode_name}, {count})</span>"
         )
     }
 }
 
-fn format_binding_markup(binding: &BindingInfo) -> String {
-    let key = markup_escape_text(&binding.lhs);
-    let desc = binding
-        .desc
-        .as_deref()
-        .filter(|d| !d.trim().is_empty())
-        .unwrap_or(binding.action.as_str());
-    let desc_escaped = markup_escape_text(desc);
+fn format_display_markup(item: &DisplayBinding) -> String {
+    let key = markup_escape_text(&item.keys);
+    let desc_escaped = markup_escape_text(&item.desc);
     format!(
         "<span foreground=\"{CYAN}\" weight=\"bold\">{key}</span> <span foreground=\"{FG_COMMENT}\">→</span> <span foreground=\"{FG}\">{desc_escaped}</span>"
     )
@@ -157,18 +280,16 @@ fn format_binding_markup(binding: &BindingInfo) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use browser_core::parse_key_seq;
+    use browser_core::{Keymap, load_firefox_defaults, parse_key_seq};
 
     #[test]
     fn formats_which_key_header_and_binding_with_escaping() {
-        let binding = BindingInfo {
-            mode: Mode::Normal,
-            lhs: "<C-t>".to_string(),
-            action: "new_tab".to_string(),
-            desc: Some("Open <new> & tab".to_string()),
+        let item = DisplayBinding {
+            keys: shorten_lhs("Ctrl+t"),
+            desc: "Open <new> & tab".to_string(),
         };
-        let row = format_binding_markup(&binding);
-        assert!(row.contains("&lt;C-t&gt;"));
+        let row = format_display_markup(&item);
+        assert!(row.contains("C-t"));
         assert!(row.contains("Open &lt;new&gt; &amp; tab"));
         assert!(row.contains("→"));
 
@@ -179,5 +300,23 @@ mod tests {
 
         let full_hdr = format_header_markup(Mode::Normal, &[], 12);
         assert!(full_hdr.contains("(normal, 12)"));
+    }
+
+    #[test]
+    fn collapses_repeated_actions_and_alt_tab_digits() {
+        let mut km = Keymap::new();
+        load_firefox_defaults(&mut km, true);
+        let raw = km.list(Mode::Normal);
+        let collapsed = collapse_bindings(&raw, true);
+
+        assert!(collapsed.len() < raw.len() / 2 + 12);
+        assert!(collapsed.iter().any(|b| b.keys == "A-1..8"));
+        assert!(collapsed.iter().any(|b| b.keys == "r / C-r / F5"));
+        assert!(collapsed.iter().any(|b| b.keys == "x / C-w / C-F4"));
+        assert!(collapsed.iter().any(|b| b.keys == "t / C-t"));
+        assert!(collapsed.iter().any(|b| b.keys == "g0"));
+        assert!(collapsed.iter().any(|b| b.keys == "g$ / A-9"));
+        assert!(collapsed.iter().any(|b| b.keys == "gt / C-Tab / C-PageDown"));
+        assert!(!collapsed.iter().any(|b| b.keys == "A-3"));
     }
 }
