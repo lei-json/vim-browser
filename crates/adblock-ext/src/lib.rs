@@ -6,7 +6,6 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use glib::object::ObjectType as _;
-use glib::signal::{SignalHandlerId, connect_raw};
 use glib::translate::{Borrowed, IntoGlib, from_glib_borrow};
 use webkit_web_process_extension6::{URIRequest, WebPage, WebProcessExtension, ffi};
 
@@ -16,7 +15,7 @@ use crate::engine::{AdblockEngine, build_cosmetic_js, infer_resource_type, parse
 /// `redirected_response` argument. `webkit-web-process-extension6` 0.6.0 generates
 /// a non-null `from_glib_borrow(redirected_response)` trampoline that aborts the
 /// web process on every non-redirect request.
-fn connect_send_request_nullable<F>(page: &WebPage, f: F) -> SignalHandlerId
+fn connect_send_request_nullable<F>(page: &WebPage, f: F)
 where
     F: Fn(&WebPage, &URIRequest) -> bool + 'static,
 {
@@ -36,16 +35,28 @@ where
             f(&page, &req).into_glib()
         }
     }
+    unsafe extern "C" fn destroy_closure<F>(
+        data: glib::ffi::gpointer,
+        _closure: *mut glib::gobject_ffi::GClosure,
+    ) {
+        if !data.is_null() {
+            unsafe {
+                drop(Box::from_raw(data as *mut F));
+            }
+        }
+    }
     unsafe {
         let f: Box<F> = Box::new(f);
-        connect_raw(
+        glib::gobject_ffi::g_signal_connect_data(
             page.as_ptr() as *mut _,
             c"send-request".as_ptr(),
             Some(std::mem::transmute::<*const (), unsafe extern "C" fn()>(
                 trampoline::<F> as *const (),
             )),
-            Box::into_raw(f),
-        )
+            Box::into_raw(f) as glib::ffi::gpointer,
+            Some(destroy_closure::<F>),
+            0,
+        );
     }
 }
 
