@@ -13,7 +13,7 @@ use webkit_web_process_extension6::{
 
 use crate::engine::{
     AdblockEngine, build_cosmetic_js, infer_resource_type_with_headers, is_cross_origin,
-    is_http_or_https, parse_user_data,
+    is_http_or_https, is_http_or_ws, parse_user_data,
 };
 
 /// Connects to `WebKitWebPage::send-request` without dereferencing the nullable
@@ -145,11 +145,11 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                 };
                 let source_url = page.uri().unwrap_or_default();
                 let (sec_fetch_dest, accept) = if let Some(headers) = request.http_headers() {
-                    if is_http_or_https(&request_url) {
+                    if is_http_or_ws(&request_url) {
                         headers.replace("Sec-GPC", "1");
                         headers.replace("DNT", "1");
                         if strip_referer
-                            && is_http_or_https(&source_url)
+                            && is_http_or_ws(&source_url)
                             && is_cross_origin(&source_url, &request_url)
                         {
                             headers.remove("Referer");
@@ -162,6 +162,11 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                 } else {
                     (None, None)
                 };
+                let is_document = sec_fetch_dest
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case("document"))
+                    || source_url.is_empty()
+                    || request_url == source_url;
                 let method = request
                     .http_method()
                     .map(|m| m.to_string())
@@ -174,7 +179,13 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                 let Ok(mut guard) = engine.try_borrow_mut() else {
                     return false;
                 };
-                guard.should_block_with_method(&request_url, &source_url, resource_type, &method)
+                guard.should_block_request(
+                    &request_url,
+                    &source_url,
+                    resource_type,
+                    &method,
+                    is_document,
+                )
             });
         }
         let last_spa_url = Rc::new(RefCell::new(String::new()));
@@ -228,10 +239,12 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                     };
                     guard.cosmetic_payload(&uri_str)
                 };
-                let Some((hide_selectors, injected_script)) = payload else {
-                    return;
+                let js = match payload {
+                    Some((hide_selectors, injected_script)) => {
+                        build_cosmetic_js(&hide_selectors, &injected_script)
+                    }
+                    None => "(function(){var s=document.getElementById(\"__browser_adblock_css\");if(s){s.remove();}})();".to_string(),
                 };
-                let js = build_cosmetic_js(&hide_selectors, &injected_script);
                 #[allow(deprecated)]
                 if let Some(frame) = page.main_frame()
                     && let Some(ctx) = frame.js_context()

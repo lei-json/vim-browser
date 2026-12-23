@@ -14,6 +14,9 @@ const CACHE_STAMP_FILENAME: &str = "engine.stamp";
 const THREAT_CACHE_DATA_FILENAME: &str = "threat-engine.dat";
 const THREAT_CACHE_STAMP_FILENAME: &str = "threat-engine.stamp";
 const RESOURCES_FILENAME: &str = "resources.json";
+/// Pinned SHA-256 of `brave/adblock-resources` commit `f86113be156df2728634820d8b53fbda6d7da84f`.
+pub const PINNED_RESOURCES_SHA256: &str =
+    "c7e90e504479d8769778798ac7dec4fd6c386956271ed7ce14355daff7ffab6a";
 const THREAT_FILTER_FILENAMES: &[&str] = &["phishing-filter.txt", "urlhaus-domains.txt"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +29,32 @@ pub struct AdblockConfig {
 }
 
 pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
+    if raw.trim_start().starts_with('{') {
+        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+        let obj = val.as_object()?;
+        let enabled = obj.get("enabled")?.as_bool()?;
+        let filters_dir = obj.get("filters_dir")?.as_str()?;
+        let shield_disabled_file = obj.get("shield_disabled_file")?.as_str()?;
+        if filters_dir.is_empty() || shield_disabled_file.is_empty() {
+            return None;
+        }
+        let cache_dir = match obj.get("cache_dir") {
+            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+            Some(serde_json::Value::Null) | None => None,
+            _ => return None,
+        };
+        let strip_cross_origin_referer = obj
+            .get("strip_referer")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        return Some(AdblockConfig {
+            enabled,
+            filters_dir: PathBuf::from(filters_dir),
+            shield_disabled_file: PathBuf::from(shield_disabled_file),
+            cache_dir,
+            strip_cross_origin_referer,
+        });
+    }
     let mut parts = raw.split('\t');
     let enabled_raw = parts.next()?;
     let filters_dir = parts.next()?;
@@ -222,15 +251,26 @@ impl AdblockEngine {
         resource_type: &str,
         method: &str,
     ) -> bool {
-        // Top-level navigations/reloads refresh immediately so :shield toggles
-        // and :shield update apply on the very first subresource without stat-ing
-        // on every request, and check the dedicated malware/phishing threat engine.
-        if source_url.is_empty() || request_url == source_url {
+        let is_document = resource_type.eq_ignore_ascii_case("document")
+            || source_url.is_empty()
+            || request_url == source_url;
+        self.should_block_request(request_url, source_url, resource_type, method, is_document)
+    }
+
+    pub fn should_block_request(
+        &mut self,
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        method: &str,
+        is_document: bool,
+    ) -> bool {
+        // Refresh caches immediately on top-level document navigations so
+        // :shield toggles and :shield update apply on the very first subresource.
+        if is_document {
             self.refresh_disabled_hosts();
             self.refresh_engine_if_updated();
             if is_http_or_https(request_url)
-                && !host_from_url(request_url)
-                    .is_some_and(|host| self.disabled_hosts.contains(&host))
                 && let Ok(req) = Request::new(request_url, request_url, "document", method)
             {
                 return self.threat_engine.check_network_request(&req).should_block();
@@ -238,19 +278,20 @@ impl AdblockEngine {
             return false;
         }
         self.refresh_disabled_hosts_if_stale();
-        if host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host)) {
-            return false;
+        if let Ok(req) = Request::new(request_url, source_url, resource_type, method) {
+            // Threat engine runs independently of adblock :shield off overrides.
+            if self.threat_engine.check_network_request(&req).should_block() {
+                return true;
+            }
+            if !self.enabled {
+                return false;
+            }
+            if host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host)) {
+                return false;
+            }
+            return self.engine.check_network_request(&req).should_block();
         }
-        let Ok(req) = Request::new(request_url, source_url, resource_type, method) else {
-            return false;
-        };
-        if self.threat_engine.check_network_request(&req).should_block() {
-            return true;
-        }
-        if !self.enabled {
-            return false;
-        }
-        self.engine.check_network_request(&req).should_block()
+        false
     }
 
     pub fn cosmetic_payload(&mut self, page_url: &str) -> Option<(Vec<String>, String)> {
@@ -294,6 +335,14 @@ fn load_and_attach_resources(engine: &mut Engine, filters_dir: &Path) -> usize {
     let Ok(bytes) = fs::read(&path) else {
         return 0;
     };
+    let actual_hash = sha256_hex(&bytes);
+    if actual_hash != PINNED_RESOURCES_SHA256 {
+        eprintln!(
+            "[adblock-ext] refusing {}: SHA-256 mismatch (got {actual_hash})",
+            path.display()
+        );
+        return 0;
+    }
     match serde_json::from_slice::<Vec<Resource>>(&bytes) {
         Ok(resources) => {
             let count = resources.len();
@@ -305,6 +354,74 @@ fn load_and_attach_resources(engine: &mut Engine, filters_dir: &Path) -> usize {
             0
         }
     }
+}
+
+/// Minimal zero-dependency SHA-256 (FIPS 180-4) returning lowercase hex.
+pub fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut msg = Vec::with_capacity((data.len() + 9 + 63) & !63);
+    msg.extend_from_slice(data);
+    msg.push(0x80);
+    while (msg.len() % 64) != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in msg.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    let mut out = String::with_capacity(64);
+    for word in h {
+        out.push_str(&format!("{word:08x}"));
+    }
+    out
 }
 
 fn load_threat_engine_from_cache_or_dir(filters_dir: &Path, cache_dir: Option<&Path>) -> Engine {
@@ -440,20 +557,77 @@ fn load_engine_from_files(files: &[PathBuf]) -> (Engine, usize) {
 }
 
 pub fn is_cross_origin(source_url: &str, request_url: &str) -> bool {
-    let (Some(src), Some(dst)) = (host_from_url(source_url), host_from_url(request_url)) else {
+    let (Some(src), Some(dst)) = (parse_origin(source_url), parse_origin(request_url)) else {
         return false;
     };
     src != dst
 }
 
+pub fn is_http_or_ws(url: &str) -> bool {
+    parse_origin(url).is_some()
+}
+
 pub fn is_http_or_https(url: &str) -> bool {
+    parse_origin(url).is_some_and(|o| matches!(o.0, "http" | "https"))
+}
+
+fn parse_origin(url: &str) -> Option<(&'static str, String, u16)> {
     let trimmed = url.trim();
-    trimmed
-        .get(..7)
-        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
-        || trimmed
-            .get(..8)
-            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let (scheme, default_port, rest) = if bytes.get(..7).is_some_and(|s| s.eq_ignore_ascii_case(b"http://")) {
+        ("http", 80u16, &trimmed[7..])
+    } else if bytes.get(..8).is_some_and(|s| s.eq_ignore_ascii_case(b"https://")) {
+        ("https", 443u16, &trimmed[8..])
+    } else if bytes.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"ws://")) {
+        ("ws", 80u16, &trimmed[5..])
+    } else if bytes.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"wss://")) {
+        ("wss", 443u16, &trimmed[6..])
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    if host_port.is_empty() {
+        return None;
+    }
+    let (host, port) = if let Some(after) = host_port.strip_prefix('[') {
+        let (inner, tail) = after.split_once(']')?;
+        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            tail.strip_prefix(':')?.parse::<u16>().ok()?
+        };
+        (format!("[{}]", inner.to_ascii_lowercase()), port)
+    } else {
+        let (h, port) = match host_port.split_once(':') {
+            Some((h, p)) if !p.is_empty() => (h, p.parse::<u16>().ok()?),
+            Some((h, _)) => (h, default_port),
+            None => (host_port, default_port),
+        };
+        let norm = h.trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty()
+            || norm.len() > 253
+            || norm.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+            })
+        {
+            return None;
+        }
+        (norm, port)
+    };
+    Some((scheme, host, port))
 }
 
 pub fn infer_resource_type_with_headers(
@@ -589,36 +763,9 @@ fn json_escape(input: &str) -> String {
 }
 
 fn host_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let rest = if let Some(after) = trimmed
-        .get(..7)
-        .filter(|s| s.eq_ignore_ascii_case("http://"))
-        .map(|_| &trimmed[7..])
-    {
-        after
-    } else {
-        trimmed
-            .get(..8)
-            .filter(|s| s.eq_ignore_ascii_case("https://"))
-            .map(|_| &trimmed[8..])?
-    };
-
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    if host_port.is_empty() {
-        return None;
-    }
-    let host = if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        &host_port[..=end]
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host.is_empty() || host == "[]" {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
-    }
+    parse_origin(url)
+        .filter(|o| matches!(o.0, "http" | "https"))
+        .map(|o| o.1)
 }
 
 #[cfg(test)]
@@ -911,7 +1058,21 @@ mod tests {
         assert!(js.contains("DOMContentLoaded"));
         assert!(js.contains("try{\nwindow.__ok = 1; // comment\n}catch(_){}"));
         assert!(is_cross_origin("https://news.example/a", "https://tracker.example/b"));
-        assert!(!is_cross_origin("https://news.example/a", "https://News.Example/b"));
+        assert!(is_cross_origin("https://news.example/a", "http://news.example/a"));
+        assert!(is_cross_origin("https://news.example:443/a", "https://news.example:8443/a"));
+        assert!(!is_cross_origin("https://news.example/a", "https://News.Example:443/b"));
+        assert_eq!(host_from_url("http://evil.example\\@localhost/"), Some("evil.example".to_string()));
+        assert_eq!(host_from_url("http://evil.example\n@localhost/"), None);
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let json_cfg = parse_user_data(
+            r#"{"enabled":true,"filters_dir":"/a\tb/filters","shield_disabled_file":"/a\tb/off","cache_dir":"/a\tb/cache","strip_referer":false}"#,
+        )
+        .unwrap();
+        assert_eq!(json_cfg.filters_dir, PathBuf::from("/a\tb/filters"));
+        assert!(!json_cfg.strip_cross_origin_referer);
     }
 
     #[test]
@@ -945,15 +1106,22 @@ mod tests {
             "document"
         ));
 
-        // Explicit per-host :shield off bypasses false positives.
+        // Adblock :shield off must NOT bypass malware/phishing threat engine.
         fs::write(&shield_file, "evil-phish.example\n").unwrap();
         let f = fs::File::options().write(true).open(&shield_file).unwrap();
         f.set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_010)).unwrap();
         drop(f);
-        assert!(!engine.should_block(
+        assert!(engine.should_block(
             "https://evil-phish.example/login",
             "https://evil-phish.example/login",
             "document"
+        ));
+        assert!(engine.should_block_request(
+            "https://evil-phish.example/login",
+            "https://shield-off.example/",
+            "document",
+            "get",
+            true
         ));
 
         let _ = fs::remove_dir_all(&dir);
