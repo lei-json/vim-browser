@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 
-use crate::action::{Action, HostEffect, parse_action_name};
+use crate::action::{Action, HostEffect, SidebarKind, parse_action_name};
 use crate::command::{ParsedCommand, ZoomArg, parse_command};
 use crate::config::{ContainerId, Options, XdgPaths};
 use crate::defaults::load_firefox_defaults;
@@ -380,13 +380,15 @@ impl BrowserRuntime {
             ParsedCommand::Shield(arg) => self.push_effect(HostEffect::ToggleShield(arg)),
             ParsedCommand::Pick => self.push_effect(HostEffect::OpenPicker(PickerSource::All)),
             ParsedCommand::History => {
-                self.push_effect(HostEffect::OpenPicker(PickerSource::History));
+                self.push_effect(HostEffect::ToggleSidebar(SidebarKind::History));
             }
             ParsedCommand::Bookmarks => {
-                self.push_effect(HostEffect::OpenPicker(PickerSource::Bookmarks));
+                self.push_effect(HostEffect::ToggleSidebar(SidebarKind::Bookmarks));
             }
             ParsedCommand::SessionClear => self.push_effect(HostEffect::ClearSession),
-            ParsedCommand::Downloads => self.push_effect(HostEffect::OpenDownloads),
+            ParsedCommand::Downloads => {
+                self.push_effect(HostEffect::ToggleSidebar(SidebarKind::Downloads));
+            }
             ParsedCommand::Sidebar(kind) => self.push_effect(HostEffect::ToggleSidebar(kind)),
             ParsedCommand::Hint(mode) => self.push_effect(HostEffect::StartHints(mode)),
             ParsedCommand::Perm(action) => self.push_effect(HostEffect::PermissionCommand(action)),
@@ -1339,11 +1341,11 @@ mod tests {
         );
         assert_eq!(
             rt.run_command(":history"),
-            (Ok(()), vec![HostEffect::OpenPicker(PickerSource::History)])
+            (Ok(()), vec![HostEffect::ToggleSidebar(SidebarKind::History)])
         );
         assert_eq!(
             rt.run_command(":bookmarks"),
-            (Ok(()), vec![HostEffect::OpenPicker(PickerSource::Bookmarks)])
+            (Ok(()), vec![HostEffect::ToggleSidebar(SidebarKind::Bookmarks)])
         );
         assert_eq!(
             rt.run_command(":pick"),
@@ -1355,7 +1357,7 @@ mod tests {
         );
         assert_eq!(
             rt.run_command(":downloads"),
-            (Ok(()), vec![HostEffect::OpenDownloads])
+            (Ok(()), vec![HostEffect::ToggleSidebar(SidebarKind::Downloads)])
         );
         assert_eq!(
             rt.run_command(":perm allow notifications"),

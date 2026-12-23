@@ -216,9 +216,14 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             "passwords" | "password" | "pw" | "p" => {
                 Ok(ParsedCommand::Sidebar(SidebarKind::Passwords))
             }
+            "downloads" | "download" | "dl" | "d" => {
+                Ok(ParsedCommand::Sidebar(SidebarKind::Downloads))
+            }
             _ => Err(CommandParseError::InvalidArg {
                 cmd: "sidebar",
-                detail: format!("expected bookmarks, history, or passwords (got '{rest}')"),
+                detail: format!(
+                    "expected bookmarks, history, passwords, or downloads (got '{rest}')"
+                ),
             }),
         },
         "perm" => {
@@ -434,6 +439,10 @@ mod tests {
         assert_eq!(
             parse_command(":sidebar passwords").unwrap(),
             ParsedCommand::Sidebar(SidebarKind::Passwords)
+        );
+        assert_eq!(
+            parse_command(":sidebar downloads").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Downloads)
         );
         assert_eq!(
             parse_command(":yank-hint").unwrap(),

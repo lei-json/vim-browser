@@ -26,6 +26,7 @@ pub enum SidebarKind {
     Bookmarks,
     History,
     Passwords,
+    Downloads,
 }
 
 impl fmt::Display for SidebarKind {
@@ -34,6 +35,7 @@ impl fmt::Display for SidebarKind {
             SidebarKind::Bookmarks => f.write_str("bookmarks"),
             SidebarKind::History => f.write_str("history"),
             SidebarKind::Passwords => f.write_str("passwords"),
+            SidebarKind::Downloads => f.write_str("downloads"),
         }
     }
 }
@@ -90,7 +92,6 @@ pub enum Action {
     ToggleShield(ShieldArg),
     StartHints(HintMode),
     ClearSession,
-    OpenDownloads,
     SavePage,
     PrintPage,
     Password(PasswordMode),
@@ -172,7 +173,6 @@ impl Action {
             Action::StartHints(HintMode::YankText) => "yank_hint".to_string(),
             Action::StartHints(HintMode::YankLink) => "yank_link_hint".to_string(),
             Action::ClearSession => "clear_session".to_string(),
-            Action::OpenDownloads => "open_downloads".to_string(),
             Action::SavePage => "save_page".to_string(),
             Action::PrintPage => "print_page".to_string(),
             Action::Password(PasswordMode::Fill) => "pw_fill".to_string(),
@@ -250,7 +250,6 @@ impl Action {
             Action::ToggleShield(arg) => HostEffect::ToggleShield(*arg),
             Action::StartHints(mode) => HostEffect::StartHints(*mode),
             Action::ClearSession => HostEffect::ClearSession,
-            Action::OpenDownloads => HostEffect::OpenDownloads,
             Action::SavePage => HostEffect::SavePage,
             Action::PrintPage => HostEffect::PrintPage,
             Action::Password(mode) => HostEffect::Password(*mode),
@@ -309,6 +308,9 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "toggle_bookmarks_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Bookmarks)),
         "toggle_history_sidebar" => Some(Action::ToggleSidebar(SidebarKind::History)),
         "toggle_passwords_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Passwords)),
+        "toggle_downloads_sidebar" | "open_downloads" | "downloads" => {
+            Some(Action::ToggleSidebar(SidebarKind::Downloads))
+        }
         "which_key" | "toggle_which_key" | "whichkey" | "keymaps" => Some(Action::ToggleWhichKey),
         "bookmark_page" | "bookmark" => Some(Action::BookmarkPage),
         "bookmark_all_tabs" => Some(Action::BookmarkAllTabs),
@@ -323,7 +325,6 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         }
         "yank_link_hint" | "hints_yank_link" => Some(Action::StartHints(HintMode::YankLink)),
         "clear_session" => Some(Action::ClearSession),
-        "open_downloads" | "downloads" => Some(Action::OpenDownloads),
         "save_page" => Some(Action::SavePage),
         "print_page" | "print" => Some(Action::PrintPage),
         "pw_fill" => Some(Action::Password(PasswordMode::Fill)),
@@ -416,7 +417,6 @@ pub enum HostEffect {
     ToggleShield(ShieldArg),
     StartHints(HintMode),
     ClearSession,
-    OpenDownloads,
     SavePage,
     PrintPage,
     Password(PasswordMode),

@@ -1,5 +1,4 @@
 use crate::action::{Action, HintMode, SidebarKind};
-use crate::fuzzy::PickerSource;
 use crate::key::parse_key_seq;
 use crate::keymap::Keymap;
 use crate::mode::{Mode, ModeMask};
@@ -94,8 +93,8 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(
         both,
         "<C-b>",
-        Action::OpenPicker(PickerSource::Bookmarks),
-        "Open bookmarks picker",
+        Action::ToggleSidebar(SidebarKind::Bookmarks),
+        "Toggle bookmarks sidebar",
     );
     bind(
         both,
@@ -106,16 +105,21 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(
         both,
         "<C-S-o>",
-        Action::OpenPicker(PickerSource::Bookmarks),
-        "Open bookmarks picker",
+        Action::ToggleSidebar(SidebarKind::Bookmarks),
+        "Toggle bookmarks sidebar",
     );
     bind(
         both,
         "<C-h>",
-        Action::OpenPicker(PickerSource::History),
-        "Open history picker",
+        Action::ToggleSidebar(SidebarKind::History),
+        "Toggle history sidebar",
     );
-    bind(both, "<C-j>", Action::OpenDownloads, "Open downloads");
+    bind(
+        both,
+        "<C-j>",
+        Action::ToggleSidebar(SidebarKind::Downloads),
+        "Toggle downloads sidebar",
+    );
 
     // Zoom (Normal + Insert)
     bind(both, "<C-+>", Action::ZoomIn, "Zoom in");
@@ -302,15 +306,19 @@ mod tests {
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-h>"),
-            KeyMatch::Matched(Action::OpenPicker(PickerSource::History))
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::History))
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-b>"),
-            KeyMatch::Matched(Action::OpenPicker(PickerSource::Bookmarks))
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Bookmarks))
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-S-o>"),
-            KeyMatch::Matched(Action::OpenPicker(PickerSource::Bookmarks))
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Bookmarks))
+        );
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "<C-j>"),
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Downloads))
         );
 
         let mut no_quit = Keymap::new();
