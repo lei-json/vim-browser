@@ -3,7 +3,7 @@
 
 Exercises the compiled `libbrowser_adblock.so` extension, WebKit ContentRuleList
 WebSocket rules, and the actual JS snippets from `passwords.rs` and `reader.rs`
-against loopback servers only. Does not modify repo files or `~/.config/browser`.
+against loopback servers only. Does not modify repo files or `~/.config/vim-browser`.
 """
 
 from __future__ import annotations
@@ -258,12 +258,12 @@ def run_case(
     (shield / "shield_disabled.txt").write_text(disabled_hosts, encoding="utf-8")
 
     if forged_cache == "engine":
-        real = Path.home() / ".cache" / "browser" / "adblock" / "engine.dat"
+        real = Path.home() / ".cache" / "vim-browser" / "adblock" / "engine.dat"
         if real.is_file():
             (cache / "engine.dat").write_bytes(forge_dat_bytes(real))
             (cache / "engine.stamp").write_text(stamp_for_dir(filters), encoding="utf-8")
     elif forged_cache == "threat":
-        real = Path.home() / ".cache" / "browser" / "adblock" / "threat-engine.dat"
+        real = Path.home() / ".cache" / "vim-browser" / "adblock" / "threat-engine.dat"
         if real.is_file():
             (cache / "threat-engine.dat").write_bytes(forge_dat_bytes(real))
             (cache / "threat-engine.stamp").write_text(
@@ -376,13 +376,13 @@ def main() -> int:
     passed = 0
     try:
         # 1. Forged engine.dat & threat-engine.dat do not crash WebKitWebProcess.
-        if (Path.home() / ".cache" / "browser" / "adblock" / "engine.dat").is_file():
+        if (Path.home() / ".cache" / "vim-browser" / "adblock" / "engine.dat").is_file():
             out, stderr, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}/"], {"ads.txt": "||ads.example^$third-party\n"}, forged_cache="engine")
             assert out["crashed"] is False, out
             assert "rejecting invalid cache engine.dat" in stderr, stderr
             passed += 1
             print("PASS forged engine.dat")
-        if (Path.home() / ".cache" / "browser" / "adblock" / "threat-engine.dat").is_file():
+        if (Path.home() / ".cache" / "vim-browser" / "adblock" / "threat-engine.dat").is_file():
             out, stderr, hits = run_case(so_path, srv, [f"http://127.0.0.1:{p}/secret"], {"phishing-filter.txt": "||127.0.0.1^$all\n"}, forged_cache="threat")
             assert out["crashed"] is False and out["uri"] == "about:blank" and not hits, (out, hits, stderr)
             assert "rejecting invalid cache threat-engine.dat" in stderr, stderr

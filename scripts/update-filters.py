@@ -60,8 +60,8 @@ ALPHA_RE = re.compile(r"[a-z]")
 def default_output_dir() -> Path:
     xdg = os.environ.get("XDG_CONFIG_HOME", "")
     if xdg and os.path.isabs(xdg):
-        return Path(xdg) / "browser" / "filters"
-    return Path.home() / ".config" / "browser" / "filters"
+        return Path(xdg) / "vim-browser" / "filters"
+    return Path.home() / ".config" / "vim-browser" / "filters"
 
 
 def normalize_domain(raw: str) -> str | None:

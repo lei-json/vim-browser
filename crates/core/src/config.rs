@@ -164,9 +164,9 @@ impl XdgPaths {
             .or_else(|| home.as_ref().map(|h| h.join("Downloads")));
 
         let mut paths = Self::from_base_dirs(
-            config_base.join("browser"),
-            data_base.join("browser"),
-            cache_base.join("browser"),
+            config_base.join("vim-browser"),
+            data_base.join("vim-browser"),
+            cache_base.join("vim-browser"),
         );
         if let Some(dir) = downloads_dir {
             paths.downloads_dir = dir;

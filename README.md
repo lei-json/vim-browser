@@ -19,7 +19,7 @@ cargo build --release --workspace
 ./target/release/vim-browser
 ```
 
-Copy [examples/init.lua](examples/init.lua) to `~/.config/browser/init.lua` to customize options, keybinds, commands, and autocmds.
+On first launch, `vim-browser` creates `~/.config/vim-browser/init.lua` (mode `0600`) from the commented starter template in [examples/init.lua](examples/init.lua) without overwriting an existing file. Edit it to customize options, keybinds, commands, and autocmds, then run `:source` or `:reload-config`.
 
 ## Tests
 
@@ -38,7 +38,7 @@ Packaging files live under [packaging/](packaging/):
 - `packaging/aur/vim-browser/PKGBUILD` and `packaging/aur/vim-browser/.SRCINFO` for tagged `vim-browser` releases
 - `packaging/io.github.lei_json.vim_browser.desktop` and `packaging/io.github.lei_json.vim_browser.svg`
 
-On startup, `vim-browser` checks its executable directory, then `/usr/lib/vim-browser/libbrowser_adblock.so`, and falls back to `$XDG_DATA_HOME/browser/extensions/libbrowser_adblock.so`.
+On startup, `vim-browser` checks its executable directory, then `/usr/lib/vim-browser/libbrowser_adblock.so`, and falls back to `$XDG_DATA_HOME/vim-browser/extensions/libbrowser_adblock.so`.
 
 ## License
 

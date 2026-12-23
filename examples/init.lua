@@ -1,13 +1,15 @@
--- Starter configuration for browser (~/.config/browser/init.lua)
+-- Starter configuration for vim-browser (~/.config/vim-browser/init.lua)
 -- Firefox Linux and Vim default keybinds (incl. j/k/d/u/gg/G, H/L, gt/gT,
--- t/x/X, r/R, n/N, f/F, yy/yf/yl, p/P, <Space> for which-key) are already
--- loaded before this file runs.
+-- t/x/X, r/R, n/N, f/F, yy/yf/yl, p/P) load before this file runs.
+-- Edit this file and run :source or :reload-config to hot-reload without restarting.
+-- Extra Lua modules load from ~/.config/vim-browser/lua/.
 
-b.opt.home_url = "https://duckduckgo.com"
-b.opt.leader = " "
-b.opt.autoplay = false
+-- b.opt.home_url = "https://duckduckgo.com"
+-- b.opt.leader = " "
+-- b.opt.autoplay = false
 -- b.opt.block_enabled = true
 -- b.opt.restore_session = true
+-- b.opt.firefox_defaults = false  -- disable built-in Firefox defaults and define only your own
 
 -- External CLI password manager integration (never touches ~/.mozilla/firefox/).
 -- Supported providers: "auto", "rbw", "bw", "pass", "keepassxc", "secret-tool", "custom".
@@ -22,7 +24,7 @@ b.opt.autoplay = false
 
 -- Optional convenience actions (unbound by default; map to any keys you like).
 -- Note: <C-b>/<C-S-o>/<C-S-b> toggle bookmarks, <C-h> toggles history, and
--- <C-j> toggles downloads (all in the searchable left tree-sitter sidebar).
+-- <C-j> toggles downloads (all in the searchable left sidebar).
 -- Binding <Leader>... chords switches <Space> into which-key prefix mode.
 -- b.keymap.set("n", "<Leader>eb", "toggle_bookmarks_sidebar", { desc = "Toggle bookmarks sidebar" })
 -- b.keymap.set("n", "<Leader>eh", "toggle_history_sidebar", { desc = "Toggle history sidebar" })
@@ -34,31 +36,31 @@ b.opt.autoplay = false
 -- b.keymap.set("n", "<Leader>g", "pw_generate", { desc = "Generate secure password" })
 
 -- Remove the default Ctrl+Q quit shortcut.
-b.keymap.del("ni", "<C-q>")
+-- b.keymap.del("ni", "<C-q>")
 
 -- Remap Ctrl+K to focus the address bar instead of search.
-b.keymap.set("ni", "<C-k>", "focus_address_bar", { desc = "Focus address bar" })
+-- b.keymap.set("ni", "<C-k>", "focus_address_bar", { desc = "Focus address bar" })
 
 -- Switch new tabs to the "work" container with <leader>w.
-b.keymap.set("n", "<Leader>w", function()
-    b.container.switch("work")
-end, { desc = "Switch to work container" })
+-- b.keymap.set("n", "<Leader>w", function()
+--     b.container.switch("work")
+-- end, { desc = "Switch to work container" })
 
 -- Note: use b.tab.focus(n), not b.tab.goto(n), because goto is reserved in LuaJIT 2.1.
-b.keymap.set("n", "<Leader>1", function()
-    b.tab.focus(1)
-end, { desc = "Focus tab 1" })
+-- b.keymap.set("n", "<Leader>1", function()
+--     b.tab.focus(1)
+-- end, { desc = "Focus tab 1" })
 
 -- Custom :work command opening a tab in the work container.
-b.cmd.create("work", function(ctx)
-    local url = ctx.raw ~= "" and ctx.raw or "https://example.com"
-    b.tab.new(url, { container = "work" })
-end, { desc = "Open URL in work container" })
+-- b.cmd.create("work", function(ctx)
+--     local url = ctx.raw ~= "" and ctx.raw or "https://example.com"
+--     b.tab.new(url, { container = "work" })
+-- end, { desc = "Open URL in work container" })
 
 -- Disable JavaScript on a single domain when pages finish loading.
-b.autocmd.on("page_load", {
-    pattern = "*example.com*",
-    callback = function(ctx)
-        b.tab.set_js(false, ctx.tab_id)
-    end,
-})
+-- b.autocmd.on("page_load", {
+--     pattern = "*example.com*",
+--     callback = function(ctx)
+--         b.tab.set_js(false, ctx.tab_id)
+--     end,
+-- })
