@@ -980,6 +980,11 @@ pub fn open_window(
     window.present();
 }
 
+fn configure_network_session(session: &NetworkSession) {
+    session.set_itp_enabled(true);
+    session.set_tls_errors_policy(webkit6::TLSErrorsPolicy::Fail);
+}
+
 fn session_for(
     st: &mut BrowserState,
     container: &ContainerId,
@@ -990,6 +995,7 @@ fn session_for(
             return (existing.clone(), false);
         }
         let session = NetworkSession::new_ephemeral();
+        configure_network_session(&session);
         st.ephemeral_session = Some(session.clone());
         return (session, true);
     }
@@ -1002,6 +1008,7 @@ fn session_for(
     let data = dirs.data_dir.to_string_lossy().into_owned();
     let cache = dirs.cache_dir.to_string_lossy().into_owned();
     let session = NetworkSession::new(Some(&data), Some(&cache));
+    configure_network_session(&session);
     st.sessions.insert(container.clone(), session.clone());
     (session, true)
 }
@@ -2588,21 +2595,28 @@ fn handle_hint_filter_result(
             }
             Ok(s) if s.starts_with("new_tab:") => {
                 let url = s.strip_prefix("new_tab:").unwrap_or_default().to_string();
-                let tab_meta = st
-                    .tabs
-                    .iter()
-                    .find(|t| t.id == tab_id)
-                    .map(|t| (t.container.clone(), t.private));
-                reset_hint_state(&mut st);
-                set_mode(&mut st, Mode::Normal);
-                set_status(&st, "Ready");
-                (
-                    tab_meta.map(|(container, private)| (url, container, private)),
-                    None,
-                    None,
-                    None,
-                    false,
-                )
+                if !is_http_or_https(&url) {
+                    reset_hint_state(&mut st);
+                    set_mode(&mut st, Mode::Normal);
+                    set_status(&st, "Blocked non-http(s) hint URL");
+                    (None, None, active_wv.clone(), active_wv, false)
+                } else {
+                    let tab_meta = st
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .map(|t| (t.container.clone(), t.private));
+                    reset_hint_state(&mut st);
+                    set_mode(&mut st, Mode::Normal);
+                    set_status(&st, "Ready");
+                    (
+                        tab_meta.map(|(container, private)| (url, container, private)),
+                        None,
+                        None,
+                        None,
+                        false,
+                    )
+                }
             }
             Ok("miss") => {
                 reset_hint_state(&mut st);
@@ -3006,6 +3020,13 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         set_status(&state.borrow(), "Password lookup requires an http(s) page");
         return;
     };
+    if matches!(mode, PasswordMode::Fill | PasswordMode::User) && !is_secure_for_autofill(&url) {
+        set_status(
+            &state.borrow(),
+            "Refusing password autofill on non-HTTPS page (use :pw copy if needed)",
+        );
+        return;
+    }
 
     let opts = runtime.options();
     let Some(provider) = passwords::resolve_provider(&opts.password_provider) else {
@@ -3060,12 +3081,20 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                     return glib::ControlFlow::Break;
                 };
                 let tab = st.tabs.iter().find(|t| t.id == tab_id);
-                let cached_host = tab.and_then(|t| host_from_url(&t.url));
-                let live_host = tab
+                let cached_url = tab.map(|t| t.url.as_str()).unwrap_or("");
+                let live_url = tab
                     .and_then(|t| t.web_view.uri())
-                    .and_then(|u| host_from_url(&u));
-                let matches = cached_host.as_deref() == Some(host.as_str())
+                    .map(|u| u.to_string());
+                let cached_host = host_from_url(cached_url);
+                let live_host = live_url.as_deref().and_then(host_from_url);
+                let host_matches = cached_host.as_deref() == Some(host.as_str())
                     && (live_host.is_none() || live_host.as_deref() == Some(host.as_str()));
+                let secure_ok = !matches!(mode, PasswordMode::Fill | PasswordMode::User)
+                    || (is_secure_for_autofill(cached_url)
+                        && live_url
+                            .as_deref()
+                            .is_none_or(is_secure_for_autofill));
+                let matches = host_matches && secure_ok;
                 tab.map(|t| {
                     let js_on = WebViewExt::settings(&t.web_view)
                         .map(|s| s.enables_javascript())
@@ -3551,9 +3580,52 @@ fn load_sidebar_data(
     }
 }
 
+fn is_http_or_https(url: &str) -> bool {
+    let trimmed = url.trim();
+    let bytes = trimmed.as_bytes();
+    bytes
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+        || bytes
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+}
+
+fn is_secure_for_autofill(url: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    {
+        return true;
+    }
+    matches!(
+        host_from_url(trimmed).as_deref(),
+        Some("localhost" | "127.0.0.1" | "::1")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enforces_http_scheme_for_hints_and_https_for_autofill() {
+        assert!(is_http_or_https("https://example.com/"));
+        assert!(is_http_or_https("HTTP://example.com/"));
+        assert!(!is_http_or_https("javascript:alert(1)"));
+        assert!(!is_http_or_https("file:///etc/passwd"));
+        assert!(!is_http_or_https("data:text/html,<script>"));
+        assert!(!is_http_or_https("about:blank"));
+
+        assert!(is_secure_for_autofill("https://example.com/login"));
+        assert!(is_secure_for_autofill("http://localhost:8080/login"));
+        assert!(is_secure_for_autofill("http://127.0.0.1:3000/"));
+        assert!(!is_secure_for_autofill("http://example.com/login"));
+        assert!(!is_secure_for_autofill("javascript:alert(1)"));
+        assert!(!is_secure_for_autofill("file:///tmp/login.html"));
+    }
 
     #[test]
     fn formats_tab_labels_and_status_buffer_like_neovim() {
