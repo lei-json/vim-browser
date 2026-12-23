@@ -385,6 +385,7 @@ pub fn mode_css_class(mode: Mode) -> &'static str {
 pub fn install() {
     if let Some(settings) = Settings::default() {
         settings.set_gtk_application_prefer_dark_theme(true);
+        settings.set_gtk_error_bell(false);
     }
     if let Some(display) = Display::default() {
         let provider = CssProvider::new();
