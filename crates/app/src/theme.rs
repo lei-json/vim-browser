@@ -323,6 +323,31 @@ listbox.sidebar-list row.sidebar-leaf:selected {
 listbox.sidebar-list row.sidebar-static {
   background-color: #050505;
 }
+
+.which-key {
+  background-color: #050505;
+  border-top: 1px solid #1f1f1f;
+  padding: 0;
+}
+
+.which-key-header {
+  background-color: #0a0a0a;
+  border-bottom: 1px solid #1f1f1f;
+  padding: 5px 12px;
+}
+
+.which-key-hint {
+  color: #545454;
+}
+
+.which-key-grid {
+  background-color: #050505;
+  padding: 8px 12px 10px 12px;
+}
+
+.which-key-item {
+  padding: 1px 0;
+}
 "#;
 
 pub const MODE_CLASSES: &[&str] = &[

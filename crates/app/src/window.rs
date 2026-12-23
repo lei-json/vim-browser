@@ -6,9 +6,9 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use browser_core::{
-    BindingInfo, BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
-    HostEffect, Key, KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem,
-    PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
+    BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore, HostEffect, Key,
+    KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
+    PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
     resolve_input, sanitize_navigation_url, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
@@ -36,6 +36,7 @@ use crate::picker::{Picker, PickerTarget};
 use crate::reader;
 use crate::sidebar::{PasswordSidebarMeta, Sidebar, SidebarData, SidebarEntry};
 use crate::theme;
+use crate::which_key::WhichKey;
 
 const ZOOM_STEP: f64 = 0.1;
 const MIN_ZOOM: f64 = 0.25;
@@ -132,6 +133,7 @@ struct BrowserState {
     window_id: i64,
     picker: Rc<Picker>,
     sidebar: Rc<Sidebar>,
+    which_key: Rc<WhichKey>,
     mode_label: Label,
     container_label: Label,
     tab_strip: GtkBox,
@@ -300,10 +302,12 @@ pub fn open_window(
     bottom_bar.append(&command_bar);
 
     let picker = Picker::new();
+    let which_key = WhichKey::new();
 
     root.append(&top_bar);
     root.append(&content_row);
     root.append(&picker.container);
+    root.append(&which_key.container);
     root.append(&bottom_bar);
     window.set_child(Some(&root));
 
@@ -321,6 +325,7 @@ pub fn open_window(
         window_id,
         picker: Rc::clone(&picker),
         sidebar: Rc::clone(&sidebar),
+        which_key: Rc::clone(&which_key),
         mode_label,
         container_label,
         tab_strip,
@@ -747,14 +752,16 @@ pub fn open_window(
             }
 
             if mode == Mode::Normal && chord.mods.is_empty() && chord.key == Key::Escape {
-                let (dirty, sidebar_focused) = {
+                let (dirty, wk_manual_open, sidebar_focused) = {
                     let st = state.borrow();
+                    let wk_manual_open =
+                        st.which_key.is_visible() && !st.which_key.is_auto_pending();
                     let sidebar_focused = st.sidebar.is_visible()
                         && gtk4::prelude::GtkWindowExt::focus(&st.window).is_some_and(|w| {
                             w == st.sidebar.container.clone().upcast::<gtk4::Widget>()
                                 || w.is_ancestor(&st.sidebar.container)
                         });
-                    (st.hints_dirty, sidebar_focused)
+                    (st.hints_dirty, wk_manual_open, sidebar_focused)
                 };
                 if dirty {
                     let wv = cancel_hints_if_active(&state);
@@ -762,6 +769,11 @@ pub fn open_window(
                     if let Some(wv) = wv {
                         wv.grab_focus();
                     }
+                    return Propagation::Stop;
+                }
+                if wk_manual_open {
+                    let wk = Rc::clone(&state.borrow().which_key);
+                    wk.close();
                     return Propagation::Stop;
                 }
                 if sidebar_focused {
@@ -793,14 +805,44 @@ pub fn open_window(
             let (result, effects) = rt.handle_key(mode, chord);
             match result {
                 KeyHandleResult::Unmatched => {
+                    let wk = Rc::clone(&state.borrow().which_key);
+                    if wk.is_auto_pending() {
+                        wk.close();
+                    }
                     if block_typing {
                         Propagation::Stop
                     } else {
                         Propagation::Proceed
                     }
                 }
-                KeyHandleResult::Pending | KeyHandleResult::Consumed => Propagation::Stop,
+                KeyHandleResult::Pending => {
+                    let km = rt.keymap();
+                    let pending = km.pending();
+                    if !pending.is_empty() {
+                        let bindings = km.list_matching_prefix(mode, pending);
+                        let (wk, picker) = {
+                            let st = state.borrow();
+                            (Rc::clone(&st.which_key), Rc::clone(&st.picker))
+                        };
+                        if picker.is_visible() {
+                            picker.close();
+                        }
+                        wk.show(mode, pending, &bindings, true);
+                    }
+                    Propagation::Stop
+                }
+                KeyHandleResult::Consumed => {
+                    let wk = Rc::clone(&state.borrow().which_key);
+                    if wk.is_auto_pending() {
+                        wk.close();
+                    }
+                    Propagation::Stop
+                }
                 KeyHandleResult::Matched => {
+                    let wk = Rc::clone(&state.borrow().which_key);
+                    if wk.is_auto_pending() {
+                        wk.close();
+                    }
                     drain_effects(&state, effects);
                     Propagation::Stop
                 }
@@ -1951,11 +1993,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::PermissionCommand(action) => handle_permission_command(state, action),
-            HostEffect::ShowKeymapList(bindings) => {
-                let win = state.borrow().window.clone();
-                let text = format_keymaps(&bindings);
-                show_text_window(&win, "Keymaps", &text);
-            }
+            HostEffect::ToggleWhichKey | HostEffect::ShowKeymapList(_) => toggle_which_key(state),
         }
     }
 }
@@ -3235,19 +3273,28 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
     }
 }
 
-fn format_keymaps(bindings: &[BindingInfo]) -> String {
-    let mut lines = Vec::with_capacity(bindings.len());
-    for b in bindings {
-        let desc = b.desc.as_deref().unwrap_or("");
-        lines.push(format!(
-            "{:<12} {:<20} {:<24} {}",
-            b.mode.name(),
-            b.lhs,
-            b.action,
-            desc
-        ));
+fn toggle_which_key(state: &Rc<RefCell<BrowserState>>) {
+    let (closing, wk, picker, rt, mode) = {
+        let st = state.borrow();
+        let closing = st.which_key.is_visible() && !st.which_key.is_auto_pending();
+        (
+            closing,
+            Rc::clone(&st.which_key),
+            Rc::clone(&st.picker),
+            Rc::clone(&st.runtime),
+            st.mode,
+        )
+    };
+    if closing {
+        wk.close();
+        return;
     }
-    lines.join("\n")
+    if picker.is_visible() {
+        picker.close();
+    }
+    let km = rt.keymap();
+    let bindings = km.list(mode);
+    wk.show(mode, &[], &bindings, false);
 }
 
 fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {

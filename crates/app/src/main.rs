@@ -8,6 +8,7 @@ mod picker;
 mod reader;
 mod sidebar;
 mod theme;
+mod which_key;
 mod window;
 
 use std::cell::{Cell, RefCell};
