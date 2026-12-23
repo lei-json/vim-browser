@@ -2,6 +2,17 @@
 
 All notable changes to `vim-browser` are documented in this file.
 
+## [0.1.2] - 2026-12-23
+
+### Changed
+
+- Renamed XDG config, data, and cache directories from `browser` to `vim-browser` (`~/.config/vim-browser`, `~/.local/share/vim-browser`, `~/.cache/vim-browser`).
+- Made `examples/init.lua` a fully commented starter template so defaults stay intact out of the box.
+
+### Added
+
+- Automatically seed `$XDG_CONFIG_HOME/vim-browser/init.lua` (mode `0600`, `create_new(true)`) on first launch without ever overwriting an existing file or symlink.
+
 ## [0.1.1] - 2026-12-23
 
 ### Added

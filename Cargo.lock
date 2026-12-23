@@ -73,7 +73,7 @@ dependencies = [
 
 [[package]]
 name = "browser-adblock"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adblock",
  "glib",
@@ -84,7 +84,7 @@ dependencies = [
 
 [[package]]
 name = "browser-app"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "adblock",
  "browser-core",
@@ -95,7 +95,7 @@ dependencies = [
 
 [[package]]
 name = "browser-core"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "mlua",
  "rusqlite",
