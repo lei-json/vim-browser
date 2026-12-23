@@ -63,6 +63,7 @@ pub enum PasswordMode {
     User,
     Copy,
     Generate(Option<usize>),
+    List,
 }
 
 struct UrandomRng {

@@ -272,6 +272,11 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                     Ok(ParsedCommand::Password(PasswordMode::Copy))
                 }
                 [sub]
+                    if sub.eq_ignore_ascii_case("list") || sub.eq_ignore_ascii_case("status") =>
+                {
+                    Ok(ParsedCommand::Password(PasswordMode::List))
+                }
+                [sub]
                     if sub.eq_ignore_ascii_case("gen") || sub.eq_ignore_ascii_case("generate") =>
                 {
                     Ok(ParsedCommand::Password(PasswordMode::Generate(None)))
@@ -454,6 +459,14 @@ mod tests {
         assert_eq!(
             parse_command(":pw generate 24").unwrap(),
             ParsedCommand::Password(PasswordMode::Generate(Some(24)))
+        );
+        assert_eq!(
+            parse_command(":pw list").unwrap(),
+            ParsedCommand::Password(PasswordMode::List)
+        );
+        assert_eq!(
+            parse_command(":pw status").unwrap(),
+            ParsedCommand::Password(PasswordMode::List)
         );
         assert_eq!(
             parse_command(":work docs \"rust book\"").unwrap(),
