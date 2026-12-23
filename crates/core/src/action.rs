@@ -39,6 +39,14 @@ impl fmt::Display for SidebarKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HintMode {
+    Click,
+    NewTab,
+    YankText,
+    YankLink,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum LibraryKind {
     Bookmarks,
     History,
@@ -96,7 +104,7 @@ pub enum Action {
     OpenLibrary(LibraryKind),
     OpenPicker(PickerSource),
     ToggleShield(ShieldArg),
-    StartHints { new_tab: bool },
+    StartHints(HintMode),
     ClearSession,
     OpenDownloads,
     ClearHistoryPrompt,
@@ -177,8 +185,10 @@ impl Action {
             Action::ToggleShield(ShieldArg::On) => "shield_on".to_string(),
             Action::ToggleShield(ShieldArg::Off) => "shield_off".to_string(),
             Action::ToggleShield(ShieldArg::Toggle) => "toggle_shield".to_string(),
-            Action::StartHints { new_tab: false } => "start_hints".to_string(),
-            Action::StartHints { new_tab: true } => "hints_new_tab".to_string(),
+            Action::StartHints(HintMode::Click) => "start_hints".to_string(),
+            Action::StartHints(HintMode::NewTab) => "hints_new_tab".to_string(),
+            Action::StartHints(HintMode::YankText) => "yank_hint".to_string(),
+            Action::StartHints(HintMode::YankLink) => "yank_link_hint".to_string(),
             Action::ClearSession => "clear_session".to_string(),
             Action::OpenDownloads => "open_downloads".to_string(),
             Action::ClearHistoryPrompt => "clear_history_prompt".to_string(),
@@ -258,7 +268,7 @@ impl Action {
             Action::OpenLibrary(kind) => HostEffect::OpenLibrary(*kind),
             Action::OpenPicker(source) => HostEffect::OpenPicker(*source),
             Action::ToggleShield(arg) => HostEffect::ToggleShield(*arg),
-            Action::StartHints { new_tab } => HostEffect::StartHints { new_tab: *new_tab },
+            Action::StartHints(mode) => HostEffect::StartHints(*mode),
             Action::ClearSession => HostEffect::ClearSession,
             Action::OpenDownloads => HostEffect::OpenDownloads,
             Action::ClearHistoryPrompt => HostEffect::ClearHistoryPrompt,
@@ -329,8 +339,12 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "open_history_library" => Some(Action::OpenLibrary(LibraryKind::History)),
         "open_picker" | "picker" => Some(Action::OpenPicker(PickerSource::All)),
         "toggle_shield" | "shield" => Some(Action::ToggleShield(ShieldArg::Toggle)),
-        "hints" | "start_hints" => Some(Action::StartHints { new_tab: false }),
-        "hints_new_tab" => Some(Action::StartHints { new_tab: true }),
+        "hints" | "start_hints" => Some(Action::StartHints(HintMode::Click)),
+        "hints_new_tab" => Some(Action::StartHints(HintMode::NewTab)),
+        "yank_hint" | "yank_text_hint" | "hints_yank" => {
+            Some(Action::StartHints(HintMode::YankText))
+        }
+        "yank_link_hint" | "hints_yank_link" => Some(Action::StartHints(HintMode::YankLink)),
         "clear_session" => Some(Action::ClearSession),
         "open_downloads" | "downloads" => Some(Action::OpenDownloads),
         "clear_history_prompt" | "clear_history" => Some(Action::ClearHistoryPrompt),
@@ -425,7 +439,7 @@ pub enum HostEffect {
     OpenLibrary(LibraryKind),
     OpenPicker(PickerSource),
     ToggleShield(ShieldArg),
-    StartHints { new_tab: bool },
+    StartHints(HintMode),
     ClearSession,
     OpenDownloads,
     ClearHistoryPrompt,
@@ -494,11 +508,27 @@ mod tests {
         );
         assert_eq!(
             parse_action_name("hints"),
-            Some(Action::StartHints { new_tab: false })
+            Some(Action::StartHints(HintMode::Click))
         );
         assert_eq!(
             parse_action_name("hints_new_tab"),
-            Some(Action::StartHints { new_tab: true })
+            Some(Action::StartHints(HintMode::NewTab))
+        );
+        assert_eq!(
+            parse_action_name("yank_hint"),
+            Some(Action::StartHints(HintMode::YankText))
+        );
+        assert_eq!(
+            parse_action_name("yank_link_hint"),
+            Some(Action::StartHints(HintMode::YankLink))
+        );
+        assert_eq!(
+            Action::StartHints(HintMode::YankText).to_host_effect(),
+            Some(HostEffect::StartHints(HintMode::YankText))
+        );
+        assert_eq!(
+            Action::StartHints(HintMode::YankLink).label(),
+            "yank_link_hint"
         );
         assert_eq!(
             parse_action_name("mode_hint"),

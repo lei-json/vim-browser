@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::action::{PermAction, ShieldArg, SidebarKind};
+use crate::action::{HintMode, PermAction, ShieldArg, SidebarKind};
 use crate::config::ContainerId;
 use crate::mode::Mode;
 use crate::passwords::PasswordMode;
@@ -47,6 +47,7 @@ pub enum ParsedCommand {
     SessionClear,
     Downloads,
     Sidebar(SidebarKind),
+    Hint(HintMode),
     Perm(PermAction),
     Bookmark(Option<String>),
     Source,
@@ -205,6 +206,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             }
         }
         "session-clear" => Ok(ParsedCommand::SessionClear),
+        "yank-hint" | "yh" => Ok(ParsedCommand::Hint(HintMode::YankText)),
+        "yank-link" | "yl" => Ok(ParsedCommand::Hint(HintMode::YankLink)),
         "downloads" => Ok(ParsedCommand::Downloads),
         "sidebar" => match rest.to_ascii_lowercase().as_str() {
             "bookmarks" | "bookmark" | "b" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
@@ -429,6 +432,22 @@ mod tests {
         assert_eq!(
             parse_command(":sidebar passwords").unwrap(),
             ParsedCommand::Sidebar(SidebarKind::Passwords)
+        );
+        assert_eq!(
+            parse_command(":yank-hint").unwrap(),
+            ParsedCommand::Hint(HintMode::YankText)
+        );
+        assert_eq!(
+            parse_command(":yh").unwrap(),
+            ParsedCommand::Hint(HintMode::YankText)
+        );
+        assert_eq!(
+            parse_command(":yank-link").unwrap(),
+            ParsedCommand::Hint(HintMode::YankLink)
+        );
+        assert_eq!(
+            parse_command(":yl").unwrap(),
+            ParsedCommand::Hint(HintMode::YankLink)
         );
         assert_eq!(
             parse_command(":perm").unwrap(),

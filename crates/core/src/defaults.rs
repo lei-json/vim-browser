@@ -1,4 +1,4 @@
-use crate::action::Action;
+use crate::action::{Action, HintMode};
 use crate::fuzzy::PickerSource;
 use crate::key::parse_key_seq;
 use crate::keymap::Keymap;
@@ -144,13 +144,13 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(
         normal,
         "f",
-        Action::StartHints { new_tab: false },
+        Action::StartHints(HintMode::Click),
         "Follow link hint",
     );
     bind(
         normal,
         "F",
-        Action::StartHints { new_tab: true },
+        Action::StartHints(HintMode::NewTab),
         "Open link hint in new tab",
     );
 }
@@ -200,11 +200,11 @@ mod tests {
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "f"),
-            KeyMatch::Matched(Action::StartHints { new_tab: false })
+            KeyMatch::Matched(Action::StartHints(HintMode::Click))
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "F"),
-            KeyMatch::Matched(Action::StartHints { new_tab: true })
+            KeyMatch::Matched(Action::StartHints(HintMode::NewTab))
         );
         assert_eq!(resolve(&mut km, Mode::Insert, "f"), KeyMatch::Unmatched);
         assert_eq!(resolve(&mut km, Mode::Insert, "F"), KeyMatch::Unmatched);
