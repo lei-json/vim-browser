@@ -1,3 +1,5 @@
+use browser_core::HintMode;
+
 pub const CLEAR_HINTS_JS: &str = r#"(function() {
   try {
     var roots = document.querySelectorAll('[id="__browser_hints_root"]');
@@ -8,10 +10,34 @@ pub const CLEAR_HINTS_JS: &str = r#"(function() {
 })();"#;
 
 /// Builds JS that renders prefix-free home-row hint badges over visible
-/// clickable elements in the viewport and returns `"ok:<count>"`, `"empty"`,
-/// or `"err:<message>"`.
-pub fn show_hints_js(new_tab: bool) -> String {
-    let new_tab_lit = if new_tab { "true" } else { "false" };
+/// target elements in the viewport for `mode` and returns `"ok:<count>"`,
+/// `"empty"`, or `"err:<message>"`.
+pub fn show_hints_js(mode: HintMode) -> String {
+    let mode_name = match mode {
+        HintMode::Click => "click",
+        HintMode::NewTab => "new_tab",
+        HintMode::YankText => "yank_text",
+        HintMode::YankLink => "yank_link",
+    };
+    let selector = match mode {
+        HintMode::Click | HintMode::NewTab => {
+            r#"a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [onclick], [contenteditable="true"]"#
+        }
+        HintMode::YankLink => r#"a[href], [role="link"][href]"#,
+        HintMode::YankText => {
+            r#"pre, code, p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, figcaption, dt, dd, a[href], button, [role="button"]"#
+        }
+    };
+    let (badge_bg, badge_fg, badge_radius) = match mode {
+        HintMode::Click | HintMode::NewTab => ("#ffd43b", "#111", "2px"),
+        HintMode::YankText => ("#67d9f0", "#000", "0"),
+        HintMode::YankLink => ("#a6e32d", "#000", "0"),
+    };
+    let mode_lit = js_string_literal(mode_name);
+    let selector_lit = js_string_literal(selector);
+    let bg_lit = js_string_literal(badge_bg);
+    let fg_lit = js_string_literal(badge_fg);
+    let radius_lit = js_string_literal(badge_radius);
     format!(
         r##"(function() {{
   try {{
@@ -22,15 +48,44 @@ pub fn show_hints_js(new_tab: bool) -> String {
   var mount = document.documentElement || document.body;
   if (!mount) return "empty";
 
-  var selector = 'a[href], button, input:not([type="hidden"]), select, textarea, summary, [role="button"], [role="link"], [onclick], [contenteditable="true"]';
+  var mode = {mode_lit};
+  var selector = {selector_lit};
   var nodes = document.querySelectorAll(selector);
   var visible = [];
   var vw = window.innerWidth || document.documentElement.clientWidth || 0;
   var vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
+  function readHref(el) {{
+    if (typeof el.href === "string") return el.href;
+    if (el.href && typeof el.href.baseVal === "string") return el.href.baseVal;
+    return "";
+  }}
+
+  function readText(el) {{
+    var raw = "";
+    try {{
+      raw = typeof el.innerText === "string" ? el.innerText : (el.textContent || "");
+    }} catch (_) {{
+      raw = el.textContent || "";
+    }}
+    return raw.trim();
+  }}
+
   for (var i = 0; i < nodes.length; i++) {{
     var el = nodes[i];
-    if (el.disabled) continue;
+    if ((mode === "click" || mode === "new_tab") && el.disabled) continue;
+    if (el.closest && el.closest("#__browser_hints_root")) continue;
+    if (mode === "yank_link" && !readHref(el)) continue;
+    var text = "";
+    if (mode === "yank_text") {{
+      if ((el.tagName || "").toUpperCase() === "CODE" && el.closest && el.closest("pre")) continue;
+      text = readText(el);
+      if (!text) continue;
+      var parent = el.parentElement;
+      if (parent && parent.matches && parent.matches("p, li, blockquote, h1, h2, h3, h4, h5, h6, td, th, dd, dt, figcaption")) {{
+        if (readText(parent) === text) continue;
+      }}
+    }}
     var rect = el.getBoundingClientRect();
     if (rect.width <= 0 || rect.height <= 0) continue;
     if (rect.bottom <= 0 || rect.right <= 0 || rect.top >= vh || rect.left >= vw) continue;
@@ -82,19 +137,19 @@ pub fn show_hints_js(new_tab: bool) -> String {
     badge.style.top = Math.max(0, Math.round(entry.rect.top)) + "px";
     badge.style.zIndex = "2147483647";
     badge.style.pointerEvents = "none";
-    badge.style.background = "#ffd43b";
-    badge.style.color = "#111";
+    badge.style.background = {bg_lit};
+    badge.style.color = {fg_lit};
     badge.style.font = "bold 11px/1.2 monospace";
     badge.style.padding = "1px 4px";
     badge.style.border = "1px solid #111";
-    badge.style.borderRadius = "2px";
+    badge.style.borderRadius = {radius_lit};
     badge.textContent = label.toUpperCase();
     root.appendChild(badge);
     items.push({{ label: label, el: entry.el, badge: badge }});
   }}
 
   mount.appendChild(root);
-  window.__browser_hints = {{ items: items, newTab: {new_tab_lit} }};
+  window.__browser_hints = {{ items: items, mode: mode }};
   return "ok:" + items.length;
   }} catch (err) {{
     try {{
@@ -112,7 +167,7 @@ pub fn show_hints_js(new_tab: bool) -> String {
 /// element on an exact unique match.
 ///
 /// Returns `"miss"`, `"pending"`, `"click"`, `"input"`, `"new_tab:<url>"`,
-/// or `"err:<message>"`.
+/// `"yank:<text>"`, or `"err:<message>"`.
 pub fn filter_hints_js(prefix: &str) -> String {
     let prefix_lit = js_string_literal(prefix);
     format!(
@@ -154,7 +209,7 @@ pub fn filter_hints_js(prefix: &str) -> String {
 
   if (matches.length === 1 && matches[0].label === prefix) {{
     var target = matches[0].el;
-    var newTab = state.newTab;
+    var mode = state.mode || "click";
     var rootsDone = document.querySelectorAll('[id="__browser_hints_root"]');
     for (var d = 0; d < rootsDone.length; d++) rootsDone[d].remove();
     delete window.__browser_hints;
@@ -165,12 +220,25 @@ pub fn filter_hints_js(prefix: &str) -> String {
     }} else if (target.href && typeof target.href.baseVal === "string") {{
       href = target.href.baseVal;
     }}
-    if (newTab && href) {{
+    if (mode === "yank_link") {{
+      return href ? ("yank:" + href) : "miss";
+    }}
+    if (mode === "yank_text") {{
+      var raw = "";
+      try {{
+        raw = typeof target.innerText === "string" ? target.innerText : (target.textContent || "");
+      }} catch (_) {{
+        raw = target.textContent || "";
+      }}
+      var text = raw.trim();
+      return text ? ("yank:" + text) : "miss";
+    }}
+    if (mode === "new_tab" && href) {{
       return "new_tab:" + href;
     }}
     var tag = (target.tagName || "").toLowerCase();
     var isEditable = tag === "input" || tag === "textarea" || tag === "select" || target.isContentEditable;
-    if (!newTab && isEditable) {{
+    if (mode === "click" && isEditable) {{
       try {{
         target.focus();
       }} catch (_) {{}}
@@ -195,7 +263,7 @@ pub fn filter_hints_js(prefix: &str) -> String {
     }} catch (_) {{}}
     return "err:" + String(err);
   }}
-}})();"#
+}})();"#,
     )
 }
 
@@ -222,4 +290,29 @@ pub(crate) fn js_string_literal(raw: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_distinct_mode_scripts_for_click_and_yank_hints() {
+        let click = show_hints_js(HintMode::Click);
+        assert!(click.contains(r#"var mode = "click""#));
+        assert!(click.contains("#ffd43b"));
+
+        let new_tab = show_hints_js(HintMode::NewTab);
+        assert!(new_tab.contains(r#"var mode = "new_tab""#));
+
+        let yank_text = show_hints_js(HintMode::YankText);
+        assert!(yank_text.contains(r#"var mode = "yank_text""#));
+        assert!(yank_text.contains("#67d9f0"));
+        assert!(yank_text.contains("blockquote"));
+        assert!(yank_text.contains("pre, code, p"));
+
+        let yank_link = show_hints_js(HintMode::YankLink);
+        assert!(yank_link.contains(r#"var mode = "yank_link""#));
+        assert!(yank_link.contains("#a6e32d"));
+    }
 }

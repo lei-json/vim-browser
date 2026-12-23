@@ -6,9 +6,9 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::Duration;
 
 use browser_core::{
-    BindingInfo, BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HistoryStore, HostEffect, Key,
-    KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
-    PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
+    BindingInfo, BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
+    HostEffect, Key, KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem,
+    PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
     resolve_input, sanitize_navigation_url, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
@@ -156,6 +156,7 @@ struct BrowserState {
     find_query: String,
     find_links_only: bool,
     hint_input: String,
+    hint_mode: HintMode,
     hint_gen: u64,
     hints_dirty: bool,
     hints_show_ready: bool,
@@ -344,6 +345,7 @@ pub fn open_window(
         find_query: String::new(),
         find_links_only: false,
         hint_input: String::new(),
+        hint_mode: HintMode::Click,
         hint_gen: 0,
         hints_dirty: false,
         hints_show_ready: false,
@@ -720,7 +722,7 @@ pub fn open_window(
                     {
                         let mut st = state.borrow_mut();
                         st.hint_input.pop();
-                        let status = format!("Hint: {}", st.hint_input);
+                        let status = format!("{}{}", hint_status_prefix(st.hint_mode), st.hint_input);
                         set_status(&st, &status);
                     }
                     dispatch_hint_filter(&state);
@@ -735,7 +737,7 @@ pub fn open_window(
                     {
                         let mut st = state.borrow_mut();
                         st.hint_input.push(ch.to_ascii_lowercase());
-                        let status = format!("Hint: {}", st.hint_input);
+                        let status = format!("{}{}", hint_status_prefix(st.hint_mode), st.hint_input);
                         set_status(&st, &status);
                     }
                     dispatch_hint_filter(&state);
@@ -1756,7 +1758,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::OpenPicker(source) => open_picker(state, source),
             HostEffect::ToggleShield(arg) => toggle_shield(state, arg),
-            HostEffect::StartHints { new_tab } => start_hints(state, new_tab),
+            HostEffect::StartHints(mode) => start_hints(state, mode),
             HostEffect::ClearSession => {
                 let history = Rc::clone(&state.borrow().history);
                 match history.clear_session() {
@@ -2288,7 +2290,30 @@ fn dispatch_hint_filter(state: &Rc<RefCell<BrowserState>>) {
     );
 }
 
-fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
+fn hint_status_prefix(mode: HintMode) -> &'static str {
+    match mode {
+        HintMode::Click | HintMode::NewTab => "Hint: ",
+        HintMode::YankText => "Yank: ",
+        HintMode::YankLink => "Yank link: ",
+    }
+}
+
+fn hint_empty_message(mode: HintMode) -> &'static str {
+    match mode {
+        HintMode::Click | HintMode::NewTab => "No clickable elements in view",
+        HintMode::YankText => "No copyable text in view",
+        HintMode::YankLink => "No links in view",
+    }
+}
+
+fn format_yanked_status(text: &str) -> String {
+    let char_count = text.chars().count();
+    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let preview = truncate_chars(&single_line, 48);
+    format!("Yanked {char_count} chars: {preview}")
+}
+
+fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
     let target = {
         let st = state.borrow();
         st.tabs.get(st.active_index).map(|tab| {
@@ -2303,7 +2328,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         return;
     };
     if !js_on {
-        set_status(&state.borrow(), "Link hints require JavaScript on this tab");
+        set_status(&state.borrow(), "Hints require JavaScript on this tab");
         return;
     }
     let effective_url = if !live_uri.is_empty() {
@@ -2312,7 +2337,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         tab_url.as_str()
     };
     if effective_url.is_empty() || effective_url == "about:blank" {
-        set_status(&state.borrow(), "No clickable elements in view");
+        set_status(&state.borrow(), hint_empty_message(mode));
         return;
     }
 
@@ -2320,18 +2345,19 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         let mut st = state.borrow_mut();
         st.find_bar.set_visible(false);
         st.hint_input.clear();
+        st.hint_mode = mode;
         st.hint_gen = st.hint_gen.wrapping_add(1);
         st.hints_dirty = true;
         st.hints_show_ready = false;
         st.hints_in_flight = false;
         set_mode(&mut st, Mode::Hint);
-        set_status(&st, "Hint: ");
+        set_status(&st, hint_status_prefix(mode));
         (Rc::clone(&st.picker), st.hint_gen)
     };
     clear_link_find_if_active(state);
     picker.close();
 
-    let script = hints::show_hints_js(new_tab);
+    let script = hints::show_hints_js(mode);
     let state_ref = Rc::clone(state);
     let wv_cb = wv.clone();
     wv.evaluate_javascript(
@@ -2366,9 +2392,10 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
                             set_status(&st, &format!("Hint failed: {msg}"));
                             (true, false)
                         } else {
+                            let empty_msg = hint_empty_message(st.hint_mode);
                             reset_hint_state(&mut st);
                             set_mode(&mut st, Mode::Normal);
-                            set_status(&st, "No clickable elements in view");
+                            set_status(&st, empty_msg);
                             (true, false)
                         }
                     }
@@ -2403,7 +2430,7 @@ fn handle_hint_filter_result(
     sent_prefix: &str,
     outcome: Result<String, String>,
 ) {
-    let (open_new_tab, clear_wv, focus_wv, flush_pending) = {
+    let (open_new_tab, yank_payload, clear_wv, focus_wv, flush_pending) = {
         let Ok(mut st) = state.try_borrow_mut() else {
             return;
         };
@@ -2417,13 +2444,22 @@ fn handle_hint_filter_result(
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "Ready");
-                (None, None, active_wv, false)
+                (None, None, None, active_wv, false)
             }
             Ok("input") => {
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Insert);
                 set_status(&st, "Insert");
-                (None, None, None, false)
+                (None, None, None, None, false)
+            }
+            Ok(s) if s.starts_with("yank:") => {
+                let text = s.strip_prefix("yank:").unwrap_or_default().to_string();
+                let win = st.window.clone();
+                let status = format_yanked_status(&text);
+                reset_hint_state(&mut st);
+                set_mode(&mut st, Mode::Normal);
+                set_status(&st, &status);
+                (None, Some((win, text)), None, active_wv, false)
             }
             Ok(s) if s.starts_with("new_tab:") => {
                 let url = s.strip_prefix("new_tab:").unwrap_or_default().to_string();
@@ -2439,6 +2475,7 @@ fn handle_hint_filter_result(
                     tab_meta.map(|(container, private)| (url, container, private)),
                     None,
                     None,
+                    None,
                     false,
                 )
             }
@@ -2446,13 +2483,13 @@ fn handle_hint_filter_result(
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "No matching hint");
-                (None, active_wv.clone(), active_wv, false)
+                (None, None, active_wv.clone(), active_wv, false)
             }
             Ok("pending") => {
-                let status = format!("Hint: {}", st.hint_input);
+                let status = format!("{}{}", hint_status_prefix(st.hint_mode), st.hint_input);
                 set_status(&st, &status);
                 let dirty_prefix = st.hint_input != sent_prefix;
-                (None, None, None, dirty_prefix)
+                (None, None, None, None, dirty_prefix)
             }
             Ok(s) if s.starts_with("err:") => {
                 let msg = s.strip_prefix("err:").unwrap_or_default();
@@ -2467,13 +2504,13 @@ fn handle_hint_filter_result(
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, &format!("Hint failed: {msg}"));
-                (None, active_wv.clone(), active_wv, false)
+                (None, None, active_wv.clone(), active_wv, false)
             }
             Ok(_) => {
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, "Hint cancelled");
-                (None, active_wv.clone(), active_wv, false)
+                (None, None, active_wv.clone(), active_wv, false)
             }
             Err(err) => {
                 let url = active_wv
@@ -2487,10 +2524,13 @@ fn handle_hint_filter_result(
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, &format!("Hint failed: {err}"));
-                (None, active_wv.clone(), active_wv, false)
+                (None, None, active_wv.clone(), active_wv, false)
             }
         }
     };
+    if let Some((win, text)) = yank_payload {
+        win.clipboard().set_text(&text);
+    }
     if let Some(wv) = clear_wv {
         clear_hints_on_webview(&wv);
     }

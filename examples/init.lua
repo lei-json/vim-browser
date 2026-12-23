@@ -19,6 +19,8 @@ b.opt.autoplay = false
 -- end, { desc = "Open fuzzy picker" })
 
 -- Optional convenience actions (unbound by default; map to any keys you like).
+-- b.keymap.set("n", "yf", "yank_hint", { desc = "Yank visible text block via hints" })
+-- b.keymap.set("n", "yl", "yank_link_hint", { desc = "Yank link URL via hints" })
 -- b.keymap.set("n", "<Leader>eb", "toggle_bookmarks_sidebar", { desc = "Toggle bookmarks sidebar" })
 -- b.keymap.set("n", "<Leader>eh", "toggle_history_sidebar", { desc = "Toggle history sidebar" })
 -- b.keymap.set("n", "<Leader>ep", "toggle_passwords_sidebar", { desc = "Toggle passwords sidebar" })
