@@ -138,6 +138,7 @@ struct BrowserState {
     which_key: Rc<WhichKey>,
     mode_label: Label,
     container_label: Label,
+    shield_label: Label,
     tab_strip: GtkBox,
     stack: Stack,
     status_label: Label,
@@ -282,6 +283,11 @@ pub fn open_window(
     find_bar.append(&find_count_label);
     find_bar.set_visible(false);
 
+    let shield_label = Label::new(Some("shield off"));
+    shield_label.add_css_class("shield-pill-off");
+    shield_label.set_tooltip_text(Some("Adblock shield is disabled (:shield on)"));
+    shield_label.set_visible(false);
+
     let status_row = GtkBox::new(Orientation::Horizontal, 0);
     status_row.add_css_class("status-row");
     let status_label = Label::new(Some("Ready"));
@@ -298,6 +304,7 @@ pub fn open_window(
 
     status_row.append(&mode_label);
     status_row.append(&container_label);
+    status_row.append(&shield_label);
     status_row.append(&status_label);
     status_row.append(&status_buffer_label);
 
@@ -334,6 +341,7 @@ pub fn open_window(
         which_key: Rc::clone(&which_key),
         mode_label,
         container_label,
+        shield_label,
         tab_strip,
         stack,
         status_label,
@@ -1009,7 +1017,12 @@ fn configure_webview_settings(web_view: &WebView, opts: &browser_core::Options) 
     if let Some(settings) = WebViewExt::settings(web_view) {
         settings.set_enable_javascript(opts.js_enabled);
         settings.set_media_playback_requires_user_gesture(!opts.autoplay);
+        settings.set_enable_webrtc(opts.webrtc_enabled);
+        settings.set_enable_html5_database(false);
+        settings.set_javascript_can_open_windows_automatically(false);
+        settings.set_javascript_can_access_clipboard(false);
         settings.set_enable_write_console_messages_to_stdout(false);
+        settings.set_enable_developer_extras(false);
     }
 }
 
@@ -1148,6 +1161,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 }
                 if is_active_tab(&st, tab_id) {
                     set_status_buffer(&st, &tab_title, &uri);
+                    sync_shield_pill(&st);
                     sync_runtime_tab(&st);
                 }
                 rebuild_tab_strip(&state, &st);
@@ -2270,11 +2284,20 @@ fn sync_all_shields(state: &Rc<RefCell<BrowserState>>) {
                 targets.push((tab.ucm.clone(), enabled));
             }
         }
+        sync_shield_pill(&st);
         (filters, targets)
     };
     for (ucm, enabled) in targets {
         filters.apply_to_ucm(&ucm, enabled);
     }
+}
+
+fn sync_shield_pill(st: &BrowserState) {
+    let enabled = st
+        .tabs
+        .get(st.active_index)
+        .is_none_or(|tab| shield_enabled_for_url(&st.runtime, &st.history, &tab.url));
+    st.shield_label.set_visible(!enabled);
 }
 
 fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
@@ -2797,6 +2820,7 @@ fn sync_active_tab_ui(st: &BrowserState) {
             st.container_label.set_text(tab.container.as_str());
         }
     }
+    sync_shield_pill(st);
     sync_runtime_tab(st);
 }
 
@@ -3684,7 +3708,7 @@ fn update_filters_async(state: &Rc<RefCell<BrowserState>>) {
                     set_status(
                         &st,
                         &format!(
-                            "Updated {}/{} filter lists — restart/reload to apply",
+                            "Updated {}/{} filter lists — reload tab to apply",
                             report.updated, report.total
                         ),
                     );

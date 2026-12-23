@@ -21,13 +21,63 @@ const ADBLOCK_CACHE_DATA_FILENAME: &str = "engine.dat";
 const ADBLOCK_CACHE_STAMP_FILENAME: &str = "engine.stamp";
 const FILTER_MAX_BYTES: &str = "20971520";
 
-const FILTER_SOURCES: &[(&str, &str)] = &[
-    ("easylist-raw.txt", "https://easylist.to/easylist/easylist.txt"),
-    ("easyprivacy-raw.txt", "https://easylist.to/easylist/easyprivacy.txt"),
-    (
-        "peterlowe-raw.txt",
-        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
-    ),
+struct FilterSourceSpec {
+    filename: &'static str,
+    url: &'static str,
+    hosts_list: bool,
+}
+
+const FILTER_SOURCES: &[FilterSourceSpec] = &[
+    FilterSourceSpec {
+        filename: "easylist-raw.txt",
+        url: "https://easylist.to/easylist/easylist.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "easyprivacy-raw.txt",
+        url: "https://easylist.to/easylist/easyprivacy.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "peterlowe-raw.txt",
+        url: "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "ublock-filters.txt",
+        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/filters.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "ublock-privacy.txt",
+        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/privacy.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "ublock-badware.txt",
+        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/badware.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "ublock-quick-fixes.txt",
+        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/quick-fixes.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "ublock-unbreak.txt",
+        url: "https://raw.githubusercontent.com/uBlockOrigin/uAssets/master/filters/unbreak.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "phishing-filter.txt",
+        url: "https://malware-filter.gitlab.io/malware-filter/phishing-filter-ag.txt",
+        hosts_list: false,
+    },
+    FilterSourceSpec {
+        filename: "urlhaus-domains.txt",
+        url: "https://malware-filter.gitlab.io/malware-filter/urlhaus-filter-domains-online.txt",
+        hosts_list: true,
+    },
 ];
 
 pub struct FilterUpdateReport {
@@ -36,16 +86,17 @@ pub struct FilterUpdateReport {
     pub errors: Vec<String>,
 }
 
-/// Downloads official HTTPS-only ABP filter lists using `curl`, validates each
-/// response before atomically replacing existing files (`0600`), and rebuilds
-/// the serialized adblock engine cache.
+/// Downloads official HTTPS-only ABP/uBlock/malware filter lists using `curl`,
+/// validates each response before atomically replacing existing files (`0600`),
+/// and rebuilds the serialized adblock engine cache.
 pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdateReport {
     let _ = fs::create_dir_all(filters_dir);
     let _ = fs::create_dir_all(cache_dir);
 
     let mut updated = 0usize;
     let mut errors = Vec::new();
-    for &(filename, url) in FILTER_SOURCES {
+    for source in FILTER_SOURCES {
+        let filename = source.filename;
         let output = std::process::Command::new("curl")
             .args([
                 "--proto",
@@ -56,17 +107,25 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
                 "30",
                 "--max-filesize",
                 FILTER_MAX_BYTES,
-                url,
+                source.url,
             ])
             .output();
         match output {
             Ok(out) if out.status.success() => {
-                if !looks_like_filter_list(&out.stdout) {
+                let bytes = if source.hosts_list {
+                    let Some(converted) = convert_hosts_list_to_abp(&out.stdout) else {
+                        errors.push(format!("{filename}: invalid domain blocklist"));
+                        continue;
+                    };
+                    converted
+                } else if looks_like_filter_list(&out.stdout) {
+                    out.stdout
+                } else {
                     errors.push(format!("{filename}: invalid filter content"));
                     continue;
-                }
+                };
                 let dest = filters_dir.join(filename);
-                if let Err(err) = write_bytes_atomic(&dest, &out.stdout) {
+                if let Err(err) = write_bytes_atomic(&dest, &bytes) {
                     errors.push(format!("{filename}: write failed ({err})"));
                     continue;
                 }
@@ -93,6 +152,34 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
         updated,
         total: FILTER_SOURCES.len(),
         errors,
+    }
+}
+
+fn convert_hosts_list_to_abp(bytes: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let mut out = String::from("! Converted from domain blocklist\n");
+    let mut count = 0usize;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        // Only accept safe domain/IP literals (no whitespace, HTML, or slashes).
+        if !line
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+        {
+            continue;
+        }
+        out.push_str("||");
+        out.push_str(line);
+        out.push_str("^$all\n");
+        count += 1;
+    }
+    if count >= 50 {
+        Some(out.into_bytes())
+    } else {
+        None
     }
 }
 
@@ -741,5 +828,15 @@ mod tests {
         assert!(!looks_like_filter_list(html.as_bytes()));
         assert!(!looks_like_filter_list(b"||tiny.example^\n"));
         assert!(!looks_like_filter_list(&[0xff, 0xfe, 0xfd]));
+
+        let mut hosts = String::from("# Title: Malware\n");
+        for i in 0..60 {
+            hosts.push_str(&format!("evil{i}.example\n"));
+        }
+        hosts.push_str("<script>bad()</script>\n");
+        let abp = String::from_utf8(convert_hosts_list_to_abp(hosts.as_bytes()).unwrap()).unwrap();
+        assert!(abp.contains("||evil0.example^$all\n"));
+        assert!(!abp.contains("script"));
+        assert!(convert_hosts_list_to_abp(b"# only comments\n").is_none());
     }
 }

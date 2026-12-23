@@ -90,6 +90,16 @@ viewport {
   color: #fa2573;
 }
 
+.shield-pill-off {
+  background-color: #3a1216;
+  color: #ff6b6b;
+  border: none;
+  border-right: 1px solid #1f1f1f;
+  border-radius: 0;
+  padding: 4px 10px;
+  font-weight: bold;
+}
+
 .tab-strip {
   padding: 0;
 }
