@@ -14,6 +14,7 @@ use webkit_web_process_extension6::{
 use crate::engine::{
     AdblockEngine, build_cosmetic_js, infer_resource_type_with_headers, is_cross_origin,
     is_http_or_https, is_http_or_ws, is_hyperlink_audit_request, parse_user_data,
+    resolve_request_context,
 };
 
 const CROSS_ORIGIN_PERM_GUARD_JS: &str = r#"(function(){
@@ -213,39 +214,17 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                     if is_ping {
                         return true;
                     }
-                    let accept_is_html = accept
-                        .as_deref()
-                        .is_some_and(|a| a.trim_start().to_ascii_lowercase().starts_with("text/html"));
-                    let is_document = sec_fetch_dest
-                        .as_deref()
-                        .is_some_and(|d| d.eq_ignore_ascii_case("document"))
-                        || (sec_fetch_dest.is_none()
-                            && (sec_fetch_site
-                                .as_deref()
-                                .is_some_and(|s| s.eq_ignore_ascii_case("none"))
-                                || page_uri.is_empty()
-                                || request_url == page_uri
-                                || (referer.is_none() && accept_is_html)));
-                    let (effective_source, allow_shield_bypass) = if is_document {
-                        (request_url.to_string(), false)
-                    } else if let Some(ref_url) =
-                        referer.as_deref().filter(|r| is_http_or_ws(r))
-                    {
-                        (ref_url.to_string(), true)
-                    } else if sec_fetch_site
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("same-origin"))
-                    {
-                        if !page_uri.is_empty() && !is_cross_origin(&page_uri, &request_url) {
-                            (page_uri.to_string(), true)
-                        } else {
-                            (request_url.to_string(), true)
-                        }
-                    } else {
-                        // Cross-origin frame without Referer: keep page_uri for
-                        // third-party checks, but prevent parent :shield off bleed.
-                        (page_uri.to_string(), false)
-                    };
+                    let req_ctx = resolve_request_context(
+                        &request_url,
+                        &page_uri,
+                        sec_fetch_dest.as_deref(),
+                        sec_fetch_site.as_deref(),
+                        accept.as_deref(),
+                        referer.as_deref(),
+                    );
+                    let is_document = req_ctx.is_document;
+                    let effective_source = req_ctx.effective_source;
+                    let allow_shield_bypass = req_ctx.allow_shield_bypass;
 
                     let strip_referer = {
                         let Ok(mut guard) = engine.try_borrow_mut() else {

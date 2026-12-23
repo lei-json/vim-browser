@@ -400,6 +400,20 @@ mod tests {
                 password: "my:pass".to_string(),
             })
         );
+        assert_eq!(
+            parse_credential_output("foo:bar\nbaz\nPassword: hint\n"),
+            Some(PasswordEntry {
+                username: String::new(),
+                password: "foo:bar".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_credential_output("secret\nURL: https://example.com\nPassword: other\n"),
+            Some(PasswordEntry {
+                username: String::new(),
+                password: "secret".to_string(),
+            })
+        );
         assert_eq!(parse_credential_output(""), None);
         assert_eq!(parse_credential_output("\r\n\n"), None);
         assert_eq!(parse_credential_output("user: alice\npassword: \n"), None);

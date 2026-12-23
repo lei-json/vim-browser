@@ -478,3 +478,26 @@ fn is_executable(path: &Path) -> bool {
     fs::metadata(path)
         .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn autofill_and_generated_password_js_include_visibility_and_action_guards() {
+        let entry = PasswordEntry {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+        };
+        let fill_js = autofill_js(&entry, PasswordMode::Fill);
+        let gen_js = fill_generated_password_js("G3n!Pass12345678");
+        for js in [&fill_js, &gen_js] {
+            assert!(js.contains("checkVisibility"));
+            assert!(js.contains("opacity < 0.1"));
+            assert!(js.contains("rect.width >= 10"));
+            assert!(js.contains("inset(100%"));
+            assert!(js.contains("hasCrossOriginFormAction"));
+            assert!(js.contains("cross_origin_form"));
+        }
+    }
+}

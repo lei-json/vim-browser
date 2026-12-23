@@ -434,6 +434,10 @@ mod tests {
             "https://example.com/p?id=1;ok=3"
         );
         assert_eq!(
+            strip_tracking_params("https://example.com/p?%55TM_CAMPAIGN=cap&keep=1;fbclid=9"),
+            "https://example.com/p?keep=1"
+        );
+        assert_eq!(
             strip_tracking_params("https://example.com/p?id=1;utm_campaign=x;k=2"),
             "https://example.com/p?id=1;k=2"
         );
@@ -496,6 +500,10 @@ mod tests {
         assert_eq!(
             upgrade_to_https("http://172.32.0.1/"),
             "https://172.32.0.1/"
+        );
+        assert_eq!(
+            upgrade_to_https("http://evil.example\\@localhost/"),
+            "https://evil.example\\@localhost/"
         );
     }
 

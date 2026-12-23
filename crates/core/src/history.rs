@@ -640,11 +640,19 @@ mod tests {
         let hist = store.recent_history(1).unwrap();
         assert_eq!(hist[0].title.len(), 512);
 
+        let multibyte_title = "é".repeat(600);
+        store.record_visit("https://example.com/mb", &multibyte_title).unwrap();
+        let hist_mb = store.recent_history(1).unwrap();
+        assert_eq!(hist_mb[0].title.chars().count(), 512);
+
+        let huge_url = format!("https://example.com/{}", "x".repeat(5000));
+        store.record_visit(&huge_url, "too long").unwrap();
+        assert_eq!(store.recent_history(10).unwrap().len(), 2);
+
         store.add_bookmark("https://example.com/b", &huge_title).unwrap();
         let bms = store.list_bookmarks().unwrap();
         assert_eq!(bms[0].title.len(), 512);
 
-        let huge_url = format!("https://example.com/{}", "x".repeat(5000));
         store.add_bookmark(&huge_url, "too long").unwrap();
         assert_eq!(store.list_bookmarks().unwrap().len(), 1);
     }

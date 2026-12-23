@@ -402,7 +402,7 @@ fn looks_like_filter_list(bytes: &[u8]) -> bool {
             return true;
         }
     }
-    false
+    lines >= 100 && rule_lines >= 10
 }
 
 fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
@@ -1204,6 +1204,13 @@ mod tests {
             Some(exe_dir.clone())
         );
 
+        // Falls back to extensions_dir when exe_dir does not contain the extension.
+        fs::remove_file(exe_dir.join(ADBLOCK_EXT_LIB)).unwrap();
+        assert_eq!(
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir)),
+            Some(paths.extensions_dir.clone())
+        );
+
         let history = HistoryStore::open_in_memory().unwrap();
         history.set_shield_disabled("Z.Example", true).unwrap();
         history.set_shield_disabled("a.example", true).unwrap();
@@ -1245,5 +1252,110 @@ mod tests {
         assert!(convert_hosts_list_to_abp(b"# only comments\n").is_none());
         assert!(!looks_like_resources_json(b"[]"));
         assert!(!looks_like_resources_json(b"not json"));
+        let fake_bundle: Vec<serde_json::Value> = (0..12)
+            .map(|i| {
+                serde_json::json!({
+                    "name": format!("evil-{i}.js"),
+                    "aliases": [],
+                    "kind": {"mime": "application/javascript"},
+                    "content": "YWxlcnQoMSk="
+                })
+            })
+            .collect();
+        assert!(!looks_like_resources_json(
+            &serde_json::to_vec(&fake_bundle).unwrap()
+        ));
+
+        // 9 real rules + 100 comments must fail; 10 real rules + 90 comments must pass.
+        let nine_rules = format!(
+            "{}{}",
+            (0..9).map(|i| format!("||a{i}.example^\n")).collect::<String>(),
+            "! comment\n".repeat(100)
+        );
+        let ten_rules = format!(
+            "{}{}",
+            (0..10).map(|i| format!("||a{i}.example^\n")).collect::<String>(),
+            "! comment\n".repeat(90)
+        );
+        assert!(!looks_like_filter_list(nine_rules.as_bytes()));
+        assert!(looks_like_filter_list(ten_rules.as_bytes()));
+    }
+
+    #[test]
+    fn builds_threat_ws_rules_filters_hosts_and_protects_manifest_symlink() {
+        for bad in [
+            "localhost",
+            "app.localhost",
+            "printer.local",
+            "com",
+            "127.0.0.1",
+            "10.0.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "::1",
+            "",
+        ] {
+            assert!(!is_safe_threat_host(bad), "expected unsafe threat host: {bad}");
+        }
+        assert!(is_safe_threat_host("evil.example"));
+        assert!(is_safe_threat_host("1.117.74.144"));
+
+        let base = env::temp_dir().join(format!("browser-app-threat-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let filters = base.join("filters");
+        fs::create_dir_all(&filters).unwrap();
+        assert!(build_threat_ws_specs(&filters).is_empty());
+
+        fs::write(
+            filters.join("phishing-filter.txt"),
+            "||phish.example^$all\n||ads.example^$third-party\n||path.example/evil^$all\n",
+        )
+        .unwrap();
+        fs::write(filters.join("urlhaus-domains.txt"), "||127.0.0.2^$all\n").unwrap();
+        fs::write(
+            filters.join("ublock-badware.txt"),
+            "||bad.example^$doc\n||ws-only.example^$websocket\n",
+        )
+        .unwrap();
+
+        let specs = build_threat_ws_specs(&filters);
+        assert_eq!(specs.len(), 1);
+        assert!(specs[0].is_threat);
+        let json_bytes = match &specs[0].source {
+            FilterSource::Owned(bytes) => bytes,
+            _ => panic!("expected owned threat ws json"),
+        };
+        let parsed: Vec<serde_json::Value> = serde_json::from_slice(json_bytes).unwrap();
+        let filters_list: Vec<&str> = parsed
+            .iter()
+            .map(|r| r["trigger"]["url-filter"].as_str().unwrap())
+            .collect();
+        assert!(filters_list.iter().any(|f| f.contains("phish\\.example")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("bad\\.example")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("ws-only\\.example")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("127\\.0\\.0\\.2")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("\\[::ffff:7f00:2\\]")), "{filters_list:?}");
+        assert!(!filters_list.iter().any(|f| f.contains("ads\\.example")), "{filters_list:?}");
+        assert!(!filters_list.iter().any(|f| f.contains("path\\.example")), "{filters_list:?}");
+
+        // Manifest atomic write must replace symlink without touching target and use 0600 mode.
+        let victim = base.join("victim.txt");
+        fs::write(&victim, b"untouched").unwrap();
+        let manifest_path = base.join("manifest.tsv");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&victim, &manifest_path).unwrap();
+        let mut map = ManifestMap::new();
+        map.insert("starter".to_string(), (10, "abc".to_string()));
+        save_manifest_atomic(&manifest_path, &map, 1).unwrap();
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = fs::symlink_metadata(&manifest_path).unwrap();
+            assert!(!meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

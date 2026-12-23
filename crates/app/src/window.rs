@@ -1680,74 +1680,90 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             };
             let opts = rt.options();
             let sanitized = sanitize_for_runtime(&rt, &uri_str);
-            if decision_type == PolicyDecisionType::NewWindowAction {
-                if sanitized == uri_str {
-                    return false;
+            let is_new_window = decision_type == PolicyDecisionType::NewWindowAction;
+            let has_frame_name = action.frame_name().is_some();
+            let nav_type = action.navigation_type();
+            let is_post = req
+                .http_method()
+                .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+            let outcome = decide_policy_outcome(
+                &previous_url,
+                &uri_str,
+                &sanitized,
+                is_new_window,
+                has_frame_name,
+                nav_type,
+                is_post,
+                opts.https_only,
+                false,
+            );
+            match outcome {
+                PolicyDecisionOutcome::Allow => false,
+                PolicyDecisionOutcome::BlockUnsafeScheme => {
+                    decision.ignore();
+                    if let Ok(st) = state.try_borrow() {
+                        set_status(
+                            &st,
+                            &format!(
+                                "Blocked navigation to unsafe scheme: {}",
+                                sanitize_display_text(&uri_str)
+                            ),
+                        );
+                    }
+                    true
                 }
-                decision.ignore();
-                let state_ref = Rc::clone(&state);
-                glib::idle_add_local_once(move || {
-                    add_tab(&state_ref, Some(sanitized), tab_container, tab_private);
-                });
-                return true;
-            }
-            if action.frame_name().is_some() {
-                return false;
-            }
-            if action.navigation_type() == NavigationType::FormSubmitted {
-                let is_post = req
-                    .http_method()
-                    .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
-                if is_post {
-                    if opts.https_only && sanitized != uri_str && uri_str.to_ascii_lowercase().starts_with("http://") {
+                PolicyDecisionOutcome::BlockPlaintextPost => {
+                    decision.ignore();
+                    if let Ok(st) = state.try_borrow() {
+                        set_status(&st, "Blocked plaintext HTTP form submission");
+                    }
+                    true
+                }
+                PolicyDecisionOutcome::OpenSanitizedNewTab(target) => {
+                    decision.ignore();
+                    let state_ref = Rc::clone(&state);
+                    glib::idle_add_local_once(move || {
+                        add_tab(&state_ref, Some(target), tab_container, tab_private);
+                    });
+                    true
+                }
+                PolicyDecisionOutcome::BlockDowngradeLoop => {
+                    decision.ignore();
+                    if let Ok(st) = state.try_borrow() {
+                        set_status(&st, "Blocked HTTPS downgrade redirect loop");
+                    }
+                    true
+                }
+                PolicyDecisionOutcome::Rewrite(target) => {
+                    // Guard against http -> https -> http redirect/upgrade loops.
+                    let loop_detected = if let Ok(mut st) = state.try_borrow_mut() {
+                        let now = Instant::now();
+                        let is_loop = st
+                            .redirect_rewrites
+                            .get(&tab_id)
+                            .is_some_and(|(prev_sanitized, at)| {
+                                prev_sanitized == &uri_str
+                                    && now.duration_since(*at) < Duration::from_secs(5)
+                            });
+                        if !is_loop {
+                            st.redirect_rewrites.insert(tab_id, (target.clone(), now));
+                        }
+                        is_loop
+                    } else {
+                        false
+                    };
+                    if loop_detected {
                         decision.ignore();
                         if let Ok(st) = state.try_borrow() {
-                            set_status(&st, "Blocked plaintext HTTP form submission");
+                            set_status(&st, "Blocked HTTPS downgrade redirect loop");
                         }
                         return true;
                     }
-                    return false;
+                    decision.ignore();
+                    wv.load_uri(&target);
+                    true
                 }
             }
-            let intercept = matches!(
-                action.navigation_type(),
-                NavigationType::LinkClicked
-                    | NavigationType::Other
-                    | NavigationType::FormSubmitted
-            );
-            if !intercept {
-                return false;
-            }
-            if sanitized == uri_str {
-                return false;
-            }
-            // Guard against http -> https -> http redirect/upgrade loops.
-            let loop_detected = if let Ok(mut st) = state.try_borrow_mut() {
-                let now = Instant::now();
-                let is_loop = st
-                    .redirect_rewrites
-                    .get(&tab_id)
-                    .is_some_and(|(prev_sanitized, at)| {
-                        prev_sanitized == &uri_str && now.duration_since(*at) < Duration::from_secs(5)
-                    });
-                if !is_loop {
-                    st.redirect_rewrites
-                        .insert(tab_id, (sanitized.clone(), now));
-                }
-                is_loop
-            } else {
-                false
-            };
-            if loop_detected {
-                decision.ignore();
-                if let Ok(st) = state.try_borrow() {
-                    set_status(&st, "Blocked HTTPS downgrade redirect loop");
-                }
-                return true;
-            }
-            decision.ignore();
-            wv.load_uri(&sanitized);
-            true
         });
     }
     if let Some(fc) = web_view.find_controller() {
@@ -2232,16 +2248,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         let state_ref = Rc::clone(state);
                         resource.data(None::<&gio::Cancellable>, move |res| match res {
                             Ok(bytes) => {
-                                let truncated = bytes.len() > MAX_VIEW_SOURCE_BYTES;
-                                let slice = if truncated {
-                                    &bytes[..MAX_VIEW_SOURCE_BYTES]
-                                } else {
-                                    &bytes[..]
-                                };
-                                let mut text = String::from_utf8_lossy(slice).into_owned();
-                                if truncated {
-                                    text.push_str("\n\n[Truncated at 2 MiB]\n");
-                                }
+                                let text = truncate_view_source(&bytes);
                                 let title = if url.is_empty() {
                                     "Source".to_string()
                                 } else {
@@ -3308,20 +3315,7 @@ fn save_active_page(state: &Rc<RefCell<BrowserState>>) {
         }
         let suggested = suggest_save_filename(&title, &url);
         let dest = unique_download_path(&downloads_dir, &suggested);
-        let write_res = (|| -> std::io::Result<()> {
-            use std::io::Write;
-            let mut opts = fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&dest)?;
-            file.write_all(&bytes)?;
-            Ok(())
-        })();
-        match write_res {
+        match write_new_private_file(&dest, &bytes) {
             Ok(()) => {
                 let filename = dest
                     .file_name()
@@ -4160,15 +4154,13 @@ fn set_chrome_fullscreen(state: &Rc<RefCell<BrowserState>>, fullscreen: bool) {
         st.chrome_fullscreen = fullscreen;
         if fullscreen {
             st.sidebar_was_open = st.sidebar.is_visible();
-            let origin_label = st
+            let active_url = st
                 .tabs
                 .get(st.active_index)
-                .and_then(|t| origin_from_url(&t.url))
-                .unwrap_or_else(|| "this page".to_string());
-            st.fullscreen_banner.set_text(&format!(
-                "{} is fullscreen (press Esc or F11 to exit)",
-                sanitize_display_text(&origin_label)
-            ));
+                .map(|t| t.url.as_str())
+                .unwrap_or("");
+            st.fullscreen_banner
+                .set_text(&fullscreen_banner_text(active_url));
             st.fullscreen_banner.set_visible(true);
             st.top_bar.set_visible(false);
             st.bottom_bar.set_visible(false);
@@ -4351,9 +4343,105 @@ fn sanitize_display_text(input: &str) -> String {
         .collect()
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PolicyDecisionOutcome {
+    Allow,
+    BlockUnsafeScheme,
+    BlockPlaintextPost,
+    BlockDowngradeLoop,
+    OpenSanitizedNewTab(String),
+    Rewrite(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decide_policy_outcome(
+    previous_url: &str,
+    target_url: &str,
+    sanitized_url: &str,
+    is_new_window: bool,
+    has_frame_name: bool,
+    nav_type: NavigationType,
+    is_post: bool,
+    https_only: bool,
+    loop_detected: bool,
+) -> PolicyDecisionOutcome {
+    if should_block_navigation(previous_url, target_url) {
+        return PolicyDecisionOutcome::BlockUnsafeScheme;
+    }
+    if is_new_window {
+        return if sanitized_url == target_url {
+            PolicyDecisionOutcome::Allow
+        } else {
+            PolicyDecisionOutcome::OpenSanitizedNewTab(sanitized_url.to_string())
+        };
+    }
+    if has_frame_name {
+        return PolicyDecisionOutcome::Allow;
+    }
+    if nav_type == NavigationType::FormSubmitted && is_post {
+        if https_only
+            && sanitized_url != target_url
+            && target_url.to_ascii_lowercase().starts_with("http://")
+        {
+            return PolicyDecisionOutcome::BlockPlaintextPost;
+        }
+        return PolicyDecisionOutcome::Allow;
+    }
+    let intercept = matches!(
+        nav_type,
+        NavigationType::LinkClicked | NavigationType::Other | NavigationType::FormSubmitted
+    );
+    if !intercept || sanitized_url == target_url {
+        return PolicyDecisionOutcome::Allow;
+    }
+    if loop_detected {
+        return PolicyDecisionOutcome::BlockDowngradeLoop;
+    }
+    PolicyDecisionOutcome::Rewrite(sanitized_url.to_string())
+}
+
+fn write_new_private_file(dest: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(dest)?;
+    file.write_all(bytes)?;
+    Ok(())
+}
+
+fn truncate_view_source(bytes: &[u8]) -> String {
+    let truncated = bytes.len() > MAX_VIEW_SOURCE_BYTES;
+    let slice = if truncated {
+        &bytes[..MAX_VIEW_SOURCE_BYTES]
+    } else {
+        bytes
+    };
+    let mut text = String::from_utf8_lossy(slice).into_owned();
+    if truncated {
+        text.push_str("\n\n[Truncated at 2 MiB]\n");
+    }
+    text
+}
+
+fn fullscreen_banner_text(url: &str) -> String {
+    let origin_label = origin_from_url(url).unwrap_or_else(|| "this page".to_string());
+    format!(
+        "{} is fullscreen (press Esc or F11 to exit)",
+        sanitize_display_text(&origin_label)
+    )
+}
+
 fn should_block_navigation(_current_url: &str, target_url: &str) -> bool {
+    if target_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return true;
+    }
     let trimmed = target_url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if trimmed.is_empty() {
         return true;
     }
     if trimmed.eq_ignore_ascii_case("about:blank") {
@@ -4405,11 +4493,168 @@ mod tests {
         assert!(should_block_navigation("https://example.com/", "view-source:https://example.com/"));
         assert!(should_block_navigation("https://example.com/", "ftp://example.com/"));
         assert!(should_block_navigation("https://example.com/", "file:///etc/passwd"));
+        assert!(should_block_navigation("file:///etc/hostname", "file:///etc/hostname"));
         assert!(should_block_navigation("", "file:///etc/passwd"));
         assert!(should_block_navigation("about:blank", "file:///home/user/doc.html"));
         assert!(should_block_navigation("https://example.com/", "mailto:test@example.com"));
+        assert!(should_block_navigation("https://example.com/", "tel:5551234"));
+        assert!(should_block_navigation("https://example.com/", "ws://example.com/"));
+        assert!(should_block_navigation("https://example.com/", "https://example.com/\n"));
+        assert!(should_block_navigation("https://example.com/", ""));
         assert!(!should_block_navigation("https://example.com/", "about:blank"));
+        assert!(!should_block_navigation("https://example.com/", "ABOUT:BLANK"));
         assert!(!should_block_navigation("https://example.com/", "https://other.example/"));
+    }
+
+    #[test]
+    fn enforces_policy_rewrites_post_block_loop_guard_and_origin_keys() {
+        assert_eq!(
+            decide_policy_outcome(
+                "file:///etc/hostname",
+                "file:///etc/hostname",
+                "file:///etc/hostname",
+                false,
+                false,
+                NavigationType::Other,
+                false,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::BlockUnsafeScheme
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                "http://other.example/?utm_source=x",
+                "https://other.example/",
+                true,
+                false,
+                NavigationType::LinkClicked,
+                false,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::OpenSanitizedNewTab("https://other.example/".to_string())
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                "http://other.example/?utm_source=x",
+                "https://other.example/",
+                false,
+                false,
+                NavigationType::Other,
+                false,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::Rewrite("https://other.example/".to_string())
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                "http://other.example/login",
+                "https://other.example/login",
+                false,
+                false,
+                NavigationType::FormSubmitted,
+                true,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::BlockPlaintextPost
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "http://127.0.0.1:8080/",
+                "http://127.0.0.1:8080/login",
+                "http://127.0.0.1:8080/login",
+                false,
+                false,
+                NavigationType::FormSubmitted,
+                true,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::Allow
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                "http://other.example/",
+                "https://other.example/",
+                false,
+                false,
+                NavigationType::Other,
+                false,
+                true,
+                true
+            ),
+            PolicyDecisionOutcome::BlockDowngradeLoop
+        );
+
+        assert_eq!(
+            password_lookup_key(&parse_origin("https://example.com:443/").unwrap()),
+            "example.com"
+        );
+        assert_eq!(
+            password_lookup_key(&parse_origin("http://localhost:9999/").unwrap()),
+            "localhost:9999"
+        );
+        assert_eq!(
+            password_lookup_key(&parse_origin("https://example.com:8443/").unwrap()),
+            "example.com:8443"
+        );
+        assert_eq!(
+            password_lookup_key(&parse_origin("http://[::0001]:3000/").unwrap()),
+            "[::1]:3000"
+        );
+
+        let banner = fullscreen_banner_text("https://evil.example:8443/video");
+        assert!(banner.contains("https://evil.example:8443"));
+        assert!(banner.contains("Esc"));
+        assert!(fullscreen_banner_text("about:blank").contains("this page"));
+    }
+
+    #[test]
+    fn enforces_save_page_create_new_view_source_cap_and_session_clear_flags() {
+        let base = std::env::temp_dir().join(format!("browser-app-win-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let dest = base.join("page.html");
+        write_new_private_file(&dest, b"<html>ok</html>").unwrap();
+        assert!(write_new_private_file(&dest, b"overwrite").is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o600);
+            let victim = base.join("victim.txt");
+            fs::write(&victim, b"safe").unwrap();
+            let link = base.join("link.html");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(write_new_private_file(&link, b"pwn").is_err());
+            assert_eq!(fs::read_to_string(&victim).unwrap(), "safe");
+        }
+        let _ = fs::remove_dir_all(&base);
+
+        let small = b"<html>hello</html>";
+        assert_eq!(truncate_view_source(small), "<html>hello</html>");
+        let huge = vec![b'a'; MAX_VIEW_SOURCE_BYTES + 128];
+        let clipped = truncate_view_source(&huge);
+        assert!(clipped.ends_with("[Truncated at 2 MiB]\n"));
+        assert!(clipped.len() < huge.len());
+
+        let coord = SessionCoordinator::new();
+        coord.open_normal_windows.borrow_mut().insert(1);
+        assert!(!coord.should_delete_on_close());
+        assert!(coord.should_clear_data_on_close());
+        coord.open_normal_windows.borrow_mut().insert(2);
+        assert!(coord.should_delete_on_close());
+        assert!(!coord.should_clear_data_on_close());
+        coord.mark_quitting();
+        assert!(!coord.should_delete_on_close());
+        assert!(coord.should_clear_data_on_close());
     }
 
     #[test]

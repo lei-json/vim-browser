@@ -251,6 +251,15 @@ mod tests {
             Some("[2001:db8::1]".to_string())
         );
         assert_eq!(host_from_url("http://evil.example bad/"), None);
+        assert_eq!(
+            host_from_url("http://evil.example\\@localhost/"),
+            Some("evil.example".to_string())
+        );
+        assert_eq!(host_from_url("https://evil.example\t@localhost/"), None);
+        assert_eq!(host_from_url("http://evil.example\n@localhost/"), None);
+        assert_eq!(host_from_url("http://evil.example\r@localhost/"), None);
+        assert_eq!(host_from_url("http://evil..example/"), None);
+        assert_eq!(host_from_url("http://-bad.example/"), None);
         assert_eq!(host_from_url("http://[::1"), None);
         assert_eq!(host_from_url("about:blank"), None);
         assert_eq!(host_from_url("file:///tmp/index.html"), None);

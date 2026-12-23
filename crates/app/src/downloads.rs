@@ -329,7 +329,48 @@ mod tests {
         assert!(is_potentially_dangerous_filename("pkg.pkg.tar.zst"));
         assert!(is_potentially_dangerous_filename("disk.iso"));
         assert!(is_potentially_dangerous_filename("app.deb"));
+        assert!(is_potentially_dangerous_filename("app.rpm"));
+        assert!(is_potentially_dangerous_filename("archive.tar.zst"));
+        assert!(is_potentially_dangerous_filename("disk.dmg"));
+        assert!(is_potentially_dangerous_filename("app.apk"));
+        assert!(is_potentially_dangerous_filename("ext.xpi"));
+        assert!(is_potentially_dangerous_filename("ext.crx"));
+        assert!(is_potentially_dangerous_filename("run.pyw"));
+        assert!(is_potentially_dangerous_filename("run.vbs"));
+        assert!(is_potentially_dangerous_filename("run.hta"));
+        assert!(is_potentially_dangerous_filename("evil.lnk"));
+        assert!(is_potentially_dangerous_filename("macro.docm"));
+        assert!(is_potentially_dangerous_filename("macro.xlsm"));
+        assert!(is_potentially_dangerous_filename("lib.so"));
+        assert!(is_potentially_dangerous_filename("icon.svgz"));
+        assert!(is_potentially_dangerous_filename("page.htm"));
+        assert!(is_potentially_dangerous_filename("page.xhtml"));
         assert!(!is_potentially_dangerous_filename("notes.pdf"));
         assert!(!is_potentially_dangerous_filename("photo.png"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strip_execute_bits_clears_exec_and_skips_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = env::temp_dir().join(format!("browser-app-dl-perms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let regular = base.join("script.sh");
+        fs::write(&regular, b"#!/bin/sh\necho hi\n").unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o755)).unwrap();
+        strip_execute_bits(&regular);
+        assert_eq!(fs::metadata(&regular).unwrap().permissions().mode() & 0o111, 0);
+
+        let target = base.join("target.sh");
+        fs::write(&target, b"#!/bin/sh\n").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = base.join("link.sh");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        strip_execute_bits(&link);
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

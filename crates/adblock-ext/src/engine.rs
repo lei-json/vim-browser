@@ -745,6 +745,52 @@ pub fn is_http_or_https(url: &str) -> bool {
     parse_origin(url).is_some_and(|o| matches!(o.0, "http" | "https"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestContext {
+    pub is_document: bool,
+    pub effective_source: String,
+    pub allow_shield_bypass: bool,
+}
+
+pub fn resolve_request_context(
+    request_url: &str,
+    page_uri: &str,
+    sec_fetch_dest: Option<&str>,
+    sec_fetch_site: Option<&str>,
+    accept: Option<&str>,
+    referer: Option<&str>,
+) -> RequestContext {
+    let accept_is_html = accept
+        .is_some_and(|a| a.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    let is_document = sec_fetch_dest
+        .is_some_and(|d| d.eq_ignore_ascii_case("document"))
+        || (sec_fetch_dest.is_none()
+            && (sec_fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("none"))
+                || page_uri.is_empty()
+                || request_url == page_uri
+                || (referer.is_none() && accept_is_html)));
+    let (effective_source, allow_shield_bypass) = if is_document {
+        (request_url.to_string(), false)
+    } else if let Some(ref_url) = referer.filter(|r| is_http_or_ws(r)) {
+        (ref_url.to_string(), true)
+    } else if sec_fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("same-origin")) {
+        if !page_uri.is_empty() && !is_cross_origin(page_uri, request_url) {
+            (page_uri.to_string(), true)
+        } else {
+            (request_url.to_string(), true)
+        }
+    } else {
+        // Cross-origin frame without Referer: keep page_uri for
+        // third-party checks, but prevent parent :shield off bleed.
+        (page_uri.to_string(), false)
+    };
+    RequestContext {
+        is_document,
+        effective_source,
+        allow_shield_bypass,
+    }
+}
+
 pub fn is_hyperlink_audit_request(
     ping_to: Option<&str>,
     ping_from: Option<&str>,
@@ -1600,6 +1646,173 @@ mod tests {
             true
         ));
 
+        // Live runtime config flips enabled true -> false: ad rules drop, threat rules stay active.
+        fs::write(&cfg_file, r#"{"enabled":false,"strip_referer":true}"#).unwrap();
+        let f = fs::File::options().write(true).open(&cfg_file).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_900_000_010)).unwrap();
+        drop(f);
+        assert!(!engine.should_block_request(
+            "https://safe.example/",
+            "",
+            "document",
+            "get",
+            true
+        ));
+        assert!(!engine.should_block_request_scoped(
+            "https://tracker.example/ad.js",
+            "https://other.example/",
+            "script",
+            "get",
+            false,
+            true
+        ));
+        assert_eq!(engine.rule_file_count(), 0);
+        assert!(engine.strip_cross_origin_referer());
+        assert!(engine.should_block_request(
+            "https://badware.example/",
+            "",
+            "document",
+            "get",
+            true
+        ));
+
+        // Tampered resources.json with wrong SHA-256 must be refused.
+        let fake_resources = vec![serde_json::json!({
+            "name": "evil.js",
+            "aliases": [],
+            "kind": {"mime": "application/javascript"},
+            "content": "YWxlcnQoMSk="
+        })];
+        let filters_path = dir.join("filters");
+        fs::write(
+            filters_path.join(RESOURCES_FILENAME),
+            serde_json::to_vec(&fake_resources).unwrap(),
+        )
+        .unwrap();
+        let reloaded = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters_path,
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: None,
+            strip_cross_origin_referer: true,
+            config_file: None,
+        });
+        assert_eq!(reloaded.resource_count(), 0);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_forged_threat_cache_and_oversized_engine_cache() {
+        let dir = make_temp_dir("threat-cache");
+        let filters = dir.join("filters");
+        let cache = dir.join("cache");
+        fs::create_dir_all(&filters).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(
+            filters.join("phishing-filter.txt"),
+            "||phish-cache.example^$all\n",
+        )
+        .unwrap();
+
+        let (tfiles, tstamp) = list_named_filter_files_and_stamp(&filters, THREAT_FILTER_FILENAMES);
+        let (built, _) = load_engine_from_files(&tfiles);
+        let mut forged = built.serialize();
+        forged[32..36].copy_from_slice(&0x7fff_fff0u32.to_le_bytes());
+        let h = seahash_64(&forged[32..]);
+        forged[8..16].copy_from_slice(&h.to_le_bytes());
+        fs::write(cache.join(THREAT_CACHE_DATA_FILENAME), &forged).unwrap();
+        fs::write(cache.join(THREAT_CACHE_STAMP_FILENAME), &tstamp).unwrap();
+
+        // Oversized engine.dat (sparse > 64 MiB) must be refused cleanly without OOM/panic.
+        let (_, stamp) = list_filter_files_and_stamp(&filters);
+        let big = fs::File::create(cache.join(CACHE_DATA_FILENAME)).unwrap();
+        big.set_len(MAX_ENGINE_CACHE_BYTES + 1).unwrap();
+        drop(big);
+        fs::write(cache.join(CACHE_STAMP_FILENAME), &stamp).unwrap();
+
+        let mut engine = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters,
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: Some(cache),
+            strip_cross_origin_referer: true,
+            config_file: None,
+        });
+        assert!(!engine.loaded_from_cache());
+        assert!(engine.should_block_request(
+            "https://phish-cache.example/",
+            "",
+            "document",
+            "get",
+            true
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolves_iframe_source_and_http_document_context() {
+        // Cross-origin iframe with Referer attributes request to iframe, not parent.
+        let ctx = resolve_request_context(
+            "http://127.0.0.1:8080/x.png",
+            "http://127.0.0.1:8080/parent",
+            Some("image"),
+            Some("cross-site"),
+            Some("image/png"),
+            Some("http://localhost:8080/child"),
+        );
+        assert!(!ctx.is_document);
+        assert_eq!(ctx.effective_source, "http://localhost:8080/child");
+        assert!(ctx.allow_shield_bypass);
+
+        // Cross-origin iframe without Referer must not inherit parent shield-off bypass.
+        let no_ref = resolve_request_context(
+            "https://tracker.example/ad.js",
+            "https://shield-off.example/",
+            Some("script"),
+            Some("cross-site"),
+            Some("*/*"),
+            None,
+        );
+        assert!(!no_ref.is_document);
+        assert_eq!(no_ref.effective_source, "https://shield-off.example/");
+        assert!(!no_ref.allow_shield_bypass);
+
+        // Plain HTTP top-level nav missing Sec-Fetch-Dest classifies as document.
+        let http_doc = resolve_request_context(
+            "http://[::ffff:127.0.0.1]:8080/",
+            "http://other.example/",
+            None,
+            None,
+            Some("text/html,application/xhtml+xml"),
+            None,
+        );
+        assert!(http_doc.is_document);
+        assert!(!http_doc.allow_shield_bypass);
+
+        // Plain HTTP iframe missing Sec-Fetch-Dest but carrying Referer stays subresource.
+        let http_sub = resolve_request_context(
+            "http://sub.example/frame",
+            "http://parent.example/",
+            None,
+            None,
+            Some("text/html"),
+            Some("http://parent.example/"),
+        );
+        assert!(!http_sub.is_document);
+        assert_eq!(http_sub.effective_source, "http://parent.example/");
+
+        // Same-origin request without Referer allows shield bypass.
+        let same = resolve_request_context(
+            "https://site.example/app.js",
+            "https://site.example/page",
+            Some("script"),
+            Some("same-origin"),
+            Some("*/*"),
+            None,
+        );
+        assert!(!same.is_document);
+        assert_eq!(same.effective_source, "https://site.example/page");
+        assert!(same.allow_shield_bypass);
     }
 }
