@@ -162,6 +162,28 @@ impl Keymap {
         out
     }
 
+    pub fn list_matching_prefix(&self, mode: Mode, prefix: &[KeyChord]) -> Vec<BindingInfo> {
+        if prefix.is_empty() {
+            return self.list(mode);
+        }
+        self.bindings[mode.index()]
+            .iter()
+            .filter(|b| {
+                let chords = b.seq.chords();
+                chords.len() > prefix.len() && &chords[..prefix.len()] == prefix
+            })
+            .map(|b| {
+                let rest = KeySeq(b.seq.chords()[prefix.len()..].to_vec());
+                BindingInfo {
+                    mode: b.mode,
+                    lhs: rest.to_string(),
+                    action: b.action.label(),
+                    desc: b.desc.clone(),
+                }
+            })
+            .collect()
+    }
+
     pub fn reset_pending(&mut self) {
         self.pending.clear();
     }
@@ -233,6 +255,12 @@ mod tests {
             Action::ScrollBottom,
             None,
         );
+
+        let g_prefix = parse_key_seq("g", " ").unwrap().0;
+        let matches = km.list_matching_prefix(Mode::Normal, &g_prefix);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].lhs, "g");
+        assert_eq!(matches[0].action, "scroll_top");
         km.set(
             ModeMask::NORMAL,
             parse_key_seq("j", " ").unwrap(),

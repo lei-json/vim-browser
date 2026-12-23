@@ -54,6 +54,7 @@ pub enum ParsedCommand {
     Reader,
     Password(PasswordMode),
     Help,
+    WhichKey,
     Custom {
         name: String,
         args: Vec<String>,
@@ -316,6 +317,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             }
         }
         "help" => Ok(ParsedCommand::Help),
+        "which-key" | "whichkey" | "wk" | "keymaps" => Ok(ParsedCommand::WhichKey),
         _ => Ok(ParsedCommand::Custom {
             name,
             args: split_args(rest),
@@ -511,6 +513,13 @@ mod tests {
             parse_command(":pw status").unwrap(),
             ParsedCommand::Password(PasswordMode::List)
         );
+        assert_eq!(parse_command(":help").unwrap(), ParsedCommand::Help);
+        assert_eq!(
+            parse_command(":which-key").unwrap(),
+            ParsedCommand::WhichKey
+        );
+        assert_eq!(parse_command(":wk").unwrap(), ParsedCommand::WhichKey);
+        assert_eq!(parse_command(":keymaps").unwrap(), ParsedCommand::WhichKey);
         assert_eq!(
             parse_command(":work docs \"rust book\"").unwrap(),
             ParsedCommand::Custom {

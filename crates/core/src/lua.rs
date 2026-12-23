@@ -394,6 +394,7 @@ impl BrowserRuntime {
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
             ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
             ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
+            ParsedCommand::WhichKey => self.push_effect(HostEffect::ToggleWhichKey),
             ParsedCommand::Help => {
                 let bindings = self.inner.borrow().live.keymap.list_all();
                 self.push_effect(HostEffect::ShowKeymapList(bindings));

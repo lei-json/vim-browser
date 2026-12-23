@@ -137,7 +137,7 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(normal, "i", Action::SetMode(Mode::Insert), "Enter insert mode");
     bind(normal, "j", Action::ScrollLine(1), "Scroll down");
     bind(normal, "k", Action::ScrollLine(-1), "Scroll up");
-    bind(normal, "<Space>", Action::ScrollPage(1), "Scroll page down");
+    bind(normal, "<Space>", Action::ToggleWhichKey, "Toggle which-key help");
     bind(normal, "<S-Space>", Action::ScrollPage(-1), "Scroll page up");
     bind(normal, "gg", Action::ScrollTop, "Scroll to top");
     bind(normal, "G", Action::ScrollBottom, "Scroll to bottom");
@@ -192,6 +192,10 @@ mod tests {
         );
         assert_eq!(resolve(&mut km, Mode::Insert, "/"), KeyMatch::Unmatched);
         assert_eq!(resolve(&mut km, Mode::Normal, "<BS>"), KeyMatch::Unmatched);
+        assert_eq!(
+            resolve(&mut km, Mode::Normal, "<Space>"),
+            KeyMatch::Matched(Action::ToggleWhichKey)
+        );
         assert_eq!(resolve(&mut km, Mode::Normal, "gg"), KeyMatch::Matched(Action::ScrollTop));
         assert_eq!(resolve(&mut km, Mode::Normal, "G"), KeyMatch::Matched(Action::ScrollBottom));
         assert_eq!(

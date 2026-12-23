@@ -99,6 +99,7 @@ pub enum Action {
     ToggleReader,
     ToggleBookmarksBar,
     ToggleSidebar(SidebarKind),
+    ToggleWhichKey,
     BookmarkPage,
     BookmarkAllTabs,
     OpenLibrary(LibraryKind),
@@ -176,6 +177,7 @@ impl Action {
             Action::ToggleReader => "toggle_reader".to_string(),
             Action::ToggleBookmarksBar => "toggle_bookmarks_bar".to_string(),
             Action::ToggleSidebar(kind) => format!("toggle_sidebar({kind})"),
+            Action::ToggleWhichKey => "toggle_which_key".to_string(),
             Action::BookmarkPage => "bookmark_page".to_string(),
             Action::BookmarkAllTabs => "bookmark_all_tabs".to_string(),
             Action::OpenLibrary(kind) => format!("open_library({kind})"),
@@ -263,6 +265,7 @@ impl Action {
             Action::ToggleReader => HostEffect::ToggleReader,
             Action::ToggleBookmarksBar => HostEffect::ToggleBookmarksBar,
             Action::ToggleSidebar(kind) => HostEffect::ToggleSidebar(*kind),
+            Action::ToggleWhichKey => HostEffect::ToggleWhichKey,
             Action::BookmarkPage => HostEffect::BookmarkPage,
             Action::BookmarkAllTabs => HostEffect::BookmarkAllTabs,
             Action::OpenLibrary(kind) => HostEffect::OpenLibrary(*kind),
@@ -331,6 +334,7 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "toggle_bookmarks_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Bookmarks)),
         "toggle_history_sidebar" => Some(Action::ToggleSidebar(SidebarKind::History)),
         "toggle_passwords_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Passwords)),
+        "which_key" | "toggle_which_key" | "whichkey" | "keymaps" => Some(Action::ToggleWhichKey),
         "bookmark_page" | "bookmark" => Some(Action::BookmarkPage),
         "bookmark_all_tabs" => Some(Action::BookmarkAllTabs),
         "open_bookmarks" => Some(Action::OpenPicker(PickerSource::Bookmarks)),
@@ -434,6 +438,7 @@ pub enum HostEffect {
     ToggleReader,
     ToggleBookmarksBar,
     ToggleSidebar(SidebarKind),
+    ToggleWhichKey,
     BookmarkPage,
     BookmarkAllTabs,
     OpenLibrary(LibraryKind),
@@ -505,6 +510,18 @@ mod tests {
         assert_eq!(
             parse_action_name("open_bookmarks"),
             Some(Action::OpenPicker(PickerSource::Bookmarks))
+        );
+        assert_eq!(
+            parse_action_name("which_key"),
+            Some(Action::ToggleWhichKey)
+        );
+        assert_eq!(
+            parse_action_name("toggle_which_key"),
+            Some(Action::ToggleWhichKey)
+        );
+        assert_eq!(
+            Action::ToggleWhichKey.to_host_effect(),
+            Some(HostEffect::ToggleWhichKey)
         );
         assert_eq!(
             parse_action_name("hints"),
