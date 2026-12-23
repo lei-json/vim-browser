@@ -16,7 +16,7 @@ const FG_PUNCT: &str = "#888888";
 const APP_CSS: &str = r#"
 * {
   font-family: "JetBrainsMono Nerd Font Mono", "JetBrainsMono Nerd Font", monospace;
-  font-size: 12px;
+  font-size: 14px;
 }
 
 window,
@@ -47,8 +47,8 @@ viewport {
 .mode-pill {
   font-weight: bold;
   border-radius: 0;
-  padding: 1px 8px;
-  min-width: 24px;
+  padding: 4px 12px;
+  min-width: 34px;
   color: #000000;
 }
 
@@ -82,7 +82,7 @@ viewport {
   border: none;
   border-right: 1px solid #1f1f1f;
   border-radius: 0;
-  padding: 1px 8px;
+  padding: 4px 12px;
   font-weight: bold;
 }
 
@@ -104,9 +104,9 @@ button.ws-tab {
   border-radius: 0;
   box-shadow: none;
   text-shadow: none;
-  padding: 3px 10px;
-  min-height: 22px;
-  min-width: 0;
+  padding: 6px 14px;
+  min-height: 34px;
+  min-width: 96px;
   font-weight: normal;
 }
 
@@ -148,8 +148,8 @@ entry.nvim-entry {
   border-radius: 0;
   box-shadow: none;
   outline: none;
-  padding: 2px 6px;
-  min-height: 22px;
+  padding: 6px 10px;
+  min-height: 32px;
   caret-color: #67d9f0;
 }
 
@@ -181,7 +181,7 @@ entry.nvim-cmdline.entry-locked {
   outline-style: none;
   padding: 0;
   margin: 0;
-  min-height: 19px;
+  min-height: 26px;
   caret-color: #67d9f0;
 }
 
@@ -196,24 +196,24 @@ entry.nvim-cmdline text {
 
 .command-bar {
   background-color: #000000;
-  padding: 1px 6px 2px 4px;
+  padding: 4px 10px 6px 10px;
 }
 
 .command-prefix {
   color: #fc951e;
   font-weight: bold;
-  padding: 0 2px 0 0;
+  padding: 0 4px 0 0;
 }
 
 .find-bar {
   background-color: #000000;
-  padding: 1px 6px 1px 4px;
+  padding: 4px 10px;
 }
 
 .find-prefix {
   color: #c48dff;
   font-weight: bold;
-  padding: 0 2px 0 0;
+  padding: 0 4px 0 0;
 }
 
 .find-count {
@@ -228,24 +228,24 @@ entry.nvim-cmdline text {
 
 .status-line {
   color: #bbbbbb;
-  padding: 1px 8px;
+  padding: 4px 12px;
 }
 
 .status-buffer {
   color: #888888;
-  padding: 1px 8px;
+  padding: 4px 12px;
 }
 
 .picker-box {
   background-color: #0a0a0a;
   border: 1px solid #2a2a2a;
   border-radius: 0;
-  padding: 6px;
+  padding: 10px;
 }
 
 .picker-header {
   color: #545454;
-  padding-bottom: 2px;
+  padding-bottom: 4px;
 }
 
 listbox.picker-list {
@@ -257,7 +257,7 @@ listbox.picker-list {
 listbox.picker-list row {
   background-color: #000000;
   color: #bbbbbb;
-  padding: 2px 4px;
+  padding: 5px 8px;
   border-left: 2px solid transparent;
 }
 
@@ -281,7 +281,7 @@ textview.nvim-textview text {
 .sidebar-header {
   background-color: #0a0a0a;
   border-bottom: 1px solid #1f1f1f;
-  padding: 4px 6px;
+  padding: 8px 10px;
 }
 
 button.sidebar-close {
@@ -290,9 +290,9 @@ button.sidebar-close {
   color: #545454;
   border: none;
   box-shadow: none;
-  padding: 0 4px;
-  min-height: 18px;
-  min-width: 18px;
+  padding: 0 6px;
+  min-height: 24px;
+  min-width: 24px;
   font-weight: bold;
 }
 
@@ -309,7 +309,7 @@ listbox.sidebar-list {
 listbox.sidebar-list row {
   background-color: #050505;
   color: #bbbbbb;
-  padding: 1px 4px;
+  padding: 3px 8px;
   border-left: 2px solid transparent;
 }
 

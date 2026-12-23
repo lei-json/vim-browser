@@ -12,7 +12,7 @@ use gtk4::{
     SelectionMode,
 };
 
-const SIDEBAR_WIDTH: i32 = 300;
+const SIDEBAR_WIDTH: i32 = 340;
 const SIDEBAR_HISTORY_LIMIT: usize = 200;
 
 const CYAN: &str = "#67d9f0";
