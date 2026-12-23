@@ -25,6 +25,7 @@ pub enum ShieldArg {
 pub enum SidebarKind {
     Bookmarks,
     History,
+    Passwords,
 }
 
 impl fmt::Display for SidebarKind {
@@ -32,6 +33,7 @@ impl fmt::Display for SidebarKind {
         match self {
             SidebarKind::Bookmarks => f.write_str("bookmarks"),
             SidebarKind::History => f.write_str("history"),
+            SidebarKind::Passwords => f.write_str("passwords"),
         }
     }
 }
@@ -318,6 +320,7 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "toggle_bookmarks_bar" => Some(Action::ToggleBookmarksBar),
         "toggle_bookmarks_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Bookmarks)),
         "toggle_history_sidebar" => Some(Action::ToggleSidebar(SidebarKind::History)),
+        "toggle_passwords_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Passwords)),
         "bookmark_page" | "bookmark" => Some(Action::BookmarkPage),
         "bookmark_all_tabs" => Some(Action::BookmarkAllTabs),
         "open_bookmarks" => Some(Action::OpenPicker(PickerSource::Bookmarks)),

@@ -387,6 +387,7 @@ impl BrowserRuntime {
             }
             ParsedCommand::SessionClear => self.push_effect(HostEffect::ClearSession),
             ParsedCommand::Downloads => self.push_effect(HostEffect::OpenDownloads),
+            ParsedCommand::Sidebar(kind) => self.push_effect(HostEffect::ToggleSidebar(kind)),
             ParsedCommand::Perm(action) => self.push_effect(HostEffect::PermissionCommand(action)),
             ParsedCommand::Bookmark(_) => self.push_effect(HostEffect::BookmarkPage),
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),

@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::action::{PermAction, ShieldArg};
+use crate::action::{PermAction, ShieldArg, SidebarKind};
 use crate::config::ContainerId;
 use crate::mode::Mode;
 use crate::passwords::PasswordMode;
@@ -46,6 +46,7 @@ pub enum ParsedCommand {
     Bookmarks,
     SessionClear,
     Downloads,
+    Sidebar(SidebarKind),
     Perm(PermAction),
     Bookmark(Option<String>),
     Source,
@@ -205,6 +206,17 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         }
         "session-clear" => Ok(ParsedCommand::SessionClear),
         "downloads" => Ok(ParsedCommand::Downloads),
+        "sidebar" => match rest.to_ascii_lowercase().as_str() {
+            "bookmarks" | "bookmark" | "b" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
+            "history" | "hist" | "h" => Ok(ParsedCommand::Sidebar(SidebarKind::History)),
+            "passwords" | "password" | "pw" | "p" => {
+                Ok(ParsedCommand::Sidebar(SidebarKind::Passwords))
+            }
+            _ => Err(CommandParseError::InvalidArg {
+                cmd: "sidebar",
+                detail: format!("expected bookmarks, history, or passwords (got '{rest}')"),
+            }),
+        },
         "perm" => {
             let parts = split_args(rest);
             match parts.as_slice() {
@@ -406,6 +418,18 @@ mod tests {
             ParsedCommand::SessionClear
         );
         assert_eq!(parse_command(":downloads").unwrap(), ParsedCommand::Downloads);
+        assert_eq!(
+            parse_command(":sidebar bookmarks").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Bookmarks)
+        );
+        assert_eq!(
+            parse_command(":sidebar history").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::History)
+        );
+        assert_eq!(
+            parse_command(":sidebar passwords").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Passwords)
+        );
         assert_eq!(
             parse_command(":perm").unwrap(),
             ParsedCommand::Perm(PermAction::List)
