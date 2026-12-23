@@ -8,8 +8,8 @@ use std::time::Duration;
 use browser_core::{
     BindingInfo, BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HistoryStore, HostEffect, Key,
     KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
-    PickerSource, SessionTab, ShieldArg, generate_password, host_from_url, resolve_input,
-    sanitize_navigation_url, suggest_save_filename, unique_download_path,
+    PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
+    resolve_input, sanitize_navigation_url, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
@@ -34,6 +34,7 @@ use crate::link_find;
 use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
+use crate::sidebar::{PasswordSidebarMeta, Sidebar, SidebarData, SidebarEntry};
 use crate::theme;
 
 const ZOOM_STEP: f64 = 0.1;
@@ -130,6 +131,7 @@ struct BrowserState {
     session_coord: Rc<SessionCoordinator>,
     window_id: i64,
     picker: Rc<Picker>,
+    sidebar: Rc<Sidebar>,
     mode_label: Label,
     container_label: Label,
     tab_strip: GtkBox,
@@ -192,6 +194,7 @@ pub fn open_window(
 
     window.add_css_class("nvim-window");
     let root = GtkBox::new(Orientation::Vertical, 0);
+    root.add_css_class("root-box");
 
     // Compact top chrome bar: mode pill, container badge, workspace-style tabs, address bar.
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
@@ -235,8 +238,16 @@ pub fn open_window(
     top_bar.append(&address_entry);
 
     let stack = Stack::new();
+    stack.add_css_class("nvim-stack");
     stack.set_vexpand(true);
     stack.set_hexpand(true);
+
+    let sidebar = Sidebar::new();
+    let content_row = GtkBox::new(Orientation::Horizontal, 0);
+    content_row.set_vexpand(true);
+    content_row.set_hexpand(true);
+    content_row.append(&sidebar.container);
+    content_row.append(&stack);
 
     // Compact Neovim-style bottom bar: always-visible `:` cmdline, find bar, statusline.
     let bottom_bar = GtkBox::new(Orientation::Vertical, 2);
@@ -299,7 +310,7 @@ pub fn open_window(
     let picker = Picker::new();
 
     root.append(&top_bar);
-    root.append(&stack);
+    root.append(&content_row);
     root.append(&picker.container);
     root.append(&bottom_bar);
     window.set_child(Some(&root));
@@ -317,6 +328,7 @@ pub fn open_window(
         session_coord: Rc::clone(&session_coord),
         window_id,
         picker: Rc::clone(&picker),
+        sidebar: Rc::clone(&sidebar),
         mode_label,
         container_label,
         tab_strip,
@@ -525,6 +537,68 @@ pub fn open_window(
         });
     }
 
+    // Left Neo-tree-style sidebar close and row activation.
+    {
+        let state = Rc::clone(&state);
+        sidebar.close_btn.connect_clicked(move |_| {
+            let (sidebar, wv) = {
+                let st = state.borrow();
+                (
+                    Rc::clone(&st.sidebar),
+                    st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                )
+            };
+            sidebar.close();
+            if let Some(wv) = wv {
+                wv.grab_focus();
+            }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        sidebar.list_box.connect_row_activated(move |_, row| {
+            let idx = row.index();
+            if idx < 0 {
+                return;
+            }
+            let (entry, active_kind) = {
+                let st = state.borrow();
+                (
+                    st.sidebar.entry_at(idx as usize),
+                    st.sidebar.active_kind(),
+                )
+            };
+            let Some(entry) = entry else {
+                return;
+            };
+            match entry {
+                SidebarEntry::Group { key } => {
+                    let sidebar = Rc::clone(&state.borrow().sidebar);
+                    sidebar.toggle_group(&key);
+                    if let Some(kind) = active_kind {
+                        render_sidebar(&state, kind, false);
+                    }
+                }
+                SidebarEntry::OpenUrl(url) => {
+                    let (sanitized, wv) = {
+                        let st = state.borrow();
+                        let sanitized = sanitize_for_runtime(&st.runtime, &url);
+                        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                        (sanitized, wv)
+                    };
+                    if let Some(wv) = wv {
+                        wv.load_uri(&sanitized);
+                        wv.grab_focus();
+                    }
+                }
+                SidebarEntry::PasswordAction(mode) => {
+                    handle_password_command(&state, mode);
+                }
+                SidebarEntry::Static => {}
+            }
+        });
+    }
+
     // Window-level key routing in capture phase.
     let key_controller = EventControllerKey::new();
     key_controller.set_propagation_phase(PropagationPhase::Capture);
@@ -711,10 +785,32 @@ pub fn open_window(
             }
 
             if mode == Mode::Normal && chord.mods.is_empty() && chord.key == Key::Escape {
-                let dirty = state.borrow().hints_dirty;
+                let (dirty, sidebar_focused) = {
+                    let st = state.borrow();
+                    let sidebar_focused = st.sidebar.is_visible()
+                        && gtk4::prelude::GtkWindowExt::focus(&st.window).is_some_and(|w| {
+                            w == st.sidebar.container.clone().upcast::<gtk4::Widget>()
+                                || w.is_ancestor(&st.sidebar.container)
+                        });
+                    (st.hints_dirty, sidebar_focused)
+                };
                 if dirty {
                     let wv = cancel_hints_if_active(&state);
                     set_status(&state.borrow(), "Ready");
+                    if let Some(wv) = wv {
+                        wv.grab_focus();
+                    }
+                    return Propagation::Stop;
+                }
+                if sidebar_focused {
+                    let (sidebar, wv) = {
+                        let st = state.borrow();
+                        (
+                            Rc::clone(&st.sidebar),
+                            st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                        )
+                    };
+                    sidebar.close();
                     if let Some(wv) = wv {
                         wv.grab_focus();
                     }
@@ -837,6 +933,7 @@ fn add_tab(
             .network_session(&session)
             .user_content_manager(&ucm)
             .build();
+        web_view.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
         if let Some(settings) = WebViewExt::settings(&web_view) {
             settings.set_enable_javascript(opts.js_enabled);
             settings.set_media_playback_requires_user_gesture(!opts.autoplay);
@@ -888,6 +985,7 @@ fn add_tab(
     stack.set_visible_child_name(&format!("tab-{tab_id}"));
     let _ = new_index;
     focus_active_webview(state);
+    refresh_sidebar_if_open(state);
     persist_session(state);
 }
 
@@ -1003,6 +1101,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             if !private && !uri.is_empty() && uri != "about:blank" {
                 let _ = history.record_visit(&uri, &title);
             }
+            refresh_sidebar_if_open(&state);
             persist_session(&state);
             let effects = rt.fire_autocmd("page_load", &uri, Some(tab_id));
             drain_effects(&state, effects);
@@ -1021,6 +1120,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 .related_view(parent_wv)
                 .user_content_manager(&ucm)
                 .build();
+            new_wv.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
 
             let registered = {
                 let Ok(mut st) = state.try_borrow_mut() else {
@@ -1215,6 +1315,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                 }
                 focus_active_webview(state);
+                refresh_sidebar_if_open(state);
                 persist_session(state);
             }
             HostEffect::PrevTab => {
@@ -1230,6 +1331,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                 }
                 focus_active_webview(state);
+                refresh_sidebar_if_open(state);
                 persist_session(state);
             }
             HostEffect::GotoTab(n) => {
@@ -1245,6 +1347,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                 }
                 focus_active_webview(state);
+                refresh_sidebar_if_open(state);
                 persist_session(state);
             }
             HostEffect::GotoLastTab => {
@@ -1259,6 +1362,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                 }
                 focus_active_webview(state);
+                refresh_sidebar_if_open(state);
                 persist_session(state);
             }
             HostEffect::MoveTabLeft => {
@@ -1622,27 +1726,46 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::ToggleBookmarksBar => {
                 set_status(&state.borrow(), "Bookmarks bar is not built yet");
             }
-            HostEffect::ToggleSidebar(kind) => {
-                set_status(&state.borrow(), &format!("{kind} sidebar is not built yet"));
-            }
+            HostEffect::ToggleSidebar(kind) => toggle_sidebar(state, kind),
             HostEffect::BookmarkPage => {
-                let st = state.borrow();
-                if let Some(tab) = st.tabs.get(st.active_index) {
-                    match st.history.add_bookmark(&tab.url, &tab.title) {
-                        Ok(()) => set_status(&st, &format!("Bookmarked {}", tab.url)),
-                        Err(e) => set_status(&st, &format!("Bookmark failed: {e}")),
+                let bookmarked = {
+                    let st = state.borrow();
+                    if let Some(tab) = st.tabs.get(st.active_index) {
+                        match st.history.add_bookmark(&tab.url, &tab.title) {
+                            Ok(()) => {
+                                set_status(&st, &format!("Bookmarked {}", tab.url));
+                                true
+                            }
+                            Err(e) => {
+                                set_status(&st, &format!("Bookmark failed: {e}"));
+                                false
+                            }
+                        }
+                    } else {
+                        false
                     }
+                };
+                if bookmarked {
+                    refresh_sidebar_if_open(state);
                 }
             }
             HostEffect::BookmarkAllTabs => {
-                let st = state.borrow();
-                let mut count = 0usize;
-                for tab in &st.tabs {
-                    if !tab.url.is_empty() && st.history.add_bookmark(&tab.url, &tab.title).is_ok() {
-                        count += 1;
+                let count = {
+                    let st = state.borrow();
+                    let mut count = 0usize;
+                    for tab in &st.tabs {
+                        if !tab.url.is_empty()
+                            && st.history.add_bookmark(&tab.url, &tab.title).is_ok()
+                        {
+                            count += 1;
+                        }
                     }
+                    set_status(&st, &format!("Bookmarked {count} tabs"));
+                    count
+                };
+                if count > 0 {
+                    refresh_sidebar_if_open(state);
                 }
-                set_status(&st, &format!("Bookmarked {count} tabs"));
             }
             HostEffect::OpenLibrary(kind) => {
                 set_status(&state.borrow(), &format!("{kind} library is not built yet"));
@@ -1904,6 +2027,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         win.close();
     } else {
         focus_active_webview(state);
+        refresh_sidebar_if_open(state);
         persist_session(state);
     }
 }
@@ -1951,6 +2075,7 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
                 }
             }
             focus_active_webview(&state_ref);
+            refresh_sidebar_if_open(&state_ref);
             persist_session(&state_ref);
         });
         st.tab_strip.append(&btn);
@@ -2125,6 +2250,7 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
             };
             if switched {
                 focus_active_webview(state);
+                refresh_sidebar_if_open(state);
                 persist_session(state);
             }
         }
@@ -2686,28 +2812,7 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
 
 fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode) {
     if mode == PasswordMode::List {
-        let (win, runtime, url) = {
-            let st = state.borrow();
-            let url = st
-                .tabs
-                .get(st.active_index)
-                .map(|t| t.url.clone())
-                .unwrap_or_default();
-            (st.window.clone(), Rc::clone(&st.runtime), url)
-        };
-        let opts = runtime.options();
-        let resolved = passwords::resolve_provider(&opts.password_provider).map(|p| p.as_str());
-        let host = host_from_url(&url);
-        let markup = theme::format_password_tree_markup(
-            &opts.password_provider,
-            resolved,
-            host.as_deref(),
-            opts.password_db.as_deref(),
-            opts.password_command
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty()),
-        );
-        show_markup_window(&win, "Passwords", &markup);
+        toggle_sidebar(state, SidebarKind::Passwords);
         return;
     }
 
@@ -3106,35 +3211,87 @@ fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {
     win.present();
 }
 
-fn show_markup_window(parent: &ApplicationWindow, title: &str, markup: &str) {
-    let win = ApplicationWindow::builder()
-        .transient_for(parent)
-        .title(title)
-        .default_width(680)
-        .default_height(420)
-        .build();
-    win.add_css_class("nvim-dialog");
-
-    let label = Label::new(None);
-    label.set_markup(markup);
-    label.set_selectable(true);
-    label.set_halign(Align::Start);
-    label.set_valign(Align::Start);
-    label.add_css_class("nvim-markup-view");
-
-    let scroll = ScrolledWindow::builder().child(&label).build();
-    scroll.add_css_class("nvim-scroll");
-    win.set_child(Some(&scroll));
-
-    let ctrl = EventControllerKey::new();
-    let win_ref = win.clone();
-    ctrl.connect_key_pressed(move |_, keyval, _, _| {
-        if keyval == gtk4::gdk::Key::Escape {
-            win_ref.close();
-            return Propagation::Stop;
+fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
+    let (closing, sidebar, wv) = {
+        let st = state.borrow();
+        let closing = st.sidebar.is_visible() && st.sidebar.active_kind() == Some(kind);
+        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        (closing, Rc::clone(&st.sidebar), wv)
+    };
+    if closing {
+        sidebar.close();
+        if let Some(wv) = wv {
+            wv.grab_focus();
         }
-        Propagation::Proceed
-    });
-    win.add_controller(ctrl);
-    win.present();
+        return;
+    }
+    render_sidebar(state, kind, true);
+}
+
+fn refresh_sidebar_if_open(state: &Rc<RefCell<BrowserState>>) {
+    let kind = {
+        let st = state.borrow();
+        if st.sidebar.is_visible() {
+            st.sidebar.active_kind()
+        } else {
+            None
+        }
+    };
+    if let Some(kind) = kind {
+        render_sidebar(state, kind, false);
+    }
+}
+
+fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bool) {
+    let (sidebar, history, runtime, active_url) = {
+        let st = state.borrow();
+        let url = st
+            .tabs
+            .get(st.active_index)
+            .map(|t| t.url.clone())
+            .unwrap_or_default();
+        (
+            Rc::clone(&st.sidebar),
+            Rc::clone(&st.history),
+            Rc::clone(&st.runtime),
+            url,
+        )
+    };
+    let data = load_sidebar_data(&history, &runtime, &active_url, kind);
+    if show {
+        sidebar.show(kind, data);
+    } else {
+        sidebar.render(kind, data);
+    }
+}
+
+fn load_sidebar_data(
+    history: &HistoryStore,
+    runtime: &BrowserRuntime,
+    active_url: &str,
+    kind: SidebarKind,
+) -> SidebarData {
+    match kind {
+        SidebarKind::Bookmarks => {
+            SidebarData::Bookmarks(history.list_bookmarks().unwrap_or_default())
+        }
+        SidebarKind::History => {
+            SidebarData::History(history.deduped_history(Sidebar::history_limit()).unwrap_or_default())
+        }
+        SidebarKind::Passwords => {
+            let opts = runtime.options();
+            let resolved_provider =
+                passwords::resolve_provider(&opts.password_provider).map(|p| p.as_str());
+            SidebarData::Passwords(PasswordSidebarMeta {
+                configured_provider: opts.password_provider,
+                resolved_provider,
+                active_host: host_from_url(active_url),
+                db_path: opts.password_db,
+                custom_cmd_set: opts
+                    .password_command
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()),
+            })
+        }
+    }
 }

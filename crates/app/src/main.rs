@@ -6,6 +6,7 @@ mod link_find;
 mod passwords;
 mod picker;
 mod reader;
+mod sidebar;
 mod theme;
 mod window;
 

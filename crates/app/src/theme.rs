@@ -9,7 +9,6 @@ const CYAN: &str = "#67d9f0";
 const GREEN: &str = "#a6e32d";
 const PURPLE: &str = "#c48dff";
 const AMBER: &str = "#fc951e";
-const PINK: &str = "#fa2573";
 const FG_BRIGHT: &str = "#f2f2f2";
 const FG_COMMENT: &str = "#545454";
 const FG_PUNCT: &str = "#888888";
@@ -20,8 +19,15 @@ const APP_CSS: &str = r#"
   font-size: 12px;
 }
 
+window,
 window.nvim-window,
-window.nvim-dialog {
+window.nvim-dialog,
+headerbar,
+stack,
+box.root-box,
+scrolledwindow,
+scrolledwindow.nvim-scroll,
+viewport {
   background-color: #000000;
   color: #bbbbbb;
 }
@@ -230,14 +236,55 @@ textview.nvim-textview text {
   color: #bbbbbb;
 }
 
-.nvim-markup-view {
-  background-color: #000000;
-  color: #bbbbbb;
-  padding: 12px;
+.sidebar {
+  background-color: #050505;
+  border-right: 1px solid #1f1f1f;
 }
 
-scrolledwindow.nvim-scroll {
-  background-color: #000000;
+.sidebar-header {
+  background-color: #0a0a0a;
+  border-bottom: 1px solid #1f1f1f;
+  padding: 4px 6px;
+}
+
+button.sidebar-close {
+  background-image: none;
+  background-color: transparent;
+  color: #545454;
+  border: none;
+  box-shadow: none;
+  padding: 0 4px;
+  min-height: 18px;
+  min-width: 18px;
+  font-weight: bold;
+}
+
+button.sidebar-close:hover {
+  color: #fa2573;
+  background-color: #1a1a1a;
+  border-radius: 3px;
+}
+
+listbox.sidebar-list {
+  background-color: #050505;
+}
+
+listbox.sidebar-list row {
+  background-color: #050505;
+  color: #bbbbbb;
+  padding: 1px 4px;
+  border-left: 2px solid transparent;
+}
+
+listbox.sidebar-list row.sidebar-group:hover,
+listbox.sidebar-list row.sidebar-leaf:hover,
+listbox.sidebar-list row.sidebar-leaf:selected {
+  background-color: #1a1a1a;
+  border-left-color: #67d9f0;
+}
+
+listbox.sidebar-list row.sidebar-static {
+  background-color: #050505;
 }
 "#;
 
@@ -322,71 +369,6 @@ pub fn format_picker_row_markup(item: &PickerItem) -> (String, String, Option<St
     (kind_markup, title_markup, url_markup)
 }
 
-pub fn format_password_tree_markup(
-    configured_provider: &str,
-    resolved_provider: Option<&str>,
-    host: Option<&str>,
-    db_path: Option<&str>,
-    custom_cmd_set: bool,
-) -> String {
-    let kw = |s: &str| span(PINK, true, s);
-    let prop = |s: &str| span(CYAN, false, s);
-    let s_val = |s: &str| {
-        format!(
-            "{}{}{}",
-            span(FG_PUNCT, false, "\""),
-            span(GREEN, false, s),
-            span(FG_PUNCT, false, "\""),
-        )
-    };
-    let pun = |s: &str| span(FG_PUNCT, false, s);
-    let com = |s: &str| span(FG_COMMENT, false, s);
-    let ty = |s: &str| span(PURPLE, true, s);
-    let num = |s: &str| span(AMBER, false, s);
-
-    let resolved = resolved_provider.unwrap_or("none");
-    let host_val = host.unwrap_or("none");
-    let db_val = db_path.unwrap_or("nil");
-    let cmd_val = if custom_cmd_set {
-        s_val("<configured>")
-    } else {
-        kw("nil")
-    };
-    let db_rendered = if db_path.is_some() {
-        s_val(db_val)
-    } else {
-        kw("nil")
-    };
-
-    [
-        com("-- passwords (external CLI adapter; secrets are never stored in browser)"),
-        format!(
-            "{} {} {} {}",
-            kw("local"),
-            ty("passwords"),
-            pun("="),
-            pun("{")
-        ),
-        format!("  {} {} {}{}", prop("provider"), pun("="), s_val(configured_provider), pun(",")),
-        format!("  {} {} {}{}", prop("resolved"), pun("="), s_val(resolved), pun(",")),
-        format!("  {} {} {}{}", prop("active_host"), pun("="), s_val(host_val), pun(",")),
-        format!("  {} {} {}{}", prop("password_db"), pun("="), db_rendered, pun(",")),
-        format!("  {} {} {}{}", prop("password_command"), pun("="), cmd_val, pun(",")),
-        format!("  {} {} {}{}", prop("password"), pun("="), s_val("••••••••"), pun(",  ") + &com("-- masked")),
-        format!("  {} {} {}", prop("commands"), pun("="), pun("{")),
-        format!("    {} {} {},", s_val(":pw fill"), com("--"), com("autofill user + password")),
-        format!("    {} {} {},", s_val(":pw user"), com("--"), com("autofill username only")),
-        format!("    {} {} {},", s_val(":pw copy"), com("--"), com("copy password (auto-clears in 30s)")),
-        format!("    {} {} {} {},", s_val(":pw gen"), num("16"), com("--"), com("generate CSPRNG password (8..=128)")),
-        format!("    {} {} {}", s_val(":pw list"), com("--"), com("show this view")),
-        format!("  {}", pun("},")),
-        pun("}"),
-        String::new(),
-        com("-- press Esc to close"),
-    ]
-    .join("\n")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -404,13 +386,5 @@ mod tests {
         assert!(kind.contains("bookmark"));
         assert!(title.contains("Docs &amp; &lt;Guide&gt;"));
         assert!(url.unwrap().contains("a=1&amp;b=2"));
-    }
-
-    #[test]
-    fn password_tree_markup_masks_secret_and_escapes_inputs() {
-        let out = format_password_tree_markup("auto", Some("rbw"), Some("a<b>.com"), None, false);
-        assert!(out.contains("a&lt;b&gt;.com"));
-        assert!(out.contains("••••••••"));
-        assert!(out.contains("nil"));
     }
 }
