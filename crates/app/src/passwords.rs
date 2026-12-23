@@ -109,7 +109,9 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
     let user_lit = js_string_literal(&entry.username);
     let pass_lit = match mode {
         PasswordMode::Fill => js_string_literal(&entry.password),
-        PasswordMode::User | PasswordMode::Copy | PasswordMode::Generate(_) => "\"\"".to_string(),
+        PasswordMode::User | PasswordMode::Copy | PasswordMode::Generate(_) | PasswordMode::List => {
+            "\"\"".to_string()
+        }
     };
     let fill_password = if matches!(mode, PasswordMode::Fill) {
         "true"

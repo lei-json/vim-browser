@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use browser_core::{
-    PickerItem, PickerKind, PickerMatch, PickerSource, rank_picker_items, resolve_input,
-};
+use browser_core::{PickerItem, PickerKind, PickerMatch, PickerSource, rank_picker_items, resolve_input};
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Entry, Label, ListBox, ListBoxRow, Orientation, SelectionMode};
+
+use crate::theme::{format_picker_header, format_picker_row_markup};
 
 const MAX_PICKER_ROWS: usize = 12;
 
@@ -28,6 +28,7 @@ pub struct Picker {
 impl Picker {
     pub fn new() -> Rc<Self> {
         let container = GtkBox::new(Orientation::Vertical, 4);
+        container.add_css_class("picker-box");
         container.set_margin_start(6);
         container.set_margin_end(6);
         container.set_margin_top(4);
@@ -35,14 +36,17 @@ impl Picker {
         container.set_visible(false);
 
         let header = Label::new(None);
+        header.add_css_class("picker-header");
         header.set_halign(Align::Start);
 
         let entry = Entry::builder()
-            .placeholder_text("Filter tabs, bookmarks, history, or enter URL")
+            .placeholder_text("filter tabs, bookmarks, history, or enter URL")
             .hexpand(true)
             .build();
+        entry.add_css_class("nvim-entry");
 
         let list_box = ListBox::new();
+        list_box.add_css_class("picker-list");
         list_box.set_selection_mode(SelectionMode::Single);
         list_box.set_activate_on_single_click(true);
 
@@ -65,12 +69,8 @@ impl Picker {
     }
 
     pub fn open(&self, source: PickerSource, items: Vec<PickerItem>) {
-        let title = match source {
-            PickerSource::All => "Picker (tabs, bookmarks, history)",
-            PickerSource::Bookmarks => "Bookmarks",
-            PickerSource::History => "History",
-        };
-        self.header.set_text(title);
+        self.header
+            .set_text(&format_picker_header(source, items.len()));
         *self.items.borrow_mut() = items;
         self.entry.set_text("");
         self.refresh();
@@ -164,11 +164,7 @@ impl Picker {
 }
 
 fn build_row(item: &PickerItem) -> ListBoxRow {
-    let badge_text = match item.kind {
-        PickerKind::Bookmark => "[B]",
-        PickerKind::History => "[H]",
-        PickerKind::Tab => "[T]",
-    };
+    let (kind_markup, title_markup, url_markup) = format_picker_row_markup(item);
 
     let row_box = GtkBox::new(Orientation::Horizontal, 8);
     row_box.set_margin_start(4);
@@ -176,29 +172,26 @@ fn build_row(item: &PickerItem) -> ListBoxRow {
     row_box.set_margin_top(2);
     row_box.set_margin_bottom(2);
 
-    let badge = Label::new(Some(badge_text));
-    badge.set_width_chars(3);
-    badge.set_halign(Align::Start);
+    let kind = Label::new(None);
+    kind.set_markup(&kind_markup);
+    kind.set_width_chars(8);
+    kind.set_halign(Align::Start);
 
-    let display_title = if item.title.trim().is_empty() {
-        &item.url
-    } else {
-        &item.title
-    };
-    let title = Label::new(Some(display_title));
+    let title = Label::new(None);
+    title.set_markup(&title_markup);
     title.set_halign(Align::Start);
     title.set_ellipsize(EllipsizeMode::End);
     title.set_max_width_chars(48);
 
-    row_box.append(&badge);
+    row_box.append(&kind);
     row_box.append(&title);
 
-    if !item.url.is_empty() && item.url != *display_title {
-        let url = Label::new(Some(&item.url));
+    if let Some(url_markup) = url_markup {
+        let url = Label::new(None);
+        url.set_markup(&url_markup);
         url.set_halign(Align::Start);
         url.set_hexpand(true);
         url.set_ellipsize(EllipsizeMode::End);
-        url.add_css_class("dim-label");
         row_box.append(&url);
     }
 

@@ -34,6 +34,7 @@ use crate::link_find;
 use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
+use crate::theme;
 
 const ZOOM_STEP: f64 = 0.1;
 const MIN_ZOOM: f64 = 0.25;
@@ -135,6 +136,7 @@ struct BrowserState {
     address_entry: Entry,
     stack: Stack,
     status_label: Label,
+    status_buffer_label: Label,
     command_bar: GtkBox,
     command_entry: Entry,
     find_bar: GtkBox,
@@ -188,16 +190,16 @@ pub fn open_window(
         .default_height(800)
         .build();
 
+    window.add_css_class("nvim-window");
     let root = GtkBox::new(Orientation::Vertical, 0);
 
-    // Compact top chrome bar: mode pill, container badge, tab strip, address bar.
+    // Compact top chrome bar: mode pill, container badge, workspace-style tabs, address bar.
     let top_bar = GtkBox::new(Orientation::Horizontal, 6);
-    top_bar.set_margin_start(6);
-    top_bar.set_margin_end(6);
-    top_bar.set_margin_top(4);
-    top_bar.set_margin_bottom(4);
+    top_bar.add_css_class("top-bar");
 
     let mode_label = Label::new(Some(Mode::Normal.short_label()));
+    mode_label.add_css_class("mode-pill");
+    mode_label.add_css_class("mode-normal");
     mode_label.set_width_chars(2);
     mode_label.set_halign(Align::Center);
 
@@ -206,20 +208,26 @@ pub fn open_window(
     } else {
         initial_container.as_str()
     }));
-    container_label.set_margin_end(4);
+    container_label.add_css_class("container-pill");
+    if private {
+        container_label.add_css_class("container-pill-private");
+    }
 
     let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
+    tab_strip.add_css_class("tab-strip");
     let tab_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
         .vscrollbar_policy(gtk4::PolicyType::Never)
-        .hexpand(true)
+        .hexpand(false)
         .child(&tab_strip)
         .build();
 
     let address_entry = Entry::builder()
-        .placeholder_text("Enter URL or search")
+        .placeholder_text("Enter URL or press <C-l> / i")
         .hexpand(true)
         .build();
+    address_entry.add_css_class("nvim-entry");
+    address_entry.set_editable(false);
 
     top_bar.append(&mode_label);
     top_bar.append(&container_label);
@@ -230,28 +238,36 @@ pub fn open_window(
     stack.set_vexpand(true);
     stack.set_hexpand(true);
 
-    // Compact bottom bar: revealable command and find bars plus status line.
+    // Compact Neovim-style bottom bar: always-visible `:` cmdline, find bar, statusline.
     let bottom_bar = GtkBox::new(Orientation::Vertical, 2);
-    bottom_bar.set_margin_start(6);
-    bottom_bar.set_margin_end(6);
-    bottom_bar.set_margin_top(2);
-    bottom_bar.set_margin_bottom(4);
+    bottom_bar.add_css_class("bottom-bar");
 
     let command_bar = GtkBox::new(Orientation::Horizontal, 4);
+    command_bar.add_css_class("command-bar");
     let command_prefix = Label::new(Some(":"));
-    let command_entry = Entry::builder().hexpand(true).build();
+    command_prefix.add_css_class("command-prefix");
+    let command_entry = Entry::builder()
+        .placeholder_text("command (press : or o)")
+        .hexpand(true)
+        .build();
+    command_entry.add_css_class("nvim-entry");
+    command_entry.set_editable(false);
     command_bar.append(&command_prefix);
     command_bar.append(&command_entry);
-    command_bar.set_visible(false);
+    command_bar.set_visible(true);
 
     let find_bar = GtkBox::new(Orientation::Horizontal, 4);
+    find_bar.add_css_class("find-bar");
     let find_prefix = Label::new(Some("/"));
+    find_prefix.add_css_class("find-prefix");
     let find_entry = Entry::builder()
         .placeholder_text("Find in page")
         .hexpand(true)
         .build();
+    find_entry.add_css_class("nvim-entry");
+    find_entry.set_editable(false);
     let find_count_label = Label::new(None);
-    find_count_label.add_css_class("dim-label");
+    find_count_label.add_css_class("find-count");
     find_count_label.set_margin_start(4);
     find_count_label.set_margin_end(4);
     find_bar.append(&find_prefix);
@@ -259,13 +275,26 @@ pub fn open_window(
     find_bar.append(&find_count_label);
     find_bar.set_visible(false);
 
+    let status_row = GtkBox::new(Orientation::Horizontal, 8);
+    status_row.add_css_class("status-row");
     let status_label = Label::new(Some("Ready"));
+    status_label.add_css_class("status-line");
     status_label.set_halign(Align::Start);
+    status_label.set_hexpand(true);
     status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+
+    let status_buffer_label = Label::new(Some("New Tab"));
+    status_buffer_label.add_css_class("status-buffer");
+    status_buffer_label.set_halign(Align::End);
+    status_buffer_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    status_buffer_label.set_max_width_chars(48);
+
+    status_row.append(&status_label);
+    status_row.append(&status_buffer_label);
 
     bottom_bar.append(&command_bar);
     bottom_bar.append(&find_bar);
-    bottom_bar.append(&status_label);
+    bottom_bar.append(&status_row);
 
     let picker = Picker::new();
 
@@ -294,6 +323,7 @@ pub fn open_window(
         address_entry: address_entry.clone(),
         stack,
         status_label,
+        status_buffer_label,
         command_bar,
         command_entry: command_entry.clone(),
         find_bar,
@@ -321,6 +351,12 @@ pub fn open_window(
         last_blocked_permission: None,
         inspector_open: HashMap::new(),
     }));
+
+    // Ensure initial mode pill classes and locked entry state are applied.
+    {
+        let mut st = state.borrow_mut();
+        set_mode(&mut st, Mode::Normal);
+    }
 
     if !private {
         session_coord.register_normal_window(window_id, &state);
@@ -427,7 +463,6 @@ pub fn open_window(
             entry.set_text("");
             let (rt, wv) = {
                 let mut st = state.borrow_mut();
-                st.command_bar.set_visible(false);
                 set_mode(&mut st, Mode::Normal);
                 let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
                 (Rc::clone(&st.runtime), wv)
@@ -500,14 +535,20 @@ pub fn open_window(
                 return Propagation::Proceed;
             };
 
-            let (picker_open, entry_focused, find_focused, mode, rt) = {
+            let (picker_open, entry_focused, cmd_focused, find_focused, mode, rt) = {
                 let st = state.borrow();
                 let picker_open = st.picker.is_visible();
+                let cmd_focused = st.command_entry.has_focus();
                 let find_focused = st.find_entry.has_focus();
-                let focused = st.command_entry.has_focus()
-                    || find_focused
-                    || st.address_entry.has_focus();
-                (picker_open, focused, find_focused, st.mode, Rc::clone(&st.runtime))
+                let focused = cmd_focused || find_focused || st.address_entry.has_focus();
+                (
+                    picker_open,
+                    focused,
+                    cmd_focused,
+                    find_focused,
+                    st.mode,
+                    Rc::clone(&st.runtime),
+                )
             };
 
             if picker_open {
@@ -549,7 +590,9 @@ pub fn open_window(
                     activate_picker(&state, new_tab);
                     return Propagation::Stop;
                 }
-                return Propagation::Proceed;
+                if mode == Mode::Insert {
+                    return Propagation::Proceed;
+                }
             }
 
             if entry_focused {
@@ -595,7 +638,9 @@ pub fn open_window(
                         } else {
                             (None, false)
                         };
-                        st.command_bar.set_visible(false);
+                        if st.command_entry.has_focus() {
+                            st.command_entry.set_text("");
+                        }
                         st.find_bar.set_visible(false);
                         if st.address_entry.has_focus() {
                             let current_url = st
@@ -620,7 +665,12 @@ pub fn open_window(
                     }
                     return Propagation::Stop;
                 }
-                return Propagation::Proceed;
+                let typing_allowed = mode == Mode::Insert
+                    || (mode == Mode::Command && cmd_focused)
+                    || (mode == Mode::Find && find_focused);
+                if typing_allowed {
+                    return Propagation::Proceed;
+                }
             }
 
             if mode == Mode::Hint {
@@ -681,9 +731,16 @@ pub fn open_window(
                 return Propagation::Proceed;
             }
 
+            let block_typing = mode == Mode::Normal && is_typing_key(&chord);
             let (result, effects) = rt.handle_key(mode, chord);
             match result {
-                KeyHandleResult::Unmatched => Propagation::Proceed,
+                KeyHandleResult::Unmatched => {
+                    if block_typing {
+                        Propagation::Stop
+                    } else {
+                        Propagation::Proceed
+                    }
+                }
                 KeyHandleResult::Pending | KeyHandleResult::Consumed => Propagation::Stop,
                 KeyHandleResult::Matched => {
                     drain_effects(&state, effects);
@@ -874,11 +931,13 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 .unwrap_or_else(|| "New Tab".to_string());
             let st_ref = Rc::clone(&state);
             let mut st = state.borrow_mut();
+            let active = is_active_tab(&st, tab_id);
             if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
-                tab.title = title;
+                tab.title = title.clone();
             }
             rebuild_tab_strip(&st_ref, &st);
-            if is_active_tab(&st, tab_id) {
+            if active {
+                st.status_buffer_label.set_text(&title);
                 sync_runtime_tab(&st);
             }
         });
@@ -1427,7 +1486,11 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 entry.set_position(-1);
             }
             HostEffect::FocusAddressBar => {
-                let entry = state.borrow().address_entry.clone();
+                let entry = {
+                    let mut st = state.borrow_mut();
+                    set_mode(&mut st, Mode::Insert);
+                    st.address_entry.clone()
+                };
                 entry.grab_focus();
                 entry.select_region(0, -1);
             }
@@ -1631,7 +1694,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }));
                     st.find_count_label.set_text("");
                     set_mode(&mut st, Mode::Find);
-                    st.command_bar.set_visible(false);
                     st.find_bar.set_visible(true);
                     let clear_wv = if prev_links && !links_only {
                         st.tabs.get(st.active_index).map(|t| t.web_view.clone())
@@ -1852,16 +1914,30 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
     }
 
     for (idx, tab) in st.tabs.iter().enumerate() {
-        let title = truncate_label(&tab.title, 24);
+        let num = idx + 1;
         let label = if tab.private {
-            format!("[P] {title}")
+            format!("{num}P")
         } else if tab.container.as_str() != "default" {
-            format!("[{}] {title}", tab.container.as_str())
+            format!("{num}·{}", tab.container.as_str())
         } else {
-            title
+            num.to_string()
         };
         let btn = Button::with_label(&label);
-        btn.set_has_frame(idx == st.active_index);
+        btn.add_css_class("ws-tab");
+        if idx == st.active_index {
+            btn.add_css_class("ws-tab-active");
+        }
+        if tab.private {
+            btn.add_css_class("ws-tab-private");
+        } else if tab.container.as_str() != "default" {
+            btn.add_css_class("ws-tab-container");
+        }
+        let tip = if tab.url.is_empty() {
+            tab.title.clone()
+        } else {
+            format!("{}\n{}", tab.title, tab.url)
+        };
+        btn.set_tooltip_text(Some(&tip));
         let state_ref = Rc::clone(state);
         btn.connect_clicked(move |_| {
             cancel_hints_if_active(&state_ref);
@@ -1973,9 +2049,8 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
     clear_link_find_if_active(state);
     let (picker, history, tab_items) = {
         let mut st = state.borrow_mut();
-        st.command_bar.set_visible(false);
         st.find_bar.set_visible(false);
-        set_mode(&mut st, Mode::Command);
+        set_mode(&mut st, Mode::Insert);
         let tab_items: Vec<PickerItem> = if source == PickerSource::All {
             st.tabs
                 .iter()
@@ -2140,7 +2215,6 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
 
     let (picker, hint_gen) = {
         let mut st = state.borrow_mut();
-        st.command_bar.set_visible(false);
         st.find_bar.set_visible(false);
         st.hint_input.clear();
         st.hint_gen = st.hint_gen.wrapping_add(1);
@@ -2383,6 +2457,12 @@ fn sync_active_tab_ui(st: &BrowserState) {
     if let Some(tab) = st.tabs.get(st.active_index) {
         st.stack.set_visible_child_name(&format!("tab-{}", tab.id));
         st.address_entry.set_text(&tab.url);
+        let display_title = if tab.title.trim().is_empty() {
+            tab.url.as_str()
+        } else {
+            tab.title.as_str()
+        };
+        st.status_buffer_label.set_text(display_title);
         if !st.window_private {
             st.container_label.set_text(tab.container.as_str());
         }
@@ -2605,6 +2685,32 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
 }
 
 fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode) {
+    if mode == PasswordMode::List {
+        let (win, runtime, url) = {
+            let st = state.borrow();
+            let url = st
+                .tabs
+                .get(st.active_index)
+                .map(|t| t.url.clone())
+                .unwrap_or_default();
+            (st.window.clone(), Rc::clone(&st.runtime), url)
+        };
+        let opts = runtime.options();
+        let resolved = passwords::resolve_provider(&opts.password_provider).map(|p| p.as_str());
+        let host = host_from_url(&url);
+        let markup = theme::format_password_tree_markup(
+            &opts.password_provider,
+            resolved,
+            host.as_deref(),
+            opts.password_db.as_deref(),
+            opts.password_command
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+        );
+        show_markup_window(&win, "Passwords", &markup);
+        return;
+    }
+
     if let PasswordMode::Generate(len_opt) = mode {
         let len = len_opt.unwrap_or(DEFAULT_PASSWORD_LEN);
         let generated = match generate_password(len) {
@@ -2787,7 +2893,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                         },
                     );
                 }
-                PasswordMode::Generate(_) => {}
+                PasswordMode::Generate(_) | PasswordMode::List => {}
             }
             glib::ControlFlow::Break
         }
@@ -2808,9 +2914,39 @@ fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) 
     });
 }
 
+fn is_typing_key(chord: &browser_core::KeyChord) -> bool {
+    if chord.mods.ctrl || chord.mods.alt || chord.mods.super_key {
+        return false;
+    }
+    matches!(
+        chord.key,
+        Key::Char(_) | Key::Space | Key::Backspace | Key::Delete
+    )
+}
+
+fn sync_entry_editability(entry: &Entry, editable: bool) {
+    entry.set_editable(editable);
+    if editable {
+        entry.remove_css_class("entry-locked");
+    } else {
+        entry.add_css_class("entry-locked");
+    }
+}
+
 fn set_mode(st: &mut BrowserState, mode: Mode) {
     st.mode = mode;
     st.mode_label.set_text(mode.short_label());
+    for cls in theme::MODE_CLASSES {
+        st.mode_label.remove_css_class(cls);
+    }
+    st.mode_label.add_css_class(theme::mode_css_class(mode));
+    let insert = mode == Mode::Insert;
+    let cmd = mode == Mode::Command;
+    let find = mode == Mode::Find;
+    sync_entry_editability(&st.address_entry, insert);
+    sync_entry_editability(&st.picker.entry, insert);
+    sync_entry_editability(&st.command_entry, insert || cmd);
+    sync_entry_editability(&st.find_entry, insert || find);
     st.runtime.set_mode(mode);
 }
 
@@ -2834,16 +2970,6 @@ fn adjust_zoom(state: &Rc<RefCell<BrowserState>>, delta: f64) {
 fn run_js(state: &Rc<RefCell<BrowserState>>, script: &str) {
     if let Some(wv) = active_webview(state) {
         wv.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
-    }
-}
-
-fn truncate_label(text: &str, max_chars: usize) -> String {
-    let mut chars = text.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        format!("{collected}...")
-    } else {
-        collected
     }
 }
 
@@ -2951,17 +3077,53 @@ fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {
     let win = ApplicationWindow::builder()
         .transient_for(parent)
         .title(title)
-        .default_width(640)
+        .default_width(680)
         .default_height(480)
         .build();
+    win.add_css_class("nvim-dialog");
 
     let text_view = TextView::builder()
         .editable(false)
         .monospace(true)
         .build();
+    text_view.add_css_class("nvim-textview");
     text_view.buffer().set_text(text);
 
     let scroll = ScrolledWindow::builder().child(&text_view).build();
+    scroll.add_css_class("nvim-scroll");
+    win.set_child(Some(&scroll));
+
+    let ctrl = EventControllerKey::new();
+    let win_ref = win.clone();
+    ctrl.connect_key_pressed(move |_, keyval, _, _| {
+        if keyval == gtk4::gdk::Key::Escape {
+            win_ref.close();
+            return Propagation::Stop;
+        }
+        Propagation::Proceed
+    });
+    win.add_controller(ctrl);
+    win.present();
+}
+
+fn show_markup_window(parent: &ApplicationWindow, title: &str, markup: &str) {
+    let win = ApplicationWindow::builder()
+        .transient_for(parent)
+        .title(title)
+        .default_width(680)
+        .default_height(420)
+        .build();
+    win.add_css_class("nvim-dialog");
+
+    let label = Label::new(None);
+    label.set_markup(markup);
+    label.set_selectable(true);
+    label.set_halign(Align::Start);
+    label.set_valign(Align::Start);
+    label.add_css_class("nvim-markup-view");
+
+    let scroll = ScrolledWindow::builder().child(&label).build();
+    scroll.add_css_class("nvim-scroll");
     win.set_child(Some(&scroll));
 
     let ctrl = EventControllerKey::new();
