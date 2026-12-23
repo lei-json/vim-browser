@@ -2,7 +2,7 @@ use std::fmt;
 
 use crate::config::ContainerId;
 use crate::fuzzy::PickerSource;
-use crate::keymap::{BindingInfo, CallbackId};
+use crate::keymap::CallbackId;
 use crate::mode::Mode;
 use crate::passwords::PasswordMode;
 use crate::permissions::PermissionKind;
@@ -46,21 +46,6 @@ pub enum HintMode {
     YankLink,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum LibraryKind {
-    Bookmarks,
-    History,
-}
-
-impl fmt::Display for LibraryKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            LibraryKind::Bookmarks => f.write_str("bookmarks"),
-            LibraryKind::History => f.write_str("history"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     // Tabs and windows
@@ -97,18 +82,15 @@ pub enum Action {
     ToggleDevTools,
     ViewSource,
     ToggleReader,
-    ToggleBookmarksBar,
     ToggleSidebar(SidebarKind),
     ToggleWhichKey,
     BookmarkPage,
     BookmarkAllTabs,
-    OpenLibrary(LibraryKind),
     OpenPicker(PickerSource),
     ToggleShield(ShieldArg),
     StartHints(HintMode),
     ClearSession,
     OpenDownloads,
-    ClearHistoryPrompt,
     SavePage,
     PrintPage,
     Password(PasswordMode),
@@ -175,12 +157,10 @@ impl Action {
             Action::ToggleDevTools => "toggle_devtools".to_string(),
             Action::ViewSource => "view_source".to_string(),
             Action::ToggleReader => "toggle_reader".to_string(),
-            Action::ToggleBookmarksBar => "toggle_bookmarks_bar".to_string(),
             Action::ToggleSidebar(kind) => format!("toggle_sidebar({kind})"),
             Action::ToggleWhichKey => "toggle_which_key".to_string(),
             Action::BookmarkPage => "bookmark_page".to_string(),
             Action::BookmarkAllTabs => "bookmark_all_tabs".to_string(),
-            Action::OpenLibrary(kind) => format!("open_library({kind})"),
             Action::OpenPicker(PickerSource::All) => "open_picker".to_string(),
             Action::OpenPicker(PickerSource::Bookmarks) => "open_picker(bookmarks)".to_string(),
             Action::OpenPicker(PickerSource::History) => "open_picker(history)".to_string(),
@@ -193,7 +173,6 @@ impl Action {
             Action::StartHints(HintMode::YankLink) => "yank_link_hint".to_string(),
             Action::ClearSession => "clear_session".to_string(),
             Action::OpenDownloads => "open_downloads".to_string(),
-            Action::ClearHistoryPrompt => "clear_history_prompt".to_string(),
             Action::SavePage => "save_page".to_string(),
             Action::PrintPage => "print_page".to_string(),
             Action::Password(PasswordMode::Fill) => "pw_fill".to_string(),
@@ -263,18 +242,15 @@ impl Action {
             Action::ToggleDevTools => HostEffect::ToggleDevTools,
             Action::ViewSource => HostEffect::ViewSource,
             Action::ToggleReader => HostEffect::ToggleReader,
-            Action::ToggleBookmarksBar => HostEffect::ToggleBookmarksBar,
             Action::ToggleSidebar(kind) => HostEffect::ToggleSidebar(*kind),
             Action::ToggleWhichKey => HostEffect::ToggleWhichKey,
             Action::BookmarkPage => HostEffect::BookmarkPage,
             Action::BookmarkAllTabs => HostEffect::BookmarkAllTabs,
-            Action::OpenLibrary(kind) => HostEffect::OpenLibrary(*kind),
             Action::OpenPicker(source) => HostEffect::OpenPicker(*source),
             Action::ToggleShield(arg) => HostEffect::ToggleShield(*arg),
             Action::StartHints(mode) => HostEffect::StartHints(*mode),
             Action::ClearSession => HostEffect::ClearSession,
             Action::OpenDownloads => HostEffect::OpenDownloads,
-            Action::ClearHistoryPrompt => HostEffect::ClearHistoryPrompt,
             Action::SavePage => HostEffect::SavePage,
             Action::PrintPage => HostEffect::PrintPage,
             Action::Password(mode) => HostEffect::Password(*mode),
@@ -330,7 +306,6 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "toggle_devtools" | "devtools" => Some(Action::ToggleDevTools),
         "view_source" => Some(Action::ViewSource),
         "reader" | "toggle_reader" => Some(Action::ToggleReader),
-        "toggle_bookmarks_bar" => Some(Action::ToggleBookmarksBar),
         "toggle_bookmarks_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Bookmarks)),
         "toggle_history_sidebar" => Some(Action::ToggleSidebar(SidebarKind::History)),
         "toggle_passwords_sidebar" => Some(Action::ToggleSidebar(SidebarKind::Passwords)),
@@ -338,9 +313,7 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "bookmark_page" | "bookmark" => Some(Action::BookmarkPage),
         "bookmark_all_tabs" => Some(Action::BookmarkAllTabs),
         "open_bookmarks" => Some(Action::OpenPicker(PickerSource::Bookmarks)),
-        "open_bookmarks_library" => Some(Action::OpenLibrary(LibraryKind::Bookmarks)),
         "open_history" => Some(Action::OpenPicker(PickerSource::History)),
-        "open_history_library" => Some(Action::OpenLibrary(LibraryKind::History)),
         "open_picker" | "picker" => Some(Action::OpenPicker(PickerSource::All)),
         "toggle_shield" | "shield" => Some(Action::ToggleShield(ShieldArg::Toggle)),
         "hints" | "start_hints" => Some(Action::StartHints(HintMode::Click)),
@@ -351,7 +324,6 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "yank_link_hint" | "hints_yank_link" => Some(Action::StartHints(HintMode::YankLink)),
         "clear_session" => Some(Action::ClearSession),
         "open_downloads" | "downloads" => Some(Action::OpenDownloads),
-        "clear_history_prompt" | "clear_history" => Some(Action::ClearHistoryPrompt),
         "save_page" => Some(Action::SavePage),
         "print_page" | "print" => Some(Action::PrintPage),
         "pw_fill" => Some(Action::Password(PasswordMode::Fill)),
@@ -436,18 +408,15 @@ pub enum HostEffect {
     ToggleDevTools,
     ViewSource,
     ToggleReader,
-    ToggleBookmarksBar,
     ToggleSidebar(SidebarKind),
     ToggleWhichKey,
     BookmarkPage,
     BookmarkAllTabs,
-    OpenLibrary(LibraryKind),
     OpenPicker(PickerSource),
     ToggleShield(ShieldArg),
     StartHints(HintMode),
     ClearSession,
     OpenDownloads,
-    ClearHistoryPrompt,
     SavePage,
     PrintPage,
     Password(PasswordMode),
@@ -477,7 +446,6 @@ pub enum HostEffect {
         enabled: bool,
     },
     PermissionCommand(PermAction),
-    ShowKeymapList(Vec<BindingInfo>),
 }
 
 #[cfg(test)]

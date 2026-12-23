@@ -116,12 +116,6 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
         "Open history picker",
     );
     bind(both, "<C-j>", Action::OpenDownloads, "Open downloads");
-    bind(
-        both,
-        "<C-S-Del>",
-        Action::ClearHistoryPrompt,
-        "Clear browsing history",
-    );
 
     // Zoom (Normal + Insert)
     bind(both, "<C-+>", Action::ZoomIn, "Zoom in");

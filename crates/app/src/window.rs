@@ -1751,9 +1751,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     },
                 );
             }
-            HostEffect::ToggleBookmarksBar => {
-                set_status(&state.borrow(), "Bookmarks bar is not built yet");
-            }
             HostEffect::ToggleSidebar(kind) => toggle_sidebar(state, kind),
             HostEffect::BookmarkPage => {
                 let bookmarked = {
@@ -1795,9 +1792,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     refresh_sidebar_if_open(state);
                 }
             }
-            HostEffect::OpenLibrary(kind) => {
-                set_status(&state.borrow(), &format!("{kind} library is not built yet"));
-            }
             HostEffect::OpenPicker(source) => open_picker(state, source),
             HostEffect::ToggleShield(arg) => toggle_shield(state, arg),
             HostEffect::StartHints(mode) => start_hints(state, mode),
@@ -1814,9 +1808,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     (st.window.clone(), st.downloads.format_report())
                 };
                 show_text_window(&win, "Downloads", &report);
-            }
-            HostEffect::ClearHistoryPrompt => {
-                set_status(&state.borrow(), "Clear history dialog is not built yet");
             }
             HostEffect::SavePage => save_active_page(state),
             HostEffect::PrintPage => {
@@ -1993,7 +1984,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::PermissionCommand(action) => handle_permission_command(state, action),
-            HostEffect::ToggleWhichKey | HostEffect::ShowKeymapList(_) => toggle_which_key(state),
+            HostEffect::ToggleWhichKey => toggle_which_key(state),
         }
     }
 }
