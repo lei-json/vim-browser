@@ -119,9 +119,21 @@ def parse_lines(lines: list[str]) -> tuple[set[str], set[str], int]:
         allow_match = ABP_ALLOW_RE.match(line)
         if allow_match:
             raw_domain, raw_opts = allow_match.group(1), allow_match.group(2)
+            # Do not subtract scoped allowlists ($document/$third-party) globally
+            # or allow bare multi-part public suffixes.
+            opts_lower = (raw_opts or "").lower()
+            if "document" in opts_lower or "third-party" in opts_lower:
+                skipped += 1
+                continue
             if options_subset_of(raw_opts, ALLOWED_ALLOWLIST_OPTIONS):
                 domain = raw_domain.strip().lower().rstrip(".")
-                if domain and "." in domain and not is_protected_domain(domain):
+                labels = domain.split(".") if domain else []
+                common_psl = {"co.uk", "org.uk", "com.au", "co.jp", "github.io", "gitlab.io", "vercel.app", "pages.dev", "netlify.app"}
+                if (
+                    len(labels) >= 2
+                    and domain not in common_psl
+                    and not is_protected_domain(domain)
+                ):
                     allowed.add(domain)
                 continue
             skipped += 1
@@ -186,10 +198,16 @@ def validate_chunk_json(payload: str, max_rules: int) -> int:
     return len(parsed)
 
 
+MAX_FETCH_BYTES = 25 * 1024 * 1024
+
+
 def fetch_url(url: str) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "browser-filter-updater/1.0"})
     with urllib.request.urlopen(req, timeout=30) as resp:
-        return resp.read().decode("utf-8", errors="replace")
+        data = resp.read(MAX_FETCH_BYTES + 1)
+        if len(data) > MAX_FETCH_BYTES:
+            raise ValueError(f"response exceeds {MAX_FETCH_BYTES} bytes")
+        return data.decode("utf-8", errors="replace")
 
 
 def raw_filename_for_input(path: Path) -> str:
@@ -310,6 +328,12 @@ def main(argv: list[str]) -> int:
             total_skipped += skipped
             if args.save_raw:
                 dest_name = raw_filename_for_input(path)
+                existing_names = {name for name, _ in raw_payloads}
+                suffix = 1
+                base_stem = dest_name[:-4] if dest_name.endswith(".txt") else dest_name
+                while dest_name in existing_names:
+                    dest_name = f"{base_stem}-{suffix}.txt"
+                    suffix += 1
                 dest_path = (args.output_dir / dest_name).resolve()
                 if path.resolve() != dest_path:
                     raw_payloads.append((dest_name, raw_text))
