@@ -107,8 +107,11 @@ pub fn upgrade_to_https(url: &str) -> String {
         return url.to_string();
     };
 
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
+    if authority.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return url.to_string();
+    }
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, hp)| hp);
@@ -180,12 +183,21 @@ fn is_local_or_private_host(host: &str) -> bool {
 }
 
 fn is_local_ipv4(ip: Ipv4Addr) -> bool {
-    ip.is_loopback() || ip.is_private() || ip.is_link_local()
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+    let is_this_net = octets[0] == 0;
+    ip.is_loopback()
+        || ip.is_private()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || is_this_net
+        || is_cgnat
 }
 
 fn is_local_ipv6(ip: Ipv6Addr) -> bool {
     let seg0 = ip.segments()[0];
     ip.is_loopback()
+        || ip.is_unspecified()
         || (seg0 & 0xffc0) == 0xfe80
         || (seg0 & 0xfe00) == 0xfc00
         || ip.to_ipv4_mapped().is_some_and(is_local_ipv4)

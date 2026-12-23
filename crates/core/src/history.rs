@@ -150,12 +150,19 @@ impl HistoryStore {
     }
 
     pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
-        if url.trim().is_empty() {
+        const MAX_URL_LEN: usize = 4096;
+        const MAX_HISTORY_ROWS: i64 = 10_000;
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed == "about:blank" || trimmed.len() > MAX_URL_LEN {
             return Ok(());
         }
         self.conn.execute(
             "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-            params![url, title, unix_now()],
+            params![trimmed, title, unix_now()],
+        )?;
+        self.conn.execute(
+            "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?1)",
+            params![MAX_HISTORY_ROWS],
         )?;
         Ok(())
     }

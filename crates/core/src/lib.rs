@@ -21,7 +21,7 @@ pub use command::{CommandParseError, ParsedCommand, ZoomArg, parse_command};
 pub use config::{ContainerDirs, ContainerError, ContainerId, Options, XdgPaths};
 pub use defaults::load_firefox_defaults;
 pub use downloads::{sanitize_filename, unique_download_path};
-pub use filters::{STARTER_FILTERS_JSON, host_from_url};
+pub use filters::{STARTER_FILTERS_JSON, UrlOrigin, host_from_url, origin_from_url, parse_origin};
 pub use fuzzy::{PickerItem, PickerKind, PickerMatch, PickerSource, fuzzy_score, rank_picker_items};
 pub use history::{BookmarkEntry, HistoryEntry, HistoryStore, SessionTab};
 pub use key::{Key, KeyChord, KeyParseError, KeySeq, Modifiers, parse_key_seq};

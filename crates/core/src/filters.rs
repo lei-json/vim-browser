@@ -27,43 +27,141 @@ pub const STARTER_FILTERS_JSON: &str = r#"[
   {"trigger":{"url-filter":"^https?://([^/]+\\.)?connect\\.facebook\\.net[:/]","load-type":["third-party"]},"action":{"type":"block"}}
 ]"#;
 
-/// Extracts the lowercase host from an `http://` or `https://` URL.
-///
-/// Strips userinfo, port, path, query, and fragment, and preserves bracketed
-/// IPv6 literals such as `[::1]`. Returns `None` for non-HTTP(S) schemes and
-/// empty or malformed authorities.
-pub fn host_from_url(url: &str) -> Option<String> {
-    let trimmed = url.trim();
-    let rest = if let Some(after) = trimmed
-        .get(..7)
-        .filter(|s| s.eq_ignore_ascii_case("http://"))
-        .map(|_| &trimmed[7..])
-    {
-        after
-    } else {
-        trimmed
-            .get(..8)
-            .filter(|s| s.eq_ignore_ascii_case("https://"))
-            .map(|_| &trimmed[8..])?
-    };
+/// Parsed HTTP(S)/WS(S) origin with normalized lowercase scheme, host, and effective port.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UrlOrigin {
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+}
 
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+impl UrlOrigin {
+    pub fn as_key(&self) -> String {
+        format!("{}://{}:{}", self.scheme, self.host, self.port)
+    }
+}
+
+/// Parses an `http://`, `https://`, `ws://`, or `wss://` URL origin strictly.
+///
+/// Stops authority scanning at `/`, `\`, `?`, or `#` (matching WHATWG URL
+/// separators), strips userinfo, rejects control characters/whitespace/invalid
+/// hostnames, and preserves bracketed IPv6 literals such as `[::1]`.
+pub fn parse_origin(url: &str) -> Option<UrlOrigin> {
+    let trimmed = url.trim();
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let (scheme, default_port, rest) = strip_supported_scheme(trimmed)?;
+    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
     if host_port.is_empty() {
         return None;
     }
 
-    let host = if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        &host_port[..=end]
+    let (host_raw, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let (inner, after) = after_bracket.split_once(']')?;
+        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else {
+            let p_str = after.strip_prefix(':')?;
+            p_str.parse::<u16>().ok()?
+        };
+        (format!("[{}]", inner.to_ascii_lowercase()), port)
     } else {
-        host_port.split(':').next().unwrap_or("")
+        let (h, port) = match host_port.split_once(':') {
+            Some((h, p_str)) if !p_str.is_empty() => (h, p_str.parse::<u16>().ok()?),
+            Some((h, _)) => (h, default_port),
+            None => (host_port, default_port),
+        };
+        let normalized = h.trim_end_matches('.').to_ascii_lowercase();
+        if !is_valid_hostname(&normalized) {
+            return None;
+        }
+        (normalized, port)
     };
 
-    if host.is_empty() || host == "[]" {
-        None
+    Some(UrlOrigin {
+        scheme: scheme.to_string(),
+        host: host_raw,
+        port,
+    })
+}
+
+fn strip_supported_scheme(input: &str) -> Option<(&'static str, u16, &str)> {
+    let bytes = input.as_bytes();
+    if bytes
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(("http", 80, &input[7..]))
+    } else if bytes
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(("https", 443, &input[8..]))
+    } else if bytes
+        .get(..5)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"ws://"))
+    {
+        Some(("ws", 80, &input[5..]))
+    } else if bytes
+        .get(..6)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"wss://"))
+    {
+        Some(("wss", 443, &input[6..]))
     } else {
-        Some(host.to_ascii_lowercase())
+        None
+    }
+}
+
+fn is_valid_hostname(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 {
+        return false;
+    }
+    if host.parse::<std::net::Ipv4Addr>().is_ok() {
+        return true;
+    }
+    for label in host.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return false;
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return false;
+        }
+        if !label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Extracts the normalized full origin key (`scheme://host:port`) for `http(s)` URLs.
+pub fn origin_from_url(url: &str) -> Option<String> {
+    let origin = parse_origin(url)?;
+    if matches!(origin.scheme.as_str(), "http" | "https") {
+        Some(origin.as_key())
+    } else {
+        None
+    }
+}
+
+/// Extracts the lowercase host from an `http://` or `https://` URL.
+///
+/// Strips userinfo, port, path, query, and fragment, stops authority scanning
+/// at backslashes, rejects invalid hostnames/control characters, and preserves
+/// bracketed IPv6 literals such as `[::1]`.
+pub fn host_from_url(url: &str) -> Option<String> {
+    let origin = parse_origin(url)?;
+    if matches!(origin.scheme.as_str(), "http" | "https") {
+        Some(origin.host)
+    } else {
+        None
     }
 }
 
