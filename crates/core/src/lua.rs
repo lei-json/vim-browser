@@ -378,6 +378,7 @@ impl BrowserRuntime {
                 self.push_effect(HostEffect::SetTabJs { tab_id, enabled });
             }
             ParsedCommand::Shield(arg) => self.push_effect(HostEffect::ToggleShield(arg)),
+            ParsedCommand::ShieldUpdate => self.push_effect(HostEffect::UpdateFilters),
             ParsedCommand::Pick => self.push_effect(HostEffect::OpenPicker(PickerSource::All)),
             ParsedCommand::SessionClear => self.push_effect(HostEffect::ClearSession),
             ParsedCommand::Sidebar(kind) => self.push_effect(HostEffect::ToggleSidebar(kind)),

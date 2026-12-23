@@ -41,6 +41,7 @@ pub enum ParsedCommand {
     Zoom(ZoomArg),
     Js(bool),
     Shield(ShieldArg),
+    ShieldUpdate,
     Pick,
     SessionClear,
     Sidebar(SidebarKind),
@@ -184,9 +185,10 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             "" | "toggle" => Ok(ParsedCommand::Shield(ShieldArg::Toggle)),
             "on" | "true" | "enable" | "1" => Ok(ParsedCommand::Shield(ShieldArg::On)),
             "off" | "false" | "disable" | "0" => Ok(ParsedCommand::Shield(ShieldArg::Off)),
+            "update" | "refresh" => Ok(ParsedCommand::ShieldUpdate),
             _ => Err(CommandParseError::InvalidArg {
                 cmd: "shield",
-                detail: format!("expected on, off, or toggle (got '{rest}')"),
+                detail: format!("expected on, off, toggle, or update (got '{rest}')"),
             }),
         },
         "pick" | "picker" => Ok(ParsedCommand::Pick),
@@ -414,6 +416,10 @@ mod tests {
         assert_eq!(
             parse_command(":shield off").unwrap(),
             ParsedCommand::Shield(ShieldArg::Off)
+        );
+        assert_eq!(
+            parse_command(":shield update").unwrap(),
+            ParsedCommand::ShieldUpdate
         );
         assert_eq!(parse_command(":pick").unwrap(), ParsedCommand::Pick);
         assert_eq!(parse_command(":picker").unwrap(), ParsedCommand::Pick);

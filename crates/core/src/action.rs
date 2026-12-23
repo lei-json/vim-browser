@@ -90,6 +90,7 @@ pub enum Action {
     BookmarkAllTabs,
     OpenPicker(PickerSource),
     ToggleShield(ShieldArg),
+    UpdateFilters,
     StartHints(HintMode),
     ClearSession,
     SavePage,
@@ -168,6 +169,7 @@ impl Action {
             Action::ToggleShield(ShieldArg::On) => "shield_on".to_string(),
             Action::ToggleShield(ShieldArg::Off) => "shield_off".to_string(),
             Action::ToggleShield(ShieldArg::Toggle) => "toggle_shield".to_string(),
+            Action::UpdateFilters => "update_filters".to_string(),
             Action::StartHints(HintMode::Click) => "start_hints".to_string(),
             Action::StartHints(HintMode::NewTab) => "hints_new_tab".to_string(),
             Action::StartHints(HintMode::YankText) => "yank_hint".to_string(),
@@ -248,6 +250,7 @@ impl Action {
             Action::BookmarkAllTabs => HostEffect::BookmarkAllTabs,
             Action::OpenPicker(source) => HostEffect::OpenPicker(*source),
             Action::ToggleShield(arg) => HostEffect::ToggleShield(*arg),
+            Action::UpdateFilters => HostEffect::UpdateFilters,
             Action::StartHints(mode) => HostEffect::StartHints(*mode),
             Action::ClearSession => HostEffect::ClearSession,
             Action::SavePage => HostEffect::SavePage,
@@ -318,6 +321,7 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "open_history" => Some(Action::ToggleSidebar(SidebarKind::History)),
         "open_picker" | "picker" => Some(Action::OpenPicker(PickerSource::All)),
         "toggle_shield" | "shield" => Some(Action::ToggleShield(ShieldArg::Toggle)),
+        "update_filters" | "shield_update" => Some(Action::UpdateFilters),
         "hints" | "start_hints" => Some(Action::StartHints(HintMode::Click)),
         "hints_new_tab" => Some(Action::StartHints(HintMode::NewTab)),
         "yank_hint" | "yank_text_hint" | "hints_yank" => {
@@ -415,6 +419,7 @@ pub enum HostEffect {
     BookmarkAllTabs,
     OpenPicker(PickerSource),
     ToggleShield(ShieldArg),
+    UpdateFilters,
     StartHints(HintMode),
     ClearSession,
     SavePage,
@@ -466,6 +471,14 @@ mod tests {
         assert_eq!(
             parse_action_name("shield"),
             Some(Action::ToggleShield(ShieldArg::Toggle))
+        );
+        assert_eq!(
+            parse_action_name("shield_update"),
+            Some(Action::UpdateFilters)
+        );
+        assert_eq!(
+            Action::UpdateFilters.to_host_effect(),
+            Some(HostEffect::UpdateFilters)
         );
         assert_eq!(
             parse_action_name("open_picker"),
