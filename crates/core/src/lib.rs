@@ -33,4 +33,7 @@ pub use passwords::{
     parse_credential_output, suggest_save_filename,
 };
 pub use permissions::PermissionKind;
-pub use url::{resolve_input, sanitize_navigation_url, strip_tracking_params, upgrade_to_https};
+pub use url::{
+    parse_ipv4_liberal, resolve_input, sanitize_navigation_url, strip_tracking_params,
+    upgrade_to_https,
+};

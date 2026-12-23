@@ -62,15 +62,29 @@ pub fn strip_tracking_params(url: &str) -> String {
         return url.to_string();
     };
 
-    let mut kept = Vec::new();
+    let mut kept: Vec<(Option<char>, &str)> = Vec::new();
     let mut dropped = false;
-    for pair in query.split('&') {
-        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
-        if is_tracking_param(key) {
-            dropped = true;
-        } else {
-            kept.push(pair);
+    let mut delim: Option<char> = None;
+    let mut start = 0usize;
+    for (idx, ch) in query.char_indices() {
+        if ch == '&' || ch == ';' {
+            let pair = &query[start..idx];
+            let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+            if is_tracking_param(key) {
+                dropped = true;
+            } else {
+                kept.push((delim, pair));
+            }
+            delim = Some(ch);
+            start = idx + 1;
         }
+    }
+    let last_pair = &query[start..];
+    let last_key = last_pair.split_once('=').map_or(last_pair, |(k, _)| k);
+    if is_tracking_param(last_key) {
+        dropped = true;
+    } else {
+        kept.push((delim, last_pair));
     }
 
     if !dropped {
@@ -81,9 +95,9 @@ pub fn strip_tracking_params(url: &str) -> String {
     out.push_str(base);
     if !kept.is_empty() {
         out.push('?');
-        for (i, pair) in kept.iter().enumerate() {
+        for (i, (orig_delim, pair)) in kept.iter().enumerate() {
             if i > 0 {
-                out.push('&');
+                out.push(orig_delim.unwrap_or('&'));
             }
             out.push_str(pair);
         }
@@ -158,7 +172,8 @@ fn is_http_scheme(url: &str) -> bool {
 }
 
 fn is_tracking_param(key: &str) -> bool {
-    if key
+    let decoded = percent_decode_ascii(key);
+    if decoded
         .as_bytes()
         .get(..4)
         .is_some_and(|p| p.eq_ignore_ascii_case(b"utm_"))
@@ -167,13 +182,99 @@ fn is_tracking_param(key: &str) -> bool {
     }
     TRACKING_PARAMS
         .iter()
-        .any(|known| key.eq_ignore_ascii_case(known))
+        .any(|known| decoded.eq_ignore_ascii_case(known))
+}
+
+fn percent_decode_ascii(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Parses standard dotted-quad as well as WHATWG non-canonical IPv4 forms
+/// (decimal integer, `0x` hex, `0`-prefixed octal, and 1..=4-part shorthand).
+pub fn parse_ipv4_liberal(host: &str) -> Option<Ipv4Addr> {
+    let trimmed = host.trim_end_matches('.');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in &parts {
+        if part.is_empty() {
+            return None;
+        }
+        let val = if let Some(hex) = part
+            .strip_prefix("0x")
+            .or_else(|| part.strip_prefix("0X"))
+        {
+            if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            u64::from_str_radix(hex, 16).ok()?
+        } else if part.len() > 1 && part.starts_with('0') {
+            if !part.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+                return None;
+            }
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            if !part.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            part.parse::<u64>().ok()?
+        };
+        numbers.push(val);
+    }
+    let last = *numbers.last()?;
+    for &n in &numbers[..numbers.len() - 1] {
+        if n > 255 {
+            return None;
+        }
+    }
+    let remaining_bits = 8 * (5 - numbers.len() as u32);
+    if last >= (1u64 << remaining_bits) {
+        return None;
+    }
+    let mut ipv4 = last;
+    for (i, &n) in numbers[..numbers.len() - 1].iter().enumerate() {
+        let shift = 8 * (3 - i as u32);
+        ipv4 += n << shift;
+    }
+    Some(Ipv4Addr::from(ipv4 as u32))
 }
 
 fn is_local_or_private_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
     if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
         return true;
+    }
+    if let Some(v4) = parse_ipv4_liberal(host) {
+        return is_local_ipv4(v4);
     }
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(ip)) => is_local_ipv4(ip),
@@ -212,6 +313,11 @@ fn has_explicit_scheme(input: &str) -> bool {
         || lower.starts_with("data:")
         || lower.starts_with("blob:")
         || lower.starts_with("view-source:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("ftp://")
+        || lower.starts_with("ws://")
+        || lower.starts_with("wss://")
 }
 
 fn is_localhost_or_ip(input: &str) -> bool {
@@ -323,6 +429,14 @@ mod tests {
             strip_tracking_params("http://example.com/?utm_source=x"),
             "http://example.com/"
         );
+        assert_eq!(
+            strip_tracking_params("https://example.com/p?%75tm_source=enc&id=1;%66bclid=2;ok=3"),
+            "https://example.com/p?id=1;ok=3"
+        );
+        assert_eq!(
+            strip_tracking_params("https://example.com/p?id=1;utm_campaign=x;k=2"),
+            "https://example.com/p?id=1;k=2"
+        );
     }
 
     #[test]
@@ -356,11 +470,25 @@ mod tests {
             "http://172.16.0.1/",
             "http://172.31.255.254/",
             "http://[::1]:8080/a",
+            "http://[::0001]:8080/a",
+            "http://[::ffff:127.0.0.1]:8080/a",
+            "http://[::ffff:7f00:1]:8080/a",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://0177.0.0.1/",
             "http://[fe80::1]/a",
             "http://[fd00::1]/a",
         ] {
             assert_eq!(upgrade_to_https(local), local, "should skip {local}");
         }
+        assert_eq!(parse_ipv4_liberal("0x01754a90"), Some(Ipv4Addr::new(1, 117, 74, 144)));
+        assert_eq!(parse_ipv4_liberal("24464016"), Some(Ipv4Addr::new(1, 117, 74, 144)));
+        assert_eq!(parse_ipv4_liberal("01.0165.0112.0220"), Some(Ipv4Addr::new(1, 117, 74, 144)));
+        assert_eq!(parse_ipv4_liberal("127.1"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_ipv4_liberal("0x7f000001"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_ipv4_liberal("2130706433"), Some(Ipv4Addr::new(127, 0, 0, 1)));
+        assert_eq!(parse_ipv4_liberal("example.com"), None);
         assert_eq!(
             upgrade_to_https("http://172.15.0.1/"),
             "https://172.15.0.1/"

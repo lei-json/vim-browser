@@ -213,7 +213,16 @@ pub fn parse_credential_output(raw: &str) -> Option<PasswordEntry> {
     }
 
     if let (Some(pass_idx), Some(pass_val)) = (kv_pass_idx, kv_pass) {
-        let preceded_by_headers = lines[..pass_idx].iter().all(|l| l.is_empty() || l.contains(':'));
+        let preceded_by_headers = lines[..pass_idx].iter().all(|l| {
+            let trimmed = l.trim();
+            if trimmed.is_empty() {
+                return true;
+            }
+            let Some((key, _)) = trimmed.split_once(':') else {
+                return false;
+            };
+            is_known_credential_header_key(key)
+        });
         if kv_user.is_some() || pass_idx == 0 || preceded_by_headers {
             if pass_val.is_empty() {
                 return None;
@@ -234,6 +243,36 @@ pub fn parse_credential_output(raw: &str) -> Option<PasswordEntry> {
         username: first_user.unwrap_or_default(),
         password: first_line.to_string(),
     })
+}
+
+fn is_known_credential_header_key(raw_key: &str) -> bool {
+    matches!(
+        raw_key.trim().to_ascii_lowercase().as_str(),
+        "username"
+            | "user"
+            | "login"
+            | "title"
+            | "url"
+            | "uri"
+            | "host"
+            | "hostname"
+            | "site"
+            | "notes"
+            | "note"
+            | "email"
+            | "id"
+            | "uuid"
+            | "totp"
+            | "otp"
+            | "folder"
+            | "tags"
+            | "group"
+            | "created"
+            | "updated"
+            | "modified"
+            | "autotype"
+            | "icon"
+    )
 }
 
 /// Builds a sanitized save filename, appending `.html` when no recognized text
@@ -352,6 +391,13 @@ mod tests {
             Some(PasswordEntry {
                 username: "dave".to_string(),
                 password: "my:colon:pass".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_credential_output("my:pass\nPassword: hint\n"),
+            Some(PasswordEntry {
+                username: String::new(),
+                password: "my:pass".to_string(),
             })
         );
         assert_eq!(parse_credential_output(""), None);

@@ -151,14 +151,16 @@ impl HistoryStore {
 
     pub fn record_visit(&self, url: &str, title: &str) -> Result<()> {
         const MAX_URL_LEN: usize = 4096;
+        const MAX_TITLE_LEN: usize = 512;
         const MAX_HISTORY_ROWS: i64 = 10_000;
         let trimmed = url.trim();
         if trimmed.is_empty() || trimmed == "about:blank" || trimmed.len() > MAX_URL_LEN {
             return Ok(());
         }
+        let capped_title: String = title.chars().take(MAX_TITLE_LEN).collect();
         self.conn.execute(
             "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
-            params![trimmed, title, unix_now()],
+            params![trimmed, capped_title, unix_now()],
         )?;
         self.conn.execute(
             "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?1)",
@@ -168,13 +170,17 @@ impl HistoryStore {
     }
 
     pub fn add_bookmark(&self, url: &str, title: &str) -> Result<()> {
-        if url.trim().is_empty() {
+        const MAX_URL_LEN: usize = 4096;
+        const MAX_TITLE_LEN: usize = 512;
+        let trimmed = url.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
             return Ok(());
         }
+        let capped_title: String = title.chars().take(MAX_TITLE_LEN).collect();
         self.conn.execute(
             "INSERT INTO bookmarks (url, title, created_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(url) DO UPDATE SET title = excluded.title",
-            params![url, title, unix_now()],
+            params![trimmed, capped_title, unix_now()],
         )?;
         Ok(())
     }
@@ -624,5 +630,22 @@ mod tests {
             store.list_permissions_for_host("example.com").unwrap(),
             vec!["clipboard".to_string()]
         );
+    }
+
+    #[test]
+    fn caps_history_and_bookmark_title_and_url_lengths() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let huge_title = "a".repeat(10_000);
+        store.record_visit("https://example.com/a", &huge_title).unwrap();
+        let hist = store.recent_history(1).unwrap();
+        assert_eq!(hist[0].title.len(), 512);
+
+        store.add_bookmark("https://example.com/b", &huge_title).unwrap();
+        let bms = store.list_bookmarks().unwrap();
+        assert_eq!(bms[0].title.len(), 512);
+
+        let huge_url = format!("https://example.com/{}", "x".repeat(5000));
+        store.add_bookmark(&huge_url, "too long").unwrap();
+        assert_eq!(store.list_bookmarks().unwrap().len(), 1);
     }
 }

@@ -53,6 +53,9 @@ pub fn parse_origin(url: &str) -> Option<UrlOrigin> {
     }
     let (scheme, default_port, rest) = strip_supported_scheme(trimmed)?;
     let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or("");
+    if authority.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return None;
+    }
     let host_port = authority.rsplit('@').next().unwrap_or("");
     if host_port.is_empty() {
         return None;
@@ -60,16 +63,14 @@ pub fn parse_origin(url: &str) -> Option<UrlOrigin> {
 
     let (host_raw, port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
         let (inner, after) = after_bracket.split_once(']')?;
-        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
-            return None;
-        }
+        let ip = inner.parse::<std::net::Ipv6Addr>().ok()?;
         let port = if after.is_empty() {
             default_port
         } else {
             let p_str = after.strip_prefix(':')?;
             p_str.parse::<u16>().ok()?
         };
-        (format!("[{}]", inner.to_ascii_lowercase()), port)
+        (format!("[{ip}]"), port)
     } else {
         let (h, port) = match host_port.split_once(':') {
             Some((h, p_str)) if !p_str.is_empty() => (h, p_str.parse::<u16>().ok()?),
@@ -234,9 +235,22 @@ mod tests {
             Some("[::1]".to_string())
         );
         assert_eq!(
+            host_from_url("http://[::0001]:8080/test"),
+            Some("[::1]".to_string())
+        );
+        assert_eq!(
+            origin_from_url("http://[::0001]:8080/test"),
+            Some("http://[::1]:8080".to_string())
+        );
+        assert_eq!(
+            host_from_url("http://[::ffff:7f00:1]/test"),
+            Some("[::ffff:127.0.0.1]".to_string())
+        );
+        assert_eq!(
             host_from_url("https://[2001:DB8::1]/"),
             Some("[2001:db8::1]".to_string())
         );
+        assert_eq!(host_from_url("http://evil.example bad/"), None);
         assert_eq!(host_from_url("http://[::1"), None);
         assert_eq!(host_from_url("about:blank"), None);
         assert_eq!(host_from_url("file:///tmp/index.html"), None);
