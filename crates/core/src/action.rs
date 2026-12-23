@@ -314,8 +314,8 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "which_key" | "toggle_which_key" | "whichkey" | "keymaps" => Some(Action::ToggleWhichKey),
         "bookmark_page" | "bookmark" => Some(Action::BookmarkPage),
         "bookmark_all_tabs" => Some(Action::BookmarkAllTabs),
-        "open_bookmarks" => Some(Action::OpenPicker(PickerSource::Bookmarks)),
-        "open_history" => Some(Action::OpenPicker(PickerSource::History)),
+        "open_bookmarks" => Some(Action::ToggleSidebar(SidebarKind::Bookmarks)),
+        "open_history" => Some(Action::ToggleSidebar(SidebarKind::History)),
         "open_picker" | "picker" => Some(Action::OpenPicker(PickerSource::All)),
         "toggle_shield" | "shield" => Some(Action::ToggleShield(ShieldArg::Toggle)),
         "hints" | "start_hints" => Some(Action::StartHints(HintMode::Click)),
@@ -473,11 +473,11 @@ mod tests {
         );
         assert_eq!(
             parse_action_name("open_history"),
-            Some(Action::OpenPicker(PickerSource::History))
+            Some(Action::ToggleSidebar(SidebarKind::History))
         );
         assert_eq!(
             parse_action_name("open_bookmarks"),
-            Some(Action::OpenPicker(PickerSource::Bookmarks))
+            Some(Action::ToggleSidebar(SidebarKind::Bookmarks))
         );
         assert_eq!(
             parse_action_name("which_key"),

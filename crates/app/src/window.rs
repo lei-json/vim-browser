@@ -2284,31 +2284,25 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
     }
     cancel_hints_if_active(state);
     clear_link_find_if_active(state);
-    let (picker, history, tab_items) = {
+    let (picker, history, mut items) = {
         let mut st = state.borrow_mut();
         st.find_bar.set_visible(false);
         set_mode(&mut st, Mode::Insert);
-        let tab_items: Vec<PickerItem> = if source == PickerSource::All {
-            st.tabs
-                .iter()
-                .map(|tab| PickerItem {
-                    kind: PickerKind::Tab,
-                    title: tab.title.clone(),
-                    url: tab.url.clone(),
-                    tab_id: Some(tab.id),
-                    container: Some(tab.container.clone()),
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let tab_items: Vec<PickerItem> = st
+            .tabs
+            .iter()
+            .map(|tab| PickerItem {
+                kind: PickerKind::Tab,
+                title: tab.title.clone(),
+                url: tab.url.clone(),
+                tab_id: Some(tab.id),
+                container: Some(tab.container.clone()),
+            })
+            .collect();
         (Rc::clone(&st.picker), Rc::clone(&st.history), tab_items)
     };
 
-    let mut items = tab_items;
-    if matches!(source, PickerSource::All | PickerSource::Bookmarks)
-        && let Ok(bookmarks) = history.list_bookmarks()
-    {
+    if let Ok(bookmarks) = history.list_bookmarks() {
         items.extend(bookmarks.into_iter().map(|b| PickerItem {
             kind: PickerKind::Bookmark,
             title: b.title,
@@ -2317,9 +2311,7 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
             container: None,
         }));
     }
-    if matches!(source, PickerSource::All | PickerSource::History)
-        && let Ok(entries) = history.deduped_history(PICKER_HISTORY_LIMIT)
-    {
+    if let Ok(entries) = history.deduped_history(PICKER_HISTORY_LIMIT) {
         items.extend(entries.into_iter().map(|h| PickerItem {
             kind: PickerKind::History,
             title: h.title,
@@ -2329,7 +2321,7 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
         }));
     }
 
-    picker.open(source, items);
+    picker.open(items);
 }
 
 fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
@@ -3519,7 +3511,7 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
     if show {
         sidebar.show(kind, data);
     } else {
-        sidebar.render(kind, data);
+        sidebar.render(data);
     }
 }
 

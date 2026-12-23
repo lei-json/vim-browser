@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
 
-use crate::action::{Action, HostEffect, SidebarKind, parse_action_name};
+use crate::action::{Action, HostEffect, parse_action_name};
 use crate::command::{ParsedCommand, ZoomArg, parse_command};
 use crate::config::{ContainerId, Options, XdgPaths};
 use crate::defaults::load_firefox_defaults;
@@ -379,26 +379,15 @@ impl BrowserRuntime {
             }
             ParsedCommand::Shield(arg) => self.push_effect(HostEffect::ToggleShield(arg)),
             ParsedCommand::Pick => self.push_effect(HostEffect::OpenPicker(PickerSource::All)),
-            ParsedCommand::History => {
-                self.push_effect(HostEffect::ToggleSidebar(SidebarKind::History));
-            }
-            ParsedCommand::Bookmarks => {
-                self.push_effect(HostEffect::ToggleSidebar(SidebarKind::Bookmarks));
-            }
             ParsedCommand::SessionClear => self.push_effect(HostEffect::ClearSession),
-            ParsedCommand::Downloads => {
-                self.push_effect(HostEffect::ToggleSidebar(SidebarKind::Downloads));
-            }
             ParsedCommand::Sidebar(kind) => self.push_effect(HostEffect::ToggleSidebar(kind)),
             ParsedCommand::Hint(mode) => self.push_effect(HostEffect::StartHints(mode)),
             ParsedCommand::Perm(action) => self.push_effect(HostEffect::PermissionCommand(action)),
-            ParsedCommand::Bookmark(_) => self.push_effect(HostEffect::BookmarkPage),
+            ParsedCommand::Bookmark => self.push_effect(HostEffect::BookmarkPage),
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
             ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
             ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
-            ParsedCommand::WhichKey | ParsedCommand::Help => {
-                self.push_effect(HostEffect::ToggleWhichKey);
-            }
+            ParsedCommand::WhichKey => self.push_effect(HostEffect::ToggleWhichKey),
             ParsedCommand::Custom { name, args } => {
                 let cb_id = self
                     .inner
@@ -1113,6 +1102,7 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::action::SidebarKind;
     use std::env;
 
     fn temp_paths(tag: &str) -> XdgPaths {

@@ -42,18 +42,14 @@ pub enum ParsedCommand {
     Js(bool),
     Shield(ShieldArg),
     Pick,
-    History,
-    Bookmarks,
     SessionClear,
-    Downloads,
     Sidebar(SidebarKind),
     Hint(HintMode),
     Perm(PermAction),
-    Bookmark(Option<String>),
+    Bookmark,
     Source,
     Reader,
     Password(PasswordMode),
-    Help,
     WhichKey,
     Custom {
         name: String,
@@ -194,8 +190,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             }),
         },
         "pick" | "picker" => Ok(ParsedCommand::Pick),
-        "history" => Ok(ParsedCommand::History),
-        "bookmarks" => Ok(ParsedCommand::Bookmarks),
+        "history" => Ok(ParsedCommand::Sidebar(SidebarKind::History)),
+        "bookmarks" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
         "session" => {
             if rest.eq_ignore_ascii_case("clear") {
                 Ok(ParsedCommand::SessionClear)
@@ -209,7 +205,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         "session-clear" => Ok(ParsedCommand::SessionClear),
         "yank-hint" | "yh" => Ok(ParsedCommand::Hint(HintMode::YankText)),
         "yank-link" | "yl" => Ok(ParsedCommand::Hint(HintMode::YankLink)),
-        "downloads" => Ok(ParsedCommand::Downloads),
+        "downloads" => Ok(ParsedCommand::Sidebar(SidebarKind::Downloads)),
         "sidebar" => match rest.to_ascii_lowercase().as_str() {
             "bookmarks" | "bookmark" | "b" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
             "history" | "hist" | "h" => Ok(ParsedCommand::Sidebar(SidebarKind::History)),
@@ -263,11 +259,16 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 }),
             }
         }
-        "bookmark" => Ok(ParsedCommand::Bookmark(if rest.is_empty() {
-            None
-        } else {
-            Some(rest.to_string())
-        })),
+        "bookmark" => {
+            if rest.is_empty() {
+                Ok(ParsedCommand::Bookmark)
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "bookmark",
+                    detail: format!("unexpected argument '{rest}'"),
+                })
+            }
+        }
         "source" | "reload-config" => Ok(ParsedCommand::Source),
         "reader" => {
             if rest.is_empty() {
@@ -321,8 +322,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 }),
             }
         }
-        "help" => Ok(ParsedCommand::Help),
-        "which-key" | "whichkey" | "wk" | "keymaps" => Ok(ParsedCommand::WhichKey),
+        "which-key" | "whichkey" | "wk" | "keymaps" | "help" => Ok(ParsedCommand::WhichKey),
         _ => Ok(ParsedCommand::Custom {
             name,
             args: split_args(rest),
@@ -417,8 +417,14 @@ mod tests {
         );
         assert_eq!(parse_command(":pick").unwrap(), ParsedCommand::Pick);
         assert_eq!(parse_command(":picker").unwrap(), ParsedCommand::Pick);
-        assert_eq!(parse_command(":history").unwrap(), ParsedCommand::History);
-        assert_eq!(parse_command(":bookmarks").unwrap(), ParsedCommand::Bookmarks);
+        assert_eq!(
+            parse_command(":history").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::History)
+        );
+        assert_eq!(
+            parse_command(":bookmarks").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Bookmarks)
+        );
         assert_eq!(
             parse_command(":session clear").unwrap(),
             ParsedCommand::SessionClear
@@ -427,7 +433,10 @@ mod tests {
             parse_command(":session-clear").unwrap(),
             ParsedCommand::SessionClear
         );
-        assert_eq!(parse_command(":downloads").unwrap(), ParsedCommand::Downloads);
+        assert_eq!(
+            parse_command(":downloads").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Downloads)
+        );
         assert_eq!(
             parse_command(":sidebar bookmarks").unwrap(),
             ParsedCommand::Sidebar(SidebarKind::Bookmarks)
@@ -522,7 +531,7 @@ mod tests {
             parse_command(":pw status").unwrap(),
             ParsedCommand::Password(PasswordMode::List)
         );
-        assert_eq!(parse_command(":help").unwrap(), ParsedCommand::Help);
+        assert_eq!(parse_command(":help").unwrap(), ParsedCommand::WhichKey);
         assert_eq!(
             parse_command(":which-key").unwrap(),
             ParsedCommand::WhichKey

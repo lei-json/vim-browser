@@ -1,4 +1,4 @@
-use browser_core::{Mode, PickerItem, PickerKind, PickerSource};
+use browser_core::{Mode, PickerItem, PickerKind};
 use gtk4::gdk::Display;
 use gtk4::glib::markup_escape_text;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, Settings};
@@ -407,12 +407,8 @@ fn span(color: &str, bold: bool, text: &str) -> String {
     }
 }
 
-pub fn format_picker_header(source: PickerSource, count: usize) -> String {
-    match source {
-        PickerSource::All => format!("-- picker: tabs, bookmarks, history ({count})"),
-        PickerSource::Bookmarks => format!("-- bookmarks ({count})"),
-        PickerSource::History => format!("-- history ({count})"),
-    }
+pub fn format_picker_header(count: usize) -> String {
+    format!("-- picker: tabs, bookmarks, history ({count})")
 }
 
 pub fn format_picker_row_markup(item: &PickerItem) -> (String, String, Option<String>) {

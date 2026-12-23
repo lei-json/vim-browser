@@ -1,7 +1,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use browser_core::{PickerItem, PickerKind, PickerMatch, PickerSource, rank_picker_items, resolve_input};
+use browser_core::{PickerItem, PickerKind, PickerMatch, rank_picker_items, resolve_input};
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Entry, Label, ListBox, ListBoxRow, Orientation, SelectionMode};
@@ -68,9 +68,8 @@ impl Picker {
         self.container.is_visible()
     }
 
-    pub fn open(&self, source: PickerSource, items: Vec<PickerItem>) {
-        self.header
-            .set_text(&format_picker_header(source, items.len()));
+    pub fn open(&self, items: Vec<PickerItem>) {
+        self.header.set_text(&format_picker_header(items.len()));
         *self.items.borrow_mut() = items;
         self.entry.set_text("");
         self.refresh();

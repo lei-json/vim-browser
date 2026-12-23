@@ -149,7 +149,7 @@ impl Sidebar {
 
     pub fn show(&self, kind: SidebarKind, data: SidebarData) {
         self.active_kind.set(Some(kind));
-        self.render(kind, data);
+        self.render(data);
         self.container.set_visible(true);
         self.select_first_activatable();
     }
@@ -240,7 +240,7 @@ impl Sidebar {
         self.collapsed_groups.borrow_mut().insert(key.to_string())
     }
 
-    pub fn render(&self, kind: SidebarKind, data: SidebarData) {
+    pub fn render(&self, data: SidebarData) {
         let prev_idx = self
             .list_box
             .selected_row()
@@ -250,7 +250,6 @@ impl Sidebar {
         let collapsed = self.collapsed_groups.borrow();
         let raw_query = self.search_entry.text().to_string();
         let query = raw_query.trim();
-        let _ = kind;
 
         match data {
             SidebarData::Bookmarks(items) => {
