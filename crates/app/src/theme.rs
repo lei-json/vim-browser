@@ -402,7 +402,7 @@ pub fn mode_css_class(mode: Mode) -> &'static str {
 
 pub fn install() {
     if let Some(settings) = Settings::default() {
-        settings.set_gtk_application_prefer_dark_theme(true);
+        prefer_dark_theme(&settings);
         settings.set_gtk_error_bell(false);
     }
     if let Some(display) = Display::default() {
@@ -413,6 +413,20 @@ pub fn install() {
             &provider,
             STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+    }
+}
+
+fn prefer_dark_theme(settings: &Settings) {
+    use gtk4::glib::EnumClass;
+    use gtk4::prelude::ObjectExt;
+    if let Some(pspec) = settings.find_property("gtk-interface-color-scheme")
+        && let Some(enum_class) = EnumClass::with_type(pspec.value_type())
+        && let Some(dark) = enum_class.value_by_nick("dark")
+    {
+        // Use the GTK 4.20+ property dynamically so Cargo stays on feature v4_10.
+        settings.set_property_from_value("gtk-interface-color-scheme", &dark.to_value(&enum_class));
+    } else {
+        settings.set_gtk_application_prefer_dark_theme(true);
     }
 }
 
