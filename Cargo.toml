@@ -14,5 +14,6 @@ gtk4 = { version = "0.11.5", features = ["v4_10"] }
 javascriptcore6 = "0.6"
 mlua = { version = "0.12.3", features = ["luajit"] }
 rusqlite = "0.44.0"
+serde_json = "1"
 webkit-web-process-extension6 = { version = "0.6.0", features = ["v2_52"] }
 webkit6 = { version = "0.6.1", features = ["v2_52"] }

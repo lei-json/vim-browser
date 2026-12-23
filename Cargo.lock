@@ -78,6 +78,7 @@ dependencies = [
  "adblock",
  "glib",
  "javascriptcore6",
+ "serde_json",
  "webkit-web-process-extension6",
 ]
 
@@ -88,6 +89,7 @@ dependencies = [
  "adblock",
  "browser-core",
  "gtk4",
+ "serde_json",
  "webkit6",
 ]
 

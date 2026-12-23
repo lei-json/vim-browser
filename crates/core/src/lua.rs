@@ -524,6 +524,11 @@ impl BrowserRuntime {
                     "strip_tracking" => Value::Boolean(o.strip_tracking),
                     "https_only" => Value::Boolean(o.https_only),
                     "webrtc_enabled" => Value::Boolean(o.webrtc_enabled),
+                    "media_stream_enabled" => Value::Boolean(o.media_stream_enabled),
+                    "webgl_enabled" => Value::Boolean(o.webgl_enabled),
+                    "encrypted_media_enabled" => Value::Boolean(o.encrypted_media_enabled),
+                    "strip_cross_origin_referer" => Value::Boolean(o.strip_cross_origin_referer),
+                    "clear_data_on_exit" => Value::Boolean(o.clear_data_on_exit),
                     "restore_session" => Value::Boolean(o.restore_session),
                     "search_url_template" => {
                         Value::String(lua.create_string(&o.search_url_template)?)
@@ -605,6 +610,25 @@ impl BrowserRuntime {
                     }
                     "webrtc_enabled" => {
                         state.options.webrtc_enabled = expect_bool(val, "webrtc_enabled")?;
+                    }
+                    "media_stream_enabled" => {
+                        state.options.media_stream_enabled =
+                            expect_bool(val, "media_stream_enabled")?;
+                    }
+                    "webgl_enabled" => {
+                        state.options.webgl_enabled = expect_bool(val, "webgl_enabled")?;
+                    }
+                    "encrypted_media_enabled" => {
+                        state.options.encrypted_media_enabled =
+                            expect_bool(val, "encrypted_media_enabled")?;
+                    }
+                    "strip_cross_origin_referer" => {
+                        state.options.strip_cross_origin_referer =
+                            expect_bool(val, "strip_cross_origin_referer")?;
+                    }
+                    "clear_data_on_exit" => {
+                        state.options.clear_data_on_exit =
+                            expect_bool(val, "clear_data_on_exit")?;
                     }
                     "restore_session" => {
                         state.options.restore_session = expect_bool(val, "restore_session")?;
@@ -1304,6 +1328,11 @@ mod tests {
         assert!(rt.options().strip_tracking);
         assert!(rt.options().https_only);
         assert!(!rt.options().webrtc_enabled);
+        assert!(!rt.options().media_stream_enabled);
+        assert!(rt.options().webgl_enabled);
+        assert!(rt.options().encrypted_media_enabled);
+        assert!(rt.options().strip_cross_origin_referer);
+        assert!(!rt.options().clear_data_on_exit);
         assert!(rt.options().restore_session);
 
         rt.load_lua(
@@ -1312,11 +1341,21 @@ mod tests {
             b.opt.strip_tracking = false
             b.opt.https_only = false
             b.opt.webrtc_enabled = true
+            b.opt.media_stream_enabled = true
+            b.opt.webgl_enabled = false
+            b.opt.encrypted_media_enabled = false
+            b.opt.strip_cross_origin_referer = false
+            b.opt.clear_data_on_exit = true
             b.opt.restore_session = false
             assert(b.opt.block_enabled == false)
             assert(b.opt.strip_tracking == false)
             assert(b.opt.https_only == false)
             assert(b.opt.webrtc_enabled == true)
+            assert(b.opt.media_stream_enabled == true)
+            assert(b.opt.webgl_enabled == false)
+            assert(b.opt.encrypted_media_enabled == false)
+            assert(b.opt.strip_cross_origin_referer == false)
+            assert(b.opt.clear_data_on_exit == true)
             assert(b.opt.restore_session == false)
             b.keymap.set("n", "<Leader>p", function() b.picker.open("all") end)
             b.keymap.set("n", "<Leader>b", function() b.picker.open("bookmarks") end)
@@ -1332,6 +1371,11 @@ mod tests {
         assert!(!rt.options().strip_tracking);
         assert!(!rt.options().https_only);
         assert!(rt.options().webrtc_enabled);
+        assert!(rt.options().media_stream_enabled);
+        assert!(!rt.options().webgl_enabled);
+        assert!(!rt.options().encrypted_media_enabled);
+        assert!(!rt.options().strip_cross_origin_referer);
+        assert!(rt.options().clear_data_on_exit);
         assert!(!rt.options().restore_session);
 
         assert_eq!(

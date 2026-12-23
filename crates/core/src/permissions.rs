@@ -8,6 +8,7 @@ pub enum PermissionKind {
     Clipboard,
     DeviceInfo,
     PointerLock,
+    JavaScript,
 }
 
 impl PermissionKind {
@@ -19,6 +20,7 @@ impl PermissionKind {
             PermissionKind::Clipboard => "clipboard",
             PermissionKind::DeviceInfo => "device-info",
             PermissionKind::PointerLock => "pointer-lock",
+            PermissionKind::JavaScript => "javascript",
         }
     }
 
@@ -33,6 +35,7 @@ impl PermissionKind {
             "clipboard" => Some(Self::Clipboard),
             "device-info" | "deviceinfo" => Some(Self::DeviceInfo),
             "pointer-lock" | "pointerlock" => Some(Self::PointerLock),
+            "javascript" | "js" => Some(Self::JavaScript),
             _ => None,
         }
     }
@@ -57,6 +60,7 @@ mod tests {
             PermissionKind::Clipboard,
             PermissionKind::DeviceInfo,
             PermissionKind::PointerLock,
+            PermissionKind::JavaScript,
         ];
         for kind in all {
             assert_eq!(PermissionKind::parse(kind.as_str()), Some(kind));

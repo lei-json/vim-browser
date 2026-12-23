@@ -6,6 +6,18 @@ use rusqlite::{Connection, Result, params};
 
 use crate::config::ContainerId;
 
+fn set_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HistoryEntry {
     pub id: i64,
@@ -38,9 +50,22 @@ impl HistoryStore {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
+            set_unix_mode(parent, 0o700);
         }
         let conn = Connection::open(path)?;
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        set_unix_mode(path, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = path.with_file_name(format!(
+                "{}{suffix}",
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("history.sqlite3")
+            ));
+            if sidecar.exists() {
+                set_unix_mode(&sidecar, 0o600);
+            }
+        }
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
