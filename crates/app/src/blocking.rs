@@ -19,6 +19,12 @@ const MANIFEST_FILENAME: &str = "manifest.tsv";
 const ADBLOCK_EXT_LIB: &str = "libbrowser_adblock.so";
 const ADBLOCK_CACHE_DATA_FILENAME: &str = "engine.dat";
 const ADBLOCK_CACHE_STAMP_FILENAME: &str = "engine.stamp";
+const THREAT_CACHE_DATA_FILENAME: &str = "threat-engine.dat";
+const THREAT_CACHE_STAMP_FILENAME: &str = "threat-engine.stamp";
+const RESOURCES_FILENAME: &str = "resources.json";
+const RESOURCES_URL: &str =
+    "https://raw.githubusercontent.com/brave/adblock-resources/master/dist/resources.json";
+const THREAT_FILTER_FILENAMES: &[&str] = &["phishing-filter.txt", "urlhaus-domains.txt"];
 const FILTER_MAX_BYTES: &str = "20971520";
 
 struct FilterSourceSpec {
@@ -145,13 +151,70 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
         }
     }
 
+    if let Some(err) = update_resources_bundle(filters_dir) {
+        errors.push(err);
+    } else {
+        updated += 1;
+    }
+
     if updated > 0 {
         refresh_adblock_engine_cache(filters_dir, cache_dir, false);
     }
     FilterUpdateReport {
         updated,
-        total: FILTER_SOURCES.len(),
+        total: FILTER_SOURCES.len() + 1,
         errors,
+    }
+}
+
+fn update_resources_bundle(filters_dir: &Path) -> Option<String> {
+    let output = std::process::Command::new("curl")
+        .args([
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "-fsSL",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            FILTER_MAX_BYTES,
+            RESOURCES_URL,
+        ])
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            if !looks_like_resources_json(&out.stdout) {
+                return Some(format!("{RESOURCES_FILENAME}: invalid resource bundle"));
+            }
+            let dest = filters_dir.join(RESOURCES_FILENAME);
+            if let Err(err) = write_bytes_atomic(&dest, &out.stdout) {
+                return Some(format!("{RESOURCES_FILENAME}: write failed ({err})"));
+            }
+            set_unix_mode(&dest, 0o600);
+            None
+        }
+        Ok(out) => Some(format!(
+            "{RESOURCES_FILENAME}: curl exited with {}",
+            out.status
+        )),
+        Err(err) => Some(format!("{RESOURCES_FILENAME}: failed to run curl ({err})")),
+    }
+}
+
+fn looks_like_resources_json(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Vec<adblock::resources::Resource>>(bytes)
+        .is_ok_and(|resources| resources.len() >= 10)
+}
+
+fn set_unix_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
     }
 }
 
@@ -549,6 +612,8 @@ pub fn sync_shield_disabled_file(history: &HistoryStore, path: &Path) {
     };
     if let Err(err) = write_hosts_atomic(path, &hosts) {
         eprintln!("failed to sync {}: {err}", path.display());
+    } else {
+        set_unix_mode(path, 0o600);
     }
 }
 
@@ -595,22 +660,27 @@ fn find_adblock_extension_dir_in(paths: &XdgPaths, exe_dir: Option<&Path>) -> Op
     None
 }
 
-pub fn configure_web_context(paths: &XdgPaths, block_enabled: bool) {
-    if !block_enabled {
-        return;
-    }
+pub fn configure_web_context(
+    paths: &XdgPaths,
+    block_enabled: bool,
+    strip_cross_origin_referer: bool,
+) {
     let Some(ext_dir) = find_adblock_extension_dir(paths) else {
         return;
     };
     let Some(ctx) = WebContext::default() else {
         return;
     };
+    let _ = fs::create_dir_all(&paths.filters_dir);
     let _ = fs::create_dir_all(&paths.adblock_cache_dir);
+    set_unix_mode(&paths.filters_dir, 0o700);
+    set_unix_mode(&paths.adblock_cache_dir, 0o700);
     ctx.add_path_to_sandbox(&ext_dir, true);
     ctx.add_path_to_sandbox(&paths.filters_dir, true);
     ctx.add_path_to_sandbox(&paths.adblock_cache_dir, true);
     if let Some(shield_dir) = paths.shield_disabled_file.parent() {
         let _ = fs::create_dir_all(shield_dir);
+        set_unix_mode(shield_dir, 0o700);
         ctx.add_path_to_sandbox(shield_dir, true);
     }
 
@@ -623,10 +693,12 @@ pub fn configure_web_context(paths: &XdgPaths, block_enabled: bool) {
 
     let ext_dir_str = ext_dir.to_string_lossy().into_owned();
     let user_data = glib::Variant::from(format!(
-        "1\t{}\t{}\t{}",
+        "{}\t{}\t{}\t{}\t{}",
+        if block_enabled { "1" } else { "0" },
         paths.filters_dir.to_string_lossy(),
         paths.shield_disabled_file.to_string_lossy(),
-        paths.adblock_cache_dir.to_string_lossy()
+        paths.adblock_cache_dir.to_string_lossy(),
+        if strip_cross_origin_referer { "1" } else { "0" },
     ));
     ctx.connect_initialize_web_process_extensions(move |web_ctx| {
         web_ctx.set_web_process_extensions_directory(&ext_dir_str);
@@ -636,21 +708,52 @@ pub fn configure_web_context(paths: &XdgPaths, block_enabled: bool) {
 
 fn refresh_adblock_engine_cache(filters_dir: &Path, cache_dir: &Path, profile: bool) {
     let (files, stamp) = list_abp_filter_files_and_stamp(filters_dir);
-    if files.is_empty() {
-        return;
+    if !files.is_empty() {
+        build_named_engine_cache(
+            &files,
+            &stamp,
+            cache_dir,
+            ADBLOCK_CACHE_DATA_FILENAME,
+            ADBLOCK_CACHE_STAMP_FILENAME,
+            profile,
+        );
     }
-    let data_path = cache_dir.join(ADBLOCK_CACHE_DATA_FILENAME);
-    let stamp_path = cache_dir.join(ADBLOCK_CACHE_STAMP_FILENAME);
-    if data_path.is_file()
-        && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp.as_str())
-    {
+    let threat_files: Vec<PathBuf> = THREAT_FILTER_FILENAMES
+        .iter()
+        .map(|name| filters_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if !threat_files.is_empty() {
+        let threat_stamp = stamp_for_files(&threat_files);
+        build_named_engine_cache(
+            &threat_files,
+            &threat_stamp,
+            cache_dir,
+            THREAT_CACHE_DATA_FILENAME,
+            THREAT_CACHE_STAMP_FILENAME,
+            profile,
+        );
+    }
+}
+
+fn build_named_engine_cache(
+    files: &[PathBuf],
+    stamp: &str,
+    cache_dir: &Path,
+    data_name: &str,
+    stamp_name: &str,
+    profile: bool,
+) {
+    let data_path = cache_dir.join(data_name);
+    let stamp_path = cache_dir.join(stamp_name);
+    if data_path.is_file() && fs::read_to_string(&stamp_path).ok().as_deref() == Some(stamp) {
         return;
     }
 
     let started = Instant::now();
     let mut filter_set = FilterSet::new(false);
     let mut loaded = 0usize;
-    for path in &files {
+    for path in files {
         match fs::read_to_string(path) {
             Ok(content) => {
                 filter_set.add_filter_list(content, ParseOptions::default());
@@ -669,10 +772,12 @@ fn refresh_adblock_engine_cache(filters_dir: &Path, cache_dir: &Path, profile: b
         eprintln!("[adblock-cache] failed to write {}: {err}", data_path.display());
         return;
     }
+    set_unix_mode(&data_path, 0o600);
     if let Err(err) = write_bytes_atomic(&stamp_path, stamp.as_bytes()) {
         eprintln!("[adblock-cache] failed to write {}: {err}", stamp_path.display());
         return;
     }
+    set_unix_mode(&stamp_path, 0o600);
     if profile {
         eprintln!(
             "[adblock-cache] built {} ({} bytes from {} file(s)) in {}ms",
@@ -682,6 +787,32 @@ fn refresh_adblock_engine_cache(filters_dir: &Path, cache_dir: &Path, profile: b
             started.elapsed().as_millis()
         );
     }
+}
+
+fn stamp_for_files(files: &[PathBuf]) -> String {
+    let mut sorted = files.to_vec();
+    sorted.sort();
+    let mut stamp = String::new();
+    for path in &sorted {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unknown");
+        let (len, mtime_str) = match fs::metadata(path) {
+            Ok(meta) => {
+                let mtime = metadata_mtime_stamp(&meta).unwrap_or_else(|| "0:0".to_string());
+                (meta.len(), mtime)
+            }
+            Err(_) => (0, "0:0".to_string()),
+        };
+        stamp.push_str(name);
+        stamp.push('\t');
+        stamp.push_str(&len.to_string());
+        stamp.push('\t');
+        stamp.push_str(&mtime_str);
+        stamp.push('\n');
+    }
+    stamp
 }
 
 fn list_abp_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String) {
@@ -701,26 +832,7 @@ fn list_abp_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String)
         .collect();
     files.sort();
 
-    let mut stamp = String::new();
-    for path in &files {
-        let name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("unknown");
-        let (len, mtime_str) = match fs::metadata(path) {
-            Ok(meta) => {
-                let mtime = metadata_mtime_stamp(&meta).unwrap_or_else(|| "0:0".to_string());
-                (meta.len(), mtime)
-            }
-            Err(_) => (0, "0:0".to_string()),
-        };
-        stamp.push_str(name);
-        stamp.push('\t');
-        stamp.push_str(&len.to_string());
-        stamp.push('\t');
-        stamp.push_str(&mtime_str);
-        stamp.push('\n');
-    }
+    let stamp = stamp_for_files(&files);
     (files, stamp)
 }
 
@@ -838,5 +950,7 @@ mod tests {
         assert!(abp.contains("||evil0.example^$all\n"));
         assert!(!abp.contains("script"));
         assert!(convert_hosts_list_to_abp(b"# only comments\n").is_none());
+        assert!(!looks_like_resources_json(b"[]"));
+        assert!(!looks_like_resources_json(b"not json"));
     }
 }

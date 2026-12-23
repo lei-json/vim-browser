@@ -21,6 +21,11 @@ use gtk4::prelude::*;
 const APP_ID: &str = "dev.local.browser";
 
 fn main() {
+    if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {
+        eprintln!(
+            "[security warning] WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS is set — WebKit sandbox is DISABLED!"
+        );
+    }
     let paths = XdgPaths::from_env();
     let downloads_dir = paths.downloads_dir.clone();
     let history = HistoryStore::open(&paths.history_db)
@@ -67,7 +72,11 @@ fn main() {
         if !configured_ref.replace(true) {
             let paths = runtime_ref.paths();
             blocking::sync_shield_disabled_file(&history_ref, &paths.shield_disabled_file);
-            blocking::configure_web_context(&paths, opts.block_enabled);
+            blocking::configure_web_context(
+                &paths,
+                opts.block_enabled,
+                opts.strip_cross_origin_referer,
+            );
         }
         let saved_sessions = if !restored_ref.replace(true) && opts.restore_session {
             history_ref

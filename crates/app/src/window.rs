@@ -89,6 +89,10 @@ impl SessionCoordinator {
         !self.quitting.get() && self.open_normal_windows.borrow().len() > 1
     }
 
+    fn should_clear_data_on_close(&self) -> bool {
+        self.quitting.get() || self.open_normal_windows.borrow().len() <= 1
+    }
+
     fn unregister_normal_window(&self, window_id: i64) {
         self.open_normal_windows.borrow_mut().remove(&window_id);
         self.windows
@@ -451,6 +455,26 @@ pub fn open_window(
                     let _ = history.delete_window_session(window_id);
                 } else {
                     persist_session(&state);
+                }
+                if session_coord.should_clear_data_on_close() {
+                    let (clear_on_exit, sessions) = {
+                        let st = state.borrow();
+                        let sessions: Vec<NetworkSession> =
+                            st.sessions.values().cloned().collect();
+                        (st.runtime.options().clear_data_on_exit, sessions)
+                    };
+                    if clear_on_exit {
+                        for session in sessions {
+                            if let Some(dm) = session.website_data_manager() {
+                                dm.clear(
+                                    webkit6::WebsiteDataTypes::ALL,
+                                    glib::TimeSpan::from_seconds(0),
+                                    None::<&gio::Cancellable>,
+                                    |_| {},
+                                );
+                            }
+                        }
+                    }
                 }
                 session_coord.unregister_normal_window(window_id);
             }
@@ -1013,16 +1037,47 @@ fn configure_network_session(session: &NetworkSession) {
     }
 }
 
-fn configure_webview_settings(web_view: &WebView, opts: &browser_core::Options) {
+fn configure_webview_settings(
+    web_view: &WebView,
+    opts: &browser_core::Options,
+    js_enabled: bool,
+) {
     if let Some(settings) = WebViewExt::settings(web_view) {
-        settings.set_enable_javascript(opts.js_enabled);
+        settings.set_enable_javascript(js_enabled);
         settings.set_media_playback_requires_user_gesture(!opts.autoplay);
         settings.set_enable_webrtc(opts.webrtc_enabled);
+        settings.set_enable_media_stream(opts.media_stream_enabled);
+        settings.set_enable_webgl(opts.webgl_enabled);
+        settings.set_enable_encrypted_media(opts.encrypted_media_enabled);
         settings.set_enable_html5_database(false);
         settings.set_javascript_can_open_windows_automatically(false);
         settings.set_javascript_can_access_clipboard(false);
         settings.set_enable_write_console_messages_to_stdout(false);
         settings.set_enable_developer_extras(false);
+    }
+}
+
+fn js_enabled_for_url(
+    opts: &browser_core::Options,
+    history: &HistoryStore,
+    url: &str,
+) -> bool {
+    if opts.js_enabled {
+        return true;
+    }
+    host_from_url(url)
+        .is_some_and(|host| history.is_permission_allowed(&host, "javascript").unwrap_or(false))
+}
+
+fn set_dir_private(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
@@ -1046,6 +1101,8 @@ fn session_for(
     let dirs = st.runtime.paths().container_dirs(container);
     let _ = fs::create_dir_all(&dirs.data_dir);
     let _ = fs::create_dir_all(&dirs.cache_dir);
+    set_dir_private(&dirs.data_dir);
+    set_dir_private(&dirs.cache_dir);
     let data = dirs.data_dir.to_string_lossy().into_owned();
     let cache = dirs.cache_dir.to_string_lossy().into_owned();
     let session = NetworkSession::new(Some(&data), Some(&cache));
@@ -1086,10 +1143,10 @@ fn add_tab(
             .user_content_manager(&ucm)
             .build();
         web_view.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
-        configure_webview_settings(&web_view, &opts);
-
         let raw_target = url.unwrap_or_else(|| opts.home_url.clone());
         let target_url = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
+        let js_enabled = js_enabled_for_url(&opts, &st.history, &target_url);
+        configure_webview_settings(&web_view, &opts, js_enabled);
         let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
         let filters = Rc::clone(&st.filters);
         let filter_count = filters.filter_count();
@@ -1145,6 +1202,13 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let shield_target = {
                 let mut st = state.borrow_mut();
+                let opts = st.runtime.options();
+                if !opts.js_enabled
+                    && let Some(settings) = WebViewExt::settings(wv)
+                {
+                    let js_allowed = js_enabled_for_url(&opts, &st.history, &uri);
+                    settings.set_enable_javascript(js_allowed);
+                }
                 let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
                 let filter_count = st.filters.filter_count();
                 let filters = Rc::clone(&st.filters);
@@ -1312,11 +1376,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     st.container_label.set_text(container.as_str());
                 }
                 sync_runtime_tab(&st);
-                (new_tab_id, opts, filters, shield_enabled, stack)
+                let js_enabled = js_enabled_for_url(&opts, &st.history, &initial_uri);
+                (new_tab_id, opts, filters, shield_enabled, js_enabled, stack)
             };
 
-            let (new_tab_id, opts, filters, shield_enabled, stack) = registered;
-            configure_webview_settings(&new_wv, &opts);
+            let (new_tab_id, opts, filters, shield_enabled, js_enabled, stack) = registered;
+            configure_webview_settings(&new_wv, &opts, js_enabled);
             filters.apply_to_ucm(&ucm, shield_enabled);
             wire_tab_signals(&state, new_tab_id, &new_wv);
             let stack_name = format!("tab-{new_tab_id}");
@@ -3452,12 +3517,24 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
             };
             match history.set_permission_allowed(&host, kind.as_str(), allowed) {
                 Ok(()) if allowed => {
+                    if kind == PermissionKind::JavaScript
+                        && let Some(wv) = active_webview(state)
+                        && let Some(settings) = WebViewExt::settings(&wv)
+                    {
+                        settings.set_enable_javascript(true);
+                    }
                     set_status(
                         &state.borrow(),
                         &format!("Allowed {kind} for {host} (reload if needed)"),
                     );
                 }
                 Ok(()) => {
+                    if kind == PermissionKind::JavaScript
+                        && let Some(wv) = active_webview(state)
+                        && let Some(settings) = WebViewExt::settings(&wv)
+                    {
+                        settings.set_enable_javascript(false);
+                    }
                     set_status(&state.borrow(), &format!("Denied {kind} for {host}"));
                 }
                 Err(err) => {
