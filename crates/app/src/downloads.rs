@@ -235,7 +235,10 @@ fn strip_execute_bits(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::metadata(path) {
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return;
+            }
             let mode = meta.permissions().mode();
             let safe = mode & !0o111;
             if safe != mode {
@@ -255,8 +258,12 @@ pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
         ".sh",
         ".bash",
         ".zsh",
+        ".fish",
+        ".lua",
         ".appimage",
         ".desktop",
+        ".flatpakref",
+        ".service",
         ".bin",
         ".run",
         ".elf",
@@ -264,6 +271,9 @@ pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
         ".pl",
         ".rb",
         ".js",
+        ".mjs",
+        ".cjs",
+        ".wasm",
         ".jar",
         ".exe",
         ".msi",

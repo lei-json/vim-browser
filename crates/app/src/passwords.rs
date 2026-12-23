@@ -134,9 +134,23 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
   function isVisible(el) {{
     if (!el || el.disabled || el.readOnly) return false;
     var style = window.getComputedStyle(el);
-    if (style.visibility === "hidden" || style.display === "none") return false;
+    if (
+      style.visibility === "hidden" ||
+      style.display === "none" ||
+      parseFloat(style.opacity || "1") === 0 ||
+      style.pointerEvents === "none"
+    ) {{
+      return false;
+    }}
     var rect = el.getBoundingClientRect();
-    return rect.width > 0 && rect.height > 0;
+    return (
+      rect.width > 0 &&
+      rect.height > 0 &&
+      rect.bottom > 0 &&
+      rect.right > 0 &&
+      rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
+      rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
+    );
   }}
 
   function isUsernameCandidate(el) {{
@@ -305,17 +319,18 @@ fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, Str
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 
+    const MAX_CLI_OUTPUT_BYTES: u64 = 1_048_576;
     let stdout_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = pipe.take(MAX_CLI_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         buf
     });
     let stderr_handle = thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
+            let _ = pipe.take(MAX_CLI_OUTPUT_BYTES).read_to_end(&mut buf);
         }
         buf
     });

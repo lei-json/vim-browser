@@ -9,7 +9,8 @@ use browser_core::{
     BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore, HostEffect, Key,
     KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
     PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
-    resolve_input, sanitize_navigation_url, suggest_save_filename, unique_download_path,
+    origin_from_url, resolve_input, sanitize_navigation_url, suggest_save_filename,
+    unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
@@ -43,6 +44,8 @@ const MIN_ZOOM: f64 = 0.25;
 const MAX_ZOOM: f64 = 5.0;
 const PICKER_HISTORY_LIMIT: usize = 500;
 const MAX_FIND_MATCHES: u32 = 1000;
+const ISOLATED_JS_WORLD: &str = "browser_isolated";
+const MAX_POPUPS_PER_TAB: u32 = 5;
 
 pub struct SessionCoordinator {
     open_normal_windows: RefCell<HashSet<i64>>,
@@ -457,23 +460,14 @@ pub fn open_window(
                     persist_session(&state);
                 }
                 if session_coord.should_clear_data_on_close() {
-                    let (clear_on_exit, sessions) = {
+                    let (clear_on_exit, sessions, app) = {
                         let st = state.borrow();
                         let sessions: Vec<NetworkSession> =
                             st.sessions.values().cloned().collect();
-                        (st.runtime.options().clear_data_on_exit, sessions)
+                        (st.runtime.options().clear_data_on_exit, sessions, st.app.clone())
                     };
                     if clear_on_exit {
-                        for session in sessions {
-                            if let Some(dm) = session.website_data_manager() {
-                                dm.clear(
-                                    webkit6::WebsiteDataTypes::ALL,
-                                    glib::TimeSpan::from_seconds(0),
-                                    None::<&gio::Cancellable>,
-                                    |_| {},
-                                );
-                            }
-                        }
+                        clear_website_data_async(&app, sessions, false);
                     }
                 }
                 session_coord.unregister_normal_window(window_id);
@@ -554,7 +548,7 @@ pub fn open_window(
                     wv.evaluate_javascript(
                         link_find::FOLLOW_LINK_FIND_JS,
                         None,
-                        None,
+                        Some(ISOLATED_JS_WORLD),
                         None::<&gio::Cancellable>,
                         |_| {},
                     );
@@ -1054,7 +1048,53 @@ fn configure_webview_settings(
         settings.set_javascript_can_access_clipboard(false);
         settings.set_enable_write_console_messages_to_stdout(false);
         settings.set_enable_developer_extras(false);
+        settings.set_allow_file_access_from_file_urls(false);
+        settings.set_allow_universal_access_from_file_urls(false);
     }
+}
+
+fn clear_website_data_async(app: &Application, sessions: Vec<NetworkSession>, quit_after: bool) {
+    let managers: Vec<_> = sessions
+        .into_iter()
+        .filter_map(|s| s.website_data_manager())
+        .collect();
+    if managers.is_empty() {
+        if quit_after {
+            app.quit();
+        }
+        return;
+    }
+    let total = managers.len();
+    let (tx, rx) = mpsc::channel::<()>();
+    for dm in managers {
+        let tx = tx.clone();
+        dm.clear(
+            webkit6::WebsiteDataTypes::ALL,
+            glib::TimeSpan::from_seconds(0),
+            None::<&gio::Cancellable>,
+            move |_| {
+                let _ = tx.send(());
+            },
+        );
+    }
+    drop(tx);
+    let mut hold = Some(app.hold());
+    let app = app.clone();
+    let mut done = 0usize;
+    let started = std::time::Instant::now();
+    glib::timeout_add_local(Duration::from_millis(20), move || {
+        while rx.try_recv().is_ok() {
+            done += 1;
+        }
+        if done >= total || started.elapsed() >= Duration::from_secs(2) {
+            hold.take();
+            if quit_after {
+                app.quit();
+            }
+            return glib::ControlFlow::Break;
+        }
+        glib::ControlFlow::Continue
+    });
 }
 
 fn js_enabled_for_url(
@@ -1065,8 +1105,11 @@ fn js_enabled_for_url(
     if opts.js_enabled {
         return true;
     }
-    host_from_url(url)
-        .is_some_and(|host| history.is_permission_allowed(&host, "javascript").unwrap_or(false))
+    origin_from_url(url).is_some_and(|origin| {
+        history
+            .is_permission_allowed(&origin, "javascript")
+            .unwrap_or(false)
+    })
 }
 
 fn set_dir_private(path: &std::path::Path) {
@@ -1328,7 +1371,16 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     }
     {
         let state = Rc::clone(state);
+        let popup_count = Rc::new(Cell::new(0u32));
         web_view.connect_create(move |parent_wv, nav_action| {
+            let count = popup_count.get();
+            if count >= MAX_POPUPS_PER_TAB {
+                if let Ok(st) = state.try_borrow() {
+                    set_status(&st, "Blocked excessive popup");
+                }
+                return None;
+            }
+            popup_count.set(count + 1);
             let initial_uri = nav_action
                 .request()
                 .and_then(|req| req.uri())
@@ -1425,11 +1477,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 req.deny();
                 return true;
             };
-            let host = wv.uri().and_then(|uri| host_from_url(&uri));
+            let origin = wv.uri().and_then(|uri| origin_from_url(&uri));
             let history = state.try_borrow().ok().map(|st| Rc::clone(&st.history));
-            if let (Some(host), Some(history)) = (host.as_deref(), history.as_ref())
+            if let (Some(origin), Some(history)) = (origin.as_deref(), history.as_ref())
                 && history
-                    .is_permission_allowed(host, kind.as_str())
+                    .is_permission_allowed(origin, kind.as_str())
                     .unwrap_or(false)
             {
                 req.allow();
@@ -1437,9 +1489,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             }
             req.deny();
             if let Ok(mut st) = state.try_borrow_mut() {
-                if let Some(host) = host {
-                    st.last_blocked_permission = Some((host.clone(), kind));
-                    set_status(&st, &format!("Blocked {kind} from {host} (:perm allow)"));
+                if let Some(origin) = origin {
+                    st.last_blocked_permission = Some((origin.clone(), kind));
+                    set_status(&st, &format!("Blocked {kind} from {origin} (:perm allow)"));
                 } else {
                     set_status(&st, &format!("Blocked {kind}"));
                 }
@@ -1450,7 +1502,10 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     {
         let state = Rc::clone(state);
         web_view.connect_decide_policy(move |wv, decision, decision_type| {
-            if decision_type != PolicyDecisionType::NavigationAction {
+            if !matches!(
+                decision_type,
+                PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction
+            ) {
                 return false;
             }
             let Ok(nav_decision) = decision.clone().downcast::<NavigationPolicyDecision>() else {
@@ -1464,12 +1519,21 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             };
             let uri_str = uri.to_string();
             let current_url = wv.uri().map(|u| u.to_string()).unwrap_or_default();
-            if action.frame_name().is_none() && should_block_navigation(&current_url, &uri_str) {
+            if should_block_navigation(&current_url, &uri_str) {
                 decision.ignore();
                 if let Ok(st) = state.try_borrow() {
-                    set_status(&st, &format!("Blocked navigation to unsafe scheme: {uri_str}"));
+                    set_status(
+                        &st,
+                        &format!(
+                            "Blocked navigation to unsafe scheme: {}",
+                            sanitize_display_text(&uri_str)
+                        ),
+                    );
                 }
                 return true;
+            }
+            if decision_type == PolicyDecisionType::NewWindowAction {
+                return false;
             }
             if action.is_redirect() || action.frame_name().is_some() {
                 return false;
@@ -1694,13 +1758,24 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 win.close();
             }
             HostEffect::Quit => {
-                let (session_coord, app) = {
+                let (session_coord, app, clear_on_exit, sessions) = {
                     let st = state.borrow();
-                    (Rc::clone(&st.session_coord), st.app.clone())
+                    let sessions: Vec<NetworkSession> =
+                        st.sessions.values().cloned().collect();
+                    (
+                        Rc::clone(&st.session_coord),
+                        st.app.clone(),
+                        st.runtime.options().clear_data_on_exit,
+                        sessions,
+                    )
                 };
                 session_coord.mark_quitting();
-                session_coord.persist_all_normal_windows();
-                app.quit();
+                if !clear_on_exit {
+                    session_coord.persist_all_normal_windows();
+                    app.quit();
+                } else {
+                    clear_website_data_async(&app, sessions, true);
+                }
             }
             HostEffect::Back => {
                 if let Some(wv) = active_webview(state) {
@@ -1976,7 +2051,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 wv.evaluate_javascript(
                     reader::TOGGLE_READER_JS,
                     None,
-                    None,
+                    Some(ISOLATED_JS_WORLD),
                     None::<&gio::Cancellable>,
                     move |res| {
                         if let Ok(st) = state_ref.try_borrow() {
@@ -2553,7 +2628,7 @@ fn dispatch_hint_filter(state: &Rc<RefCell<BrowserState>>) {
     wv.evaluate_javascript(
         &script,
         None,
-        None,
+        Some(ISOLATED_JS_WORLD),
         None::<&gio::Cancellable>,
         move |res| {
             let outcome = res
@@ -2637,7 +2712,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
     wv.evaluate_javascript(
         &script,
         None,
-        None,
+        Some(ISOLATED_JS_WORLD),
         None::<&gio::Cancellable>,
         move |res| {
             let (need_clear, flush_pending) = {
@@ -2773,7 +2848,7 @@ fn handle_hint_filter_result(
                 (None, None, None, None, dirty_prefix)
             }
             Ok(s) if s.starts_with("err:") => {
-                let msg = s.strip_prefix("err:").unwrap_or_default();
+                let msg = sanitize_display_text(s.strip_prefix("err:").unwrap_or_default());
                 let url = active_wv
                     .as_ref()
                     .and_then(WebViewExt::uri)
@@ -2781,7 +2856,7 @@ fn handle_hint_filter_result(
                     .filter(|u| !u.is_empty())
                     .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
                     .unwrap_or_default();
-                eprintln!("[hints] filter JS error on {url}: {msg}");
+                eprintln!("[hints] filter JS error on {}: {msg}", sanitize_display_text(&url));
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, &format!("Hint failed: {msg}"));
@@ -2810,7 +2885,7 @@ fn handle_hint_filter_result(
         }
     };
     if let Some((win, text)) = yank_payload {
-        win.clipboard().set_text(&text);
+        win.clipboard().set_text(&sanitize_display_text(&text));
     }
     if let Some(wv) = clear_wv {
         clear_hints_on_webview(&wv);
@@ -2829,7 +2904,7 @@ fn clear_hints_on_webview(wv: &WebView) {
     wv.evaluate_javascript(
         hints::CLEAR_HINTS_JS,
         None,
-        None,
+        Some(ISOLATED_JS_WORLD),
         None::<&gio::Cancellable>,
         |_| {},
     );
@@ -3001,7 +3076,7 @@ fn clear_link_find_on_webview(wv: &WebView) {
     wv.evaluate_javascript(
         link_find::CLEAR_LINK_FIND_JS,
         None,
-        None,
+        Some(ISOLATED_JS_WORLD),
         None::<&gio::Cancellable>,
         |_| {},
     );
@@ -3053,7 +3128,12 @@ fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_p
         }
         let script = link_find::find_links_js(&query);
         let state_ref = Rc::clone(state);
-        wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, move |res| {
+        wv.evaluate_javascript(
+            &script,
+            None,
+            Some(ISOLATED_JS_WORLD),
+            None::<&gio::Cancellable>,
+            move |res| {
             let Ok(st) = state_ref.try_borrow() else {
                 return;
             };
@@ -3093,7 +3173,13 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
     };
     if links_only {
         let script = link_find::step_link_find_js(delta);
-        wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, |_| {});
+        wv.evaluate_javascript(
+            &script,
+            None,
+            Some(ISOLATED_JS_WORLD),
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
     } else if let Some(fc) = fc {
         if delta >= 0 {
             fc.search_next();
@@ -3124,27 +3210,46 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                 let js_on = WebViewExt::settings(&t.web_view)
                     .map(|s| s.enables_javascript())
                     .unwrap_or(true);
-                (t.web_view.clone(), js_on)
+                let live_url = t
+                    .web_view
+                    .uri()
+                    .map(|u| u.to_string())
+                    .unwrap_or_else(|| t.url.clone());
+                let secure = is_secure_for_autofill(&live_url);
+                (t.web_view.clone(), js_on, secure)
             });
             (st.window.clone(), tab_info)
         };
         let clipboard = win.clipboard();
         let script = passwords::fill_generated_password_js(&generated);
         copy_secret_with_auto_clear(clipboard, generated);
-        if let Some((wv, true)) = tab_info {
+        if let Some((wv, true, true)) = tab_info {
             let state_ref = Rc::clone(state);
-            wv.evaluate_javascript(&script, None, None, None::<&gio::Cancellable>, move |res| {
-                if let Ok(st) = state_ref.try_borrow() {
-                    let filled = res.ok().is_some_and(|v| v.to_str() == "filled");
-                    if filled {
-                        set_status(&st, "Generated password filled and copied (clears in 30s)");
-                    } else {
-                        set_status(&st, "Generated password copied (clears in 30s)");
+            wv.evaluate_javascript(
+                &script,
+                None,
+                Some(ISOLATED_JS_WORLD),
+                None::<&gio::Cancellable>,
+                move |res| {
+                    if let Ok(st) = state_ref.try_borrow() {
+                        let filled = res.ok().is_some_and(|v| v.to_str() == "filled");
+                        if filled {
+                            set_status(&st, "Generated password filled and copied (clears in 30s)");
+                        } else {
+                            set_status(&st, "Generated password copied (clears in 30s)");
+                        }
                     }
-                }
-            });
+                },
+            );
         } else if let Ok(st) = state.try_borrow() {
-            set_status(&st, "Generated password copied (clears in 30s)");
+            if matches!(tab_info, Some((_, _, false))) {
+                set_status(
+                    &st,
+                    "Generated password copied (skipped fill on non-HTTPS page)",
+                );
+            } else {
+                set_status(&st, "Generated password copied (clears in 30s)");
+            }
         }
         return;
     }
@@ -3231,12 +3336,10 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                 let cached_host = host_from_url(cached_url);
                 let live_host = live_url.as_deref().and_then(host_from_url);
                 let host_matches = cached_host.as_deref() == Some(host.as_str())
-                    && (live_host.is_none() || live_host.as_deref() == Some(host.as_str()));
+                    && live_host.as_deref() == Some(host.as_str());
                 let secure_ok = !matches!(mode, PasswordMode::Fill | PasswordMode::User)
                     || (is_secure_for_autofill(cached_url)
-                        && live_url
-                            .as_deref()
-                            .is_none_or(is_secure_for_autofill));
+                        && live_url.as_deref().is_some_and(is_secure_for_autofill));
                 let matches = host_matches && secure_ok;
                 tab.map(|t| {
                     let js_on = WebViewExt::settings(&t.web_view)
@@ -3284,7 +3387,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                     wv.evaluate_javascript(
                         &script,
                         None,
-                        None,
+                        Some(ISOLATED_JS_WORLD),
                         None::<&gio::Cancellable>,
                         move |res| {
                             if let Ok(st) = cb_state.try_borrow() {
@@ -3444,7 +3547,13 @@ fn adjust_zoom(state: &Rc<RefCell<BrowserState>>, delta: f64) {
 
 fn run_js(state: &Rc<RefCell<BrowserState>>, script: &str) {
     if let Some(wv) = active_webview(state) {
-        wv.evaluate_javascript(script, None, None, None::<&gio::Cancellable>, |_| {});
+        wv.evaluate_javascript(
+            script,
+            None,
+            Some(ISOLATED_JS_WORLD),
+            None::<&gio::Cancellable>,
+            |_| {},
+        );
     }
 }
 
@@ -3482,7 +3591,7 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
         )
     };
 
-    let Some(host) = host_from_url(&url) else {
+    let Some(host) = origin_from_url(&url) else {
         set_status(&state.borrow(), "Permissions require an http(s) page");
         return;
     };
@@ -3808,41 +3917,42 @@ fn update_filters_async(state: &Rc<RefCell<BrowserState>>) {
     });
 }
 
+fn sanitize_display_text(input: &str) -> String {
+    input
+        .chars()
+        .filter(|ch| !ch.is_control() || *ch == ' ')
+        .collect()
+}
+
 fn should_block_navigation(current_url: &str, target_url: &str) -> bool {
     let target = target_url.trim().to_ascii_lowercase();
-    if target.starts_with("javascript:") || target.starts_with("data:") {
+    if target.starts_with("javascript:")
+        || target.starts_with("data:")
+        || target.starts_with("blob:")
+        || target.starts_with("view-source:")
+        || target.starts_with("ftp:")
+    {
         return true;
     }
-    if target.starts_with("file:") && is_http_or_https(current_url) {
+    if target.starts_with("file:") && (is_http_or_https(current_url) || current_url.is_empty()) {
         return true;
     }
     false
 }
 
 fn is_http_or_https(url: &str) -> bool {
-    let trimmed = url.trim();
-    let bytes = trimmed.as_bytes();
-    bytes
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
-        || bytes
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
+    origin_from_url(url).is_some()
 }
 
 fn is_secure_for_autofill(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed
-        .as_bytes()
-        .get(..8)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
-    {
+    let Some(origin) = browser_core::parse_origin(url) else {
+        return false;
+    };
+    if origin.scheme == "https" {
         return true;
     }
-    matches!(
-        host_from_url(trimmed).as_deref(),
-        Some("localhost" | "127.0.0.1" | "::1")
-    )
+    origin.scheme == "http"
+        && matches!(origin.host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
 }
 
 #[cfg(test)]
@@ -3861,13 +3971,19 @@ mod tests {
         assert!(is_secure_for_autofill("https://example.com/login"));
         assert!(is_secure_for_autofill("http://localhost:8080/login"));
         assert!(is_secure_for_autofill("http://127.0.0.1:3000/"));
+        assert!(is_secure_for_autofill("http://[::1]:8080/login"));
+        assert!(!is_secure_for_autofill("http://evil.example\\@localhost/login"));
         assert!(!is_secure_for_autofill("http://example.com/login"));
         assert!(!is_secure_for_autofill("javascript:alert(1)"));
         assert!(!is_secure_for_autofill("file:///tmp/login.html"));
 
         assert!(should_block_navigation("https://example.com/", "javascript:alert(1)"));
         assert!(should_block_navigation("https://example.com/", "data:text/html,<script>"));
+        assert!(should_block_navigation("https://example.com/", "blob:https://example.com/1"));
+        assert!(should_block_navigation("https://example.com/", "view-source:https://example.com/"));
+        assert!(should_block_navigation("https://example.com/", "ftp://example.com/"));
         assert!(should_block_navigation("https://example.com/", "file:///etc/passwd"));
+        assert!(should_block_navigation("", "file:///etc/passwd"));
         assert!(!should_block_navigation("about:blank", "file:///home/user/doc.html"));
         assert!(!should_block_navigation("https://example.com/", "https://other.example/"));
     }
