@@ -523,6 +523,7 @@ impl BrowserRuntime {
                     "block_enabled" => Value::Boolean(o.block_enabled),
                     "strip_tracking" => Value::Boolean(o.strip_tracking),
                     "https_only" => Value::Boolean(o.https_only),
+                    "webrtc_enabled" => Value::Boolean(o.webrtc_enabled),
                     "restore_session" => Value::Boolean(o.restore_session),
                     "search_url_template" => {
                         Value::String(lua.create_string(&o.search_url_template)?)
@@ -601,6 +602,9 @@ impl BrowserRuntime {
                     }
                     "https_only" => {
                         state.options.https_only = expect_bool(val, "https_only")?;
+                    }
+                    "webrtc_enabled" => {
+                        state.options.webrtc_enabled = expect_bool(val, "webrtc_enabled")?;
                     }
                     "restore_session" => {
                         state.options.restore_session = expect_bool(val, "restore_session")?;
@@ -1299,6 +1303,7 @@ mod tests {
         assert!(rt.options().block_enabled);
         assert!(rt.options().strip_tracking);
         assert!(rt.options().https_only);
+        assert!(!rt.options().webrtc_enabled);
         assert!(rt.options().restore_session);
 
         rt.load_lua(
@@ -1306,10 +1311,12 @@ mod tests {
             b.opt.block_enabled = false
             b.opt.strip_tracking = false
             b.opt.https_only = false
+            b.opt.webrtc_enabled = true
             b.opt.restore_session = false
             assert(b.opt.block_enabled == false)
             assert(b.opt.strip_tracking == false)
             assert(b.opt.https_only == false)
+            assert(b.opt.webrtc_enabled == true)
             assert(b.opt.restore_session == false)
             b.keymap.set("n", "<Leader>p", function() b.picker.open("all") end)
             b.keymap.set("n", "<Leader>b", function() b.picker.open("bookmarks") end)
@@ -1324,6 +1331,7 @@ mod tests {
         assert!(!rt.options().block_enabled);
         assert!(!rt.options().strip_tracking);
         assert!(!rt.options().https_only);
+        assert!(rt.options().webrtc_enabled);
         assert!(!rt.options().restore_session);
 
         assert_eq!(
