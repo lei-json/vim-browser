@@ -5,6 +5,8 @@ resolver = "2"
 [workspace.package]
 edition = "2024"
 version = "0.1.0"
+license = "MIT"
+repository = "https://github.com/lei-json/vim-browser"
 
 [workspace.dependencies]
 adblock = { version = "0.13.11", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling", "single-thread"] }

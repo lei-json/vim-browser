@@ -22,6 +22,7 @@ pkgbase = vim-browser-git
 	optdepends = python: for scripts/update-filters.py
 	provides = vim-browser
 	conflicts = vim-browser
+	options = !debug
 	source = vim-browser-git::git+https://github.com/lei-json/vim-browser.git
 	sha256sums = SKIP
 

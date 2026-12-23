@@ -1,0 +1,14 @@
+# Exclude local agent-workflow template files from release source tarballs.
+AGENTS.md export-ignore
+CLAUDE.md export-ignore
+UNPACK.md export-ignore
+todos.md export-ignore
+.noodle.toml export-ignore
+.gitattributes export-ignore
+adapters/ export-ignore
+brain/ export-ignore
+.agents/ export-ignore
+.claude/ export-ignore
+.cursor/ export-ignore
+scripts/clone-deps.sh export-ignore
+scripts/install-agy-plugins.sh export-ignore

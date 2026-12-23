@@ -1,0 +1,25 @@
+# Changelog
+
+All notable changes to `vim-browser` are documented in this file.
+
+## [0.1.0] - 2026-12-23
+
+Initial public Linux release (Wayland, GTK4, WebKitGTK 6.0, SQLite, LuaJIT).
+
+### Added
+
+- Core runtime (`browser-core`) with Firefox Linux default keybinds, Neovim-style modal bindings (`Normal`, `Insert`, `Command`, `Find`, `Hint`, `Passthrough`), atomic LuaJIT (`mlua`) hot reload, container isolation, SQLite WAL history/bookmarks/permissions/multi-window session storage, and external CLI password manager adapters (`rbw`, `bw`, `pass`, `keepassxc`, `secret-tool`, `custom`) with CSPRNG password generation.
+- GTK4 / WebKitGTK 6.0 shell (`vim-browser`) with flat square Neovim-style chrome, workspace tab strip, left sidebar (bookmarks, history, passwords, downloads), horizontal `which-key` overlay, inline fuzzy picker, link hints (click and yank), link-only quick find, reader mode overlay, fullscreen origin/exit banner with `<Esc>` exit, view source (2 MiB cap), and safe page saving (`0o600`, `create_new`).
+- Web-process adblock extension (`libbrowser_adblock.so`) powered by `adblock-rust` with Tier-1 WebKit Content Blocker JSON rules, Tier-2 ABP/uBlock filter lists (`easylist`, `easyprivacy`, `peterlowe`, 5 uBlock lists, `phishing-filter`, `urlhaus-domains`), commit-pinned SHA-256-verified `resources.json`, dedicated threat engine including `ublock-badware.txt`, unconditional WebSocket threat rules (including IPv4-mapped IPv6), `Sec-GPC`/`DNT` headers, cross-origin `Referer` stripping, and `<a ping>` blocking.
+- Privacy defaults including `webrtc_enabled = false`, `media_stream_enabled = false`, `strip_tracking = true`, `https_only = true`, ITP, strict TLS errors, third-party cookie blocking, per-origin `site_permissions` (including `javascript`), `clear_data_on_exit` across all container sessions, private tab non-persistence, and `0700`/`0600` local file permissions.
+- Security regression suites: 68 Rust unit tests, `scripts/test_update_filters.py` (5 checks), and `scripts/test-webkit-security.py` (16 headless WebKitGTK 2.54.5 checks).
+- Packaging: MIT `LICENSE`, `io.github.lei_json.vim_browser.desktop`, `/usr/lib/vim-browser` extension lookup, and Arch `PKGBUILD`/`.SRCINFO` (`vim-browser-git`).
+
+### Security
+
+- Strict `http://`, `https://`, and `about:blank` navigation allowlist checked before every `load_uri` and popup creation.
+- Forced FlatBuffer verification on cached `engine.dat` and `threat-engine.dat` (header version-byte flip before `Engine::deserialize`), 64 MiB cache read cap, and `catch_unwind` across all `extern "C"` entry points.
+- Canonical IPv6 and liberal IPv4 (`0x`, octal, decimal, shorthand, IPv4-mapped IPv6) origin normalization and threat matching; fail-closed parsing on malformed URLs and control characters.
+- Cross-origin iframe `source_url` derived from `Referer`/`Sec-Fetch-Site` to prevent `Referer` leaks and parent `:shield off` bleed, plus non-configurable permission API guards in cross-origin frames.
+- Password autofill origin+port keying, visibility checks (`checkVisibility`, `opacity >= 0.1`, `>= 10x10`, `clip-path`), cross-origin `<form action>` blocking, and metadata-key credential parsing.
+- Filter updater hardening (`curl -q`, `SKIP_HOSTS`/TLD/private-IP guards, stricter rule validation, expanded PSL allowlist protection, HTTPS-only redirects, `ws`/`wss` rule generation).

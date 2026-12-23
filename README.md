@@ -1,51 +1,44 @@
-# poteto-agent-workflow (grokathon checkout)
+# vim-browser
 
-Skills, brain vault, and Noodle config for Lauren Tan’s agentic engineering stack. No app code.
+Minimal Linux-only browser built on Wayland, GTK4, WebKitGTK 6.0, SQLite, and LuaJIT (`mlua`). Combines Firefox Linux default keybinds and Neovim-style modal Lua customization with native `adblock-rust` filtering and strict privacy defaults.
 
-Interactive work: **pstack** on `cursor-agent`. Overnight: **Noodle → Cursor cloud** when that dispatcher ships.
+See [BROWSER.md](BROWSER.md) for architecture, XDG paths, keybinds, commands, and Lua configuration. See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
-## Machine setup (Arch / this box)
-
-Already done here:
-
-- `cursor-agent` (interactive agents)
-- `noodle` v0.1.5 at `~/.local/bin/noodle`
-
-Plugins (done on this box):
-
-- Marketplace: `cursor-plugins` → `https://github.com/cursor/plugins`
-- Enabled in `.cursor/settings.json`: **pstack**, **thermos**, **cursor-team-kit**, **how**
-- Cache: `~/.cursor/plugins/cache/cursor-public/{pstack,thermos,cursor-team-kit}/`
-- Local: `~/.cursor/plugins/local/how/`
-- Models: `~/.cursor/rules/pstack-models.mdc` (budget `large`)
-- Claude Code also has user-scope `pstack@cursor-plugins`
-
-Optional later (app / verification tooling): Playwright, Bombadil, linters, formal tools — not required for the skill loop itself.
-
-## Noodle overnight — blocked on #69
-
-`runtime.cursor` + `CURSOR_API_KEY` are prepared in `.noodle.toml`, but **Noodle’s CursorBackend is still a stub** (poteto/noodle plan **#69**). Do not run `noodle start` for Cursor cloud until that lands.
-
-When it does:
-
-1. Create a **Cloud Agents** API key: [dashboard → Cloud Agents → My Settings → API Keys](https://cursor.com/dashboard?tab=cloud-agents) (not the generic settings key).
-2. `export CURSOR_API_KEY=...`
-3. Set `runtime.default = "cursor"` and `runtime.cursor.repository` in `.noodle.toml`.
-4. `noodle start`
-
-Claude/Codex process providers work today but are intentionally unused here.
-
-## Reuse on other projects
+## Dependencies (Arch Linux)
 
 ```bash
-cp -a ~/Templates/poteto-agent-workflow/. /path/to/new-project/
-# then follow UNPACK.md in that template
+sudo pacman -S webkitgtk-6.0 gtk4 luajit sqlite curl
 ```
 
-## What's in this repo
+Optional password manager CLI adapters: `rbw`, `bitwarden-cli`, `pass`, `keepassxc`, or `libsecret` (`secret-tool`). Optional filter converter runtime: `python`.
 
-- `brain/`, `.agents/skills/`, `.claude/` (hooks)
-- `AGENTS.md`, `CLAUDE.md`, `.noodle.toml`, `adapters/`, `todos.md`
-- `scripts/clone-deps.sh` — optional upstream clones (not required for marketplace installs)
+## Build and Run
 
-Upstream clones are gitignored. Prefer installing **pstack** / **thermos** from `cursor/plugins` rather than vendoring.
+```bash
+cargo build --release --workspace
+./target/release/vim-browser
+```
+
+Copy [examples/init.lua](examples/init.lua) to `~/.config/browser/init.lua` to customize options, keybinds, commands, and autocmds.
+
+## Tests
+
+```bash
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+python3 -m unittest scripts/test_update_filters.py -v
+python3 scripts/test-webkit-security.py
+```
+
+## Arch Linux / AUR
+
+Packaging files live under [packaging/](packaging/):
+
+- `packaging/aur/PKGBUILD` and `packaging/aur/.SRCINFO` for `vim-browser-git`
+- `packaging/io.github.lei_json.vim_browser.desktop`
+
+On startup, `vim-browser` checks its executable directory, then `/usr/lib/vim-browser/libbrowser_adblock.so`, and falls back to `$XDG_DATA_HOME/browser/extensions/libbrowser_adblock.so`.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
