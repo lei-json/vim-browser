@@ -52,6 +52,9 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
 pub struct AdblockEngine {
     enabled: bool,
     engine: Engine,
+    filters_dir: PathBuf,
+    cache_dir: Option<PathBuf>,
+    cache_stamp_mtime: Option<SystemTime>,
     shield_disabled_file: PathBuf,
     disabled_mtime: Option<SystemTime>,
     disabled_hosts: HashSet<String>,
@@ -67,9 +70,17 @@ impl AdblockEngine {
         } else {
             (Engine::default(), 0, false)
         };
+        let cache_stamp_mtime = config
+            .cache_dir
+            .as_deref()
+            .and_then(|dir| fs::metadata(dir.join(CACHE_STAMP_FILENAME)).ok())
+            .and_then(|meta| meta.modified().ok());
         let mut instance = Self {
             enabled: config.enabled,
             engine,
+            filters_dir: config.filters_dir,
+            cache_dir: config.cache_dir,
+            cache_stamp_mtime,
             shield_disabled_file: config.shield_disabled_file,
             disabled_mtime: None,
             disabled_hosts: HashSet::new(),
@@ -79,6 +90,29 @@ impl AdblockEngine {
         };
         instance.refresh_disabled_hosts();
         instance
+    }
+
+    /// Reloads the serialized adblock engine if `:shield update` wrote a newer
+    /// `engine.stamp` since this web process loaded its rules.
+    pub fn refresh_engine_if_updated(&mut self) {
+        if !self.enabled {
+            return;
+        }
+        let Some(cache_dir) = self.cache_dir.clone() else {
+            return;
+        };
+        let mtime = fs::metadata(cache_dir.join(CACHE_STAMP_FILENAME))
+            .ok()
+            .and_then(|meta| meta.modified().ok());
+        if mtime.is_none() || mtime == self.cache_stamp_mtime {
+            return;
+        }
+        let (engine, rule_file_count, loaded_from_cache) =
+            load_engine_from_cache_or_dir(&self.filters_dir, Some(&cache_dir));
+        self.engine = engine;
+        self.rule_file_count = rule_file_count;
+        self.loaded_from_cache = loaded_from_cache;
+        self.cache_stamp_mtime = mtime;
     }
 
     pub fn rule_file_count(&self) -> usize {
@@ -130,27 +164,42 @@ impl AdblockEngine {
     }
 
     pub fn should_block(&mut self, request_url: &str, source_url: &str, resource_type: &str) -> bool {
+        self.should_block_with_method(request_url, source_url, resource_type, "get")
+    }
+
+    pub fn should_block_with_method(
+        &mut self,
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        method: &str,
+    ) -> bool {
         if !self.enabled || source_url.is_empty() {
             return false;
         }
         // Top-level navigations/reloads refresh immediately so :shield toggles
-        // apply on the very first subresource without stat-ing on every request.
+        // and :shield update apply on the very first subresource without stat-ing
+        // on every request.
         if request_url == source_url {
             self.refresh_disabled_hosts();
+            self.refresh_engine_if_updated();
             return false;
         }
         self.refresh_disabled_hosts_if_stale();
         if host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host)) {
             return false;
         }
-        let Ok(req) = Request::new(request_url, source_url, resource_type, "get") else {
+        let Ok(req) = Request::new(request_url, source_url, resource_type, method) else {
             return false;
         };
         self.engine.check_network_request(&req).should_block()
     }
 
     pub fn cosmetic_payload(&mut self, page_url: &str) -> Option<(Vec<String>, String)> {
-        if !self.enabled || page_url.is_empty() || self.is_host_disabled(page_url) {
+        if !self.enabled
+            || !is_http_or_https(page_url)
+            || self.is_host_disabled(page_url)
+        {
             return None;
         }
         let resources = self.engine.url_cosmetic_resources(page_url);
@@ -263,6 +312,72 @@ fn load_engine_from_files(files: &[PathBuf]) -> (Engine, usize) {
     }
 }
 
+pub fn is_http_or_https(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed
+        .get(..7)
+        .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
+}
+
+pub fn infer_resource_type_with_headers(
+    url: &str,
+    sec_fetch_dest: Option<&str>,
+    accept: Option<&str>,
+) -> &'static str {
+    if let Some(dest) = sec_fetch_dest {
+        let lower = dest.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "script" | "worker" | "sharedworker" | "serviceworker" => return "script",
+            "style" => return "stylesheet",
+            "image" => return "image",
+            "font" => return "font",
+            "audio" | "video" | "track" => return "media",
+            "iframe" | "frame" | "embed" | "object" => return "subdocument",
+            "document" => return "document",
+            "empty" => {
+                // `fetch()` / XHR sends `Sec-Fetch-Dest: empty`.
+                if let Some(acc) = accept {
+                    let a = acc.to_ascii_lowercase();
+                    if a.starts_with("image/") {
+                        return "image";
+                    }
+                    if a.contains("text/css") {
+                        return "stylesheet";
+                    }
+                    if a.contains("javascript") {
+                        return "script";
+                    }
+                }
+                return "xmlhttprequest";
+            }
+            _ => {}
+        }
+    }
+    let ext_type = infer_resource_type(url);
+    if ext_type != "other" {
+        return ext_type;
+    }
+    if let Some(acc) = accept {
+        let a = acc.to_ascii_lowercase();
+        if a.starts_with("image/") {
+            return "image";
+        }
+        if a.starts_with("text/css") {
+            return "stylesheet";
+        }
+        if a.contains("javascript") {
+            return "script";
+        }
+        if a.contains("application/json") {
+            return "xmlhttprequest";
+        }
+    }
+    "other"
+}
+
 pub fn infer_resource_type(url: &str) -> &'static str {
     let without_query = url.split(['?', '#']).next().unwrap_or(url);
     let path = if let Some((_, after_scheme)) = without_query.split_once("://") {
@@ -292,15 +407,21 @@ pub fn build_cosmetic_js(hide_selectors: &[String], injected_script: &str) -> St
     if !hide_selectors.is_empty() {
         let css = format!("{}{{display:none!important;}}", hide_selectors.join(","));
         let escaped_css = json_escape(&css);
+        out.push_str("var __css=");
+        out.push_str(&escaped_css);
         out.push_str(
-            "var r=document.head||document.documentElement;\
-             if(r){\
+            ";function __applyCss(){\
+               var r=document.head||document.documentElement;\
+               if(!r){return false;}\
                var s=document.getElementById(\"__browser_adblock_css\");\
                if(!s){s=document.createElement(\"style\");s.id=\"__browser_adblock_css\";r.appendChild(s);}\
-               s.textContent=",
+               s.textContent=__css;\
+               return true;\
+             }\
+             if(!__applyCss()){\
+               document.addEventListener(\"DOMContentLoaded\",__applyCss,{once:true});\
+             }",
         );
-        out.push_str(&escaped_css);
-        out.push_str(";}");
     }
     if !injected_script.trim().is_empty() {
         out.push_str("try{\n");
@@ -476,11 +597,37 @@ mod tests {
         fs::write(cache.join(CACHE_STAMP_FILENAME), "rules.txt\t1\t0:0\n").unwrap();
         let stale_fallback = AdblockEngine::load(AdblockConfig {
             enabled: true,
-            filters_dir: filters,
+            filters_dir: filters.clone(),
             shield_disabled_file: dir.join("shield_disabled.txt"),
-            cache_dir: Some(cache),
+            cache_dir: Some(cache.clone()),
         });
         assert!(!stale_fallback.loaded_from_cache());
+
+        // Live reload picks up a newly written engine.dat + engine.stamp on top-level nav.
+        fs::write(filters.join("rules.txt"), "||newad.example^$third-party\n").unwrap();
+        let (files2, stamp2) = list_filter_files_and_stamp(&filters);
+        let (built2, _) = load_engine_from_files(&files2);
+        fs::write(cache.join(CACHE_DATA_FILENAME), built2.serialize()).unwrap();
+        fs::write(cache.join(CACHE_STAMP_FILENAME), &stamp2).unwrap();
+        let stamp_file = fs::File::options()
+            .write(true)
+            .open(cache.join(CACHE_STAMP_FILENAME))
+            .unwrap();
+        stamp_file
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_000))
+            .unwrap();
+        drop(stamp_file);
+        assert!(!cached.should_block(
+            "https://newad.example/a.js",
+            "https://news.example/",
+            "script"
+        ));
+        assert!(!cached.should_block("https://news.example/", "https://news.example/", "document"));
+        assert!(cached.should_block(
+            "https://newad.example/a.js",
+            "https://news.example/",
+            "script"
+        ));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -580,10 +727,39 @@ mod tests {
         assert_eq!(infer_resource_type("https://cdn.example/a.mp4"), "media");
         assert_eq!(infer_resource_type("https://example.com"), "other");
         assert_eq!(infer_resource_type("https://example.com/api/data"), "other");
+        assert_eq!(
+            infer_resource_type_with_headers("https://example.com/bundle", Some("script"), None),
+            "script"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers("https://example.com/api/ad", Some("empty"), None),
+            "xmlhttprequest"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers("https://ads.example/frame", Some("iframe"), None),
+            "subdocument"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://cdn.example/pixel",
+                None,
+                Some("image/webp,image/*")
+            ),
+            "image"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://example.com/feed",
+                None,
+                Some("application/json")
+            ),
+            "xmlhttprequest"
+        );
 
         let js = build_cosmetic_js(&[".ad\"slot\nline".to_string()], "window.__ok = 1; // comment");
         assert!(js.contains("__browser_adblock_css"));
         assert!(js.contains(".ad\\\"slot\\nline{display:none!important;}"));
+        assert!(js.contains("DOMContentLoaded"));
         assert!(js.contains("try{\nwindow.__ok = 1; // comment\n}catch(_){}"));
     }
 }

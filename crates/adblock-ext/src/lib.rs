@@ -7,9 +7,14 @@ use std::time::Instant;
 
 use glib::object::ObjectType as _;
 use glib::translate::{Borrowed, IntoGlib, from_glib_borrow};
-use webkit_web_process_extension6::{URIRequest, WebPage, WebProcessExtension, ffi};
+use webkit_web_process_extension6::{
+    ScriptWorld, URIRequest, WebPage, WebProcessExtension, ffi,
+};
 
-use crate::engine::{AdblockEngine, build_cosmetic_js, infer_resource_type, parse_user_data};
+use crate::engine::{
+    AdblockEngine, build_cosmetic_js, infer_resource_type_with_headers, is_http_or_https,
+    parse_user_data,
+};
 
 /// Connects to `WebKitWebPage::send-request` without dereferencing the nullable
 /// `redirected_response` argument. `webkit-web-process-extension6` 0.6.0 generates
@@ -103,6 +108,32 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
     }
 
     let engine = Rc::new(RefCell::new(engine));
+    if let Some(world) = ScriptWorld::default() {
+        let engine = Rc::clone(&engine);
+        world.connect_window_object_cleared(move |world, page, frame| {
+            let uri = frame
+                .uri()
+                .or_else(|| page.uri())
+                .map(|u| u.to_string())
+                .unwrap_or_default();
+            if !is_http_or_https(&uri) {
+                return;
+            }
+            let payload = {
+                let Ok(mut guard) = engine.try_borrow_mut() else {
+                    return;
+                };
+                guard.cosmetic_payload(&uri)
+            };
+            let Some((hide_selectors, injected_script)) = payload else {
+                return;
+            };
+            let js = build_cosmetic_js(&hide_selectors, &injected_script);
+            if let Some(ctx) = frame.js_context_for_script_world(world) {
+                let _ = ctx.evaluate(&js);
+            }
+        });
+    }
     extension.connect_page_created(move |_, page| {
         {
             let engine = Rc::clone(&engine);
@@ -110,25 +141,84 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                 let Some(request_url) = request.uri() else {
                     return false;
                 };
+                let (sec_fetch_dest, accept) = if let Some(headers) = request.http_headers() {
+                    if is_http_or_https(&request_url) {
+                        headers.replace("Sec-GPC", "1");
+                        headers.replace("DNT", "1");
+                    }
+                    (
+                        headers.one("Sec-Fetch-Dest").map(|v| v.to_string()),
+                        headers.one("Accept").map(|v| v.to_string()),
+                    )
+                } else {
+                    (None, None)
+                };
+                let method = request
+                    .http_method()
+                    .map(|m| m.to_string())
+                    .unwrap_or_else(|| "get".to_string());
                 let source_url = page.uri().unwrap_or_default();
-                let resource_type = infer_resource_type(&request_url);
+                let resource_type = infer_resource_type_with_headers(
+                    &request_url,
+                    sec_fetch_dest.as_deref(),
+                    accept.as_deref(),
+                );
                 let Ok(mut guard) = engine.try_borrow_mut() else {
                     return false;
                 };
-                guard.should_block(&request_url, &source_url, resource_type)
+                guard.should_block_with_method(&request_url, &source_url, resource_type, &method)
             });
         }
+        let last_spa_url = Rc::new(RefCell::new(String::new()));
         {
             let engine = Rc::clone(&engine);
+            let last_spa_url = Rc::clone(&last_spa_url);
             page.connect_document_loaded(move |page| {
                 let Some(uri) = page.uri() else {
                     return;
                 };
+                let uri_str = uri.to_string();
+                *last_spa_url.borrow_mut() = uri_str.clone();
                 let payload = {
                     let Ok(mut guard) = engine.try_borrow_mut() else {
                         return;
                     };
-                    guard.cosmetic_payload(&uri)
+                    guard.cosmetic_payload(&uri_str)
+                };
+                let Some((hide_selectors, _)) = payload else {
+                    return;
+                };
+                let js = build_cosmetic_js(&hide_selectors, "");
+                #[allow(deprecated)]
+                if let Some(frame) = page.main_frame()
+                    && let Some(ctx) = frame.js_context()
+                {
+                    let _ = ctx.evaluate(&js);
+                }
+            });
+        }
+        {
+            let engine = Rc::clone(&engine);
+            page.connect_uri_notify(move |page| {
+                let Some(uri) = page.uri() else {
+                    return;
+                };
+                let uri_str = uri.to_string();
+                if !is_http_or_https(&uri_str) {
+                    return;
+                }
+                {
+                    let mut last = last_spa_url.borrow_mut();
+                    if *last == uri_str {
+                        return;
+                    }
+                    *last = uri_str.clone();
+                }
+                let payload = {
+                    let Ok(mut guard) = engine.try_borrow_mut() else {
+                        return;
+                    };
+                    guard.cosmetic_payload(&uri_str)
                 };
                 let Some((hide_selectors, injected_script)) = payload else {
                     return;
