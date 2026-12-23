@@ -6,10 +6,15 @@ use std::time::{Duration, Instant, SystemTime};
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
+use adblock::resources::Resource;
 
 const DISABLED_REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 const CACHE_DATA_FILENAME: &str = "engine.dat";
 const CACHE_STAMP_FILENAME: &str = "engine.stamp";
+const THREAT_CACHE_DATA_FILENAME: &str = "threat-engine.dat";
+const THREAT_CACHE_STAMP_FILENAME: &str = "threat-engine.stamp";
+const RESOURCES_FILENAME: &str = "resources.json";
+const THREAT_FILTER_FILENAMES: &[&str] = &["phishing-filter.txt", "urlhaus-domains.txt"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdblockConfig {
@@ -17,6 +22,7 @@ pub struct AdblockConfig {
     pub filters_dir: PathBuf,
     pub shield_disabled_file: PathBuf,
     pub cache_dir: Option<PathBuf>,
+    pub strip_cross_origin_referer: bool,
 }
 
 pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
@@ -25,6 +31,7 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
     let filters_dir = parts.next()?;
     let shield_disabled_file = parts.next()?;
     let cache_dir = parts.next();
+    let strip_referer_raw = parts.next();
     if parts.next().is_some() {
         return None;
     }
@@ -41,78 +48,119 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
         Some(_) => return None,
         None => None,
     };
+    let strip_cross_origin_referer = match strip_referer_raw {
+        None | Some("1") => true,
+        Some("0") => false,
+        Some(_) => return None,
+    };
     Some(AdblockConfig {
         enabled,
         filters_dir: PathBuf::from(filters_dir),
         shield_disabled_file: PathBuf::from(shield_disabled_file),
         cache_dir,
+        strip_cross_origin_referer,
     })
 }
 
 pub struct AdblockEngine {
     enabled: bool,
+    strip_cross_origin_referer: bool,
     engine: Engine,
+    threat_engine: Engine,
     filters_dir: PathBuf,
     cache_dir: Option<PathBuf>,
     cache_stamp_mtime: Option<SystemTime>,
+    threat_stamp_mtime: Option<SystemTime>,
     shield_disabled_file: PathBuf,
     disabled_mtime: Option<SystemTime>,
     disabled_hosts: HashSet<String>,
     last_disabled_check: Option<Instant>,
     rule_file_count: usize,
+    resource_count: usize,
     loaded_from_cache: bool,
 }
 
 impl AdblockEngine {
     pub fn load(config: AdblockConfig) -> Self {
-        let (engine, rule_file_count, loaded_from_cache) = if config.enabled {
+        let (mut engine, rule_file_count, loaded_from_cache) = if config.enabled {
             load_engine_from_cache_or_dir(&config.filters_dir, config.cache_dir.as_deref())
         } else {
             (Engine::default(), 0, false)
         };
+        let resource_count = if config.enabled {
+            load_and_attach_resources(&mut engine, &config.filters_dir)
+        } else {
+            0
+        };
+        let threat_engine =
+            load_threat_engine_from_cache_or_dir(&config.filters_dir, config.cache_dir.as_deref());
         let cache_stamp_mtime = config
             .cache_dir
             .as_deref()
             .and_then(|dir| fs::metadata(dir.join(CACHE_STAMP_FILENAME)).ok())
             .and_then(|meta| meta.modified().ok());
+        let threat_stamp_mtime = config
+            .cache_dir
+            .as_deref()
+            .and_then(|dir| fs::metadata(dir.join(THREAT_CACHE_STAMP_FILENAME)).ok())
+            .and_then(|meta| meta.modified().ok());
         let mut instance = Self {
             enabled: config.enabled,
+            strip_cross_origin_referer: config.strip_cross_origin_referer,
             engine,
+            threat_engine,
             filters_dir: config.filters_dir,
             cache_dir: config.cache_dir,
             cache_stamp_mtime,
+            threat_stamp_mtime,
             shield_disabled_file: config.shield_disabled_file,
             disabled_mtime: None,
             disabled_hosts: HashSet::new(),
             last_disabled_check: None,
             rule_file_count,
+            resource_count,
             loaded_from_cache,
         };
         instance.refresh_disabled_hosts();
         instance
     }
 
-    /// Reloads the serialized adblock engine if `:shield update` wrote a newer
-    /// `engine.stamp` since this web process loaded its rules.
+    pub fn strip_cross_origin_referer(&self) -> bool {
+        self.strip_cross_origin_referer
+    }
+
+    pub fn resource_count(&self) -> usize {
+        self.resource_count
+    }
+
+    /// Reloads the serialized adblock/threat engines if `:shield update` wrote a
+    /// newer `engine.stamp` or `threat-engine.stamp` since this web process loaded.
     pub fn refresh_engine_if_updated(&mut self) {
-        if !self.enabled {
-            return;
-        }
         let Some(cache_dir) = self.cache_dir.clone() else {
             return;
         };
-        let mtime = fs::metadata(cache_dir.join(CACHE_STAMP_FILENAME))
+        if self.enabled {
+            let mtime = fs::metadata(cache_dir.join(CACHE_STAMP_FILENAME))
+                .ok()
+                .and_then(|meta| meta.modified().ok());
+            if mtime.is_some() && mtime != self.cache_stamp_mtime {
+                let (mut engine, rule_file_count, loaded_from_cache) =
+                    load_engine_from_cache_or_dir(&self.filters_dir, Some(&cache_dir));
+                self.resource_count = load_and_attach_resources(&mut engine, &self.filters_dir);
+                self.engine = engine;
+                self.rule_file_count = rule_file_count;
+                self.loaded_from_cache = loaded_from_cache;
+                self.cache_stamp_mtime = mtime;
+            }
+        }
+        let threat_mtime = fs::metadata(cache_dir.join(THREAT_CACHE_STAMP_FILENAME))
             .ok()
             .and_then(|meta| meta.modified().ok());
-        if mtime.is_none() || mtime == self.cache_stamp_mtime {
-            return;
+        if threat_mtime.is_some() && threat_mtime != self.threat_stamp_mtime {
+            self.threat_engine =
+                load_threat_engine_from_cache_or_dir(&self.filters_dir, Some(&cache_dir));
+            self.threat_stamp_mtime = threat_mtime;
         }
-        let (engine, rule_file_count, loaded_from_cache) =
-            load_engine_from_cache_or_dir(&self.filters_dir, Some(&cache_dir));
-        self.engine = engine;
-        self.rule_file_count = rule_file_count;
-        self.loaded_from_cache = loaded_from_cache;
-        self.cache_stamp_mtime = mtime;
     }
 
     pub fn rule_file_count(&self) -> usize {
@@ -174,15 +222,19 @@ impl AdblockEngine {
         resource_type: &str,
         method: &str,
     ) -> bool {
-        if !self.enabled || source_url.is_empty() {
-            return false;
-        }
         // Top-level navigations/reloads refresh immediately so :shield toggles
         // and :shield update apply on the very first subresource without stat-ing
-        // on every request.
-        if request_url == source_url {
+        // on every request, and check the dedicated malware/phishing threat engine.
+        if source_url.is_empty() || request_url == source_url {
             self.refresh_disabled_hosts();
             self.refresh_engine_if_updated();
+            if is_http_or_https(request_url)
+                && !host_from_url(request_url)
+                    .is_some_and(|host| self.disabled_hosts.contains(&host))
+                && let Ok(req) = Request::new(request_url, request_url, "document", method)
+            {
+                return self.threat_engine.check_network_request(&req).should_block();
+            }
             return false;
         }
         self.refresh_disabled_hosts_if_stale();
@@ -192,6 +244,12 @@ impl AdblockEngine {
         let Ok(req) = Request::new(request_url, source_url, resource_type, method) else {
             return false;
         };
+        if self.threat_engine.check_network_request(&req).should_block() {
+            return true;
+        }
+        if !self.enabled {
+            return false;
+        }
         self.engine.check_network_request(&req).should_block()
     }
 
@@ -231,9 +289,60 @@ fn load_engine_from_cache_or_dir(
     (engine, loaded, false)
 }
 
+fn load_and_attach_resources(engine: &mut Engine, filters_dir: &Path) -> usize {
+    let path = filters_dir.join(RESOURCES_FILENAME);
+    let Ok(bytes) = fs::read(&path) else {
+        return 0;
+    };
+    match serde_json::from_slice::<Vec<Resource>>(&bytes) {
+        Ok(resources) => {
+            let count = resources.len();
+            engine.use_resources(resources);
+            count
+        }
+        Err(err) => {
+            eprintln!("[adblock-ext] failed to parse {}: {err}", path.display());
+            0
+        }
+    }
+}
+
+fn load_threat_engine_from_cache_or_dir(filters_dir: &Path, cache_dir: Option<&Path>) -> Engine {
+    let (files, stamp) = list_named_filter_files_and_stamp(filters_dir, THREAT_FILTER_FILENAMES);
+    if files.is_empty() {
+        return Engine::default();
+    }
+    if let Some(dir) = cache_dir
+        && let Some(engine) = try_load_cached_named_engine(
+            dir,
+            THREAT_CACHE_DATA_FILENAME,
+            THREAT_CACHE_STAMP_FILENAME,
+            &stamp,
+        )
+    {
+        return engine;
+    }
+    let (engine, _) = load_engine_from_files(&files);
+    engine
+}
+
 fn try_load_cached_engine(cache_dir: &Path, expected_stamp: &str) -> Option<Engine> {
-    let stamp_path = cache_dir.join(CACHE_STAMP_FILENAME);
-    let data_path = cache_dir.join(CACHE_DATA_FILENAME);
+    try_load_cached_named_engine(
+        cache_dir,
+        CACHE_DATA_FILENAME,
+        CACHE_STAMP_FILENAME,
+        expected_stamp,
+    )
+}
+
+fn try_load_cached_named_engine(
+    cache_dir: &Path,
+    data_name: &str,
+    stamp_name: &str,
+    expected_stamp: &str,
+) -> Option<Engine> {
+    let stamp_path = cache_dir.join(stamp_name);
+    let data_path = cache_dir.join(data_name);
     let saved_stamp = fs::read_to_string(stamp_path).ok()?;
     if saved_stamp != expected_stamp {
         return None;
@@ -244,25 +353,23 @@ fn try_load_cached_engine(cache_dir: &Path, expected_stamp: &str) -> Option<Engi
     Some(engine)
 }
 
-fn list_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String) {
-    let Ok(entries) = fs::read_dir(filters_dir) else {
-        return (Vec::new(), String::new());
-    };
-    let mut files: Vec<PathBuf> = entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| {
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
-        })
+fn list_named_filter_files_and_stamp(
+    filters_dir: &Path,
+    names: &[&str],
+) -> (Vec<PathBuf>, String) {
+    let mut files: Vec<PathBuf> = names
+        .iter()
+        .map(|name| filters_dir.join(name))
+        .filter(|path| path.is_file())
         .collect();
     files.sort();
+    let stamp = build_stamp(&files);
+    (files, stamp)
+}
 
+fn build_stamp(files: &[PathBuf]) -> String {
     let mut stamp = String::new();
-    for path in &files {
+    for path in files {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -288,6 +395,26 @@ fn list_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String) {
         stamp.push_str(&mtime_str);
         stamp.push('\n');
     }
+    stamp
+}
+
+fn list_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String) {
+    let Ok(entries) = fs::read_dir(filters_dir) else {
+        return (Vec::new(), String::new());
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("txt"))
+        })
+        .collect();
+    files.sort();
+    let stamp = build_stamp(&files);
     (files, stamp)
 }
 
@@ -310,6 +437,13 @@ fn load_engine_from_files(files: &[PathBuf]) -> (Engine, usize) {
     } else {
         (Engine::new_with_filter_set(filter_set), loaded)
     }
+}
+
+pub fn is_cross_origin(source_url: &str, request_url: &str) -> bool {
+    let (Some(src), Some(dst)) = (host_from_url(source_url), host_from_url(request_url)) else {
+        return false;
+    };
+    src != dst
 }
 
 pub fn is_http_or_https(url: &str) -> bool {
@@ -510,6 +644,7 @@ mod tests {
     fn parses_valid_and_rejects_invalid_user_data() {
         let enabled = parse_user_data("1\t/etc/filters\t/var/shield_disabled.txt").unwrap();
         assert!(enabled.enabled);
+        assert!(enabled.strip_cross_origin_referer);
         assert_eq!(enabled.filters_dir, PathBuf::from("/etc/filters"));
         assert_eq!(
             enabled.shield_disabled_file,
@@ -524,6 +659,12 @@ mod tests {
             with_cache.cache_dir,
             Some(PathBuf::from("/var/cache/adblock"))
         );
+        assert!(with_cache.strip_cross_origin_referer);
+
+        let no_ref =
+            parse_user_data("1\t/etc/filters\t/var/shield_disabled.txt\t/var/cache/adblock\t0")
+                .unwrap();
+        assert!(!no_ref.strip_cross_origin_referer);
 
         let disabled = parse_user_data("0\t/a\t/b").unwrap();
         assert!(!disabled.enabled);
@@ -531,7 +672,8 @@ mod tests {
         assert!(parse_user_data("").is_none());
         assert!(parse_user_data("1\t/a").is_none());
         assert!(parse_user_data("1\t/a\t/b\t").is_none());
-        assert!(parse_user_data("1\t/a\t/b\t/c\textra").is_none());
+        assert!(parse_user_data("1\t/a\t/b\t/c\t2").is_none());
+        assert!(parse_user_data("1\t/a\t/b\t/c\t1\textra").is_none());
         assert!(parse_user_data("2\t/a\t/b").is_none());
         assert!(parse_user_data("1\t\t/b").is_none());
         assert!(parse_user_data("1\t/a\t").is_none());
@@ -545,6 +687,7 @@ mod tests {
             filters_dir: dir.clone(),
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: None,
+            strip_cross_origin_referer: true,
         };
         let mut engine = AdblockEngine::load(cfg);
         assert_eq!(engine.rule_file_count(), 0);
@@ -573,6 +716,7 @@ mod tests {
             filters_dir: filters.clone(),
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: Some(cache.clone()),
+            strip_cross_origin_referer: true,
         });
         assert!(cached.loaded_from_cache());
         assert!(cached.should_block("https://ads.example/a.js", "https://news.example/", "script"));
@@ -584,6 +728,7 @@ mod tests {
             filters_dir: filters.clone(),
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: Some(cache.clone()),
+            strip_cross_origin_referer: true,
         });
         assert!(!corrupt_fallback.loaded_from_cache());
         assert!(corrupt_fallback.should_block(
@@ -600,6 +745,7 @@ mod tests {
             filters_dir: filters.clone(),
             shield_disabled_file: dir.join("shield_disabled.txt"),
             cache_dir: Some(cache.clone()),
+            strip_cross_origin_referer: true,
         });
         assert!(!stale_fallback.loaded_from_cache());
 
@@ -649,6 +795,7 @@ mod tests {
             filters_dir: filters.clone(),
             shield_disabled_file: shield_file.clone(),
             cache_dir: None,
+            strip_cross_origin_referer: true,
         });
         assert_eq!(engine.rule_file_count(), 1);
         assert!(engine.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
@@ -677,12 +824,13 @@ mod tests {
 
         assert!(engine.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
 
-        // Disabled engine never blocks.
+        // Disabled engine never blocks ad rules, only threat rules.
         let mut disabled = AdblockEngine::load(AdblockConfig {
             enabled: false,
             filters_dir: filters,
             shield_disabled_file: shield_file,
             cache_dir: None,
+            strip_cross_origin_referer: true,
         });
         assert!(!disabled.should_block("https://ads.example/banner.js", "https://news.example/", "script"));
 
@@ -702,6 +850,7 @@ mod tests {
             filters_dir: filters,
             shield_disabled_file: shield_file.clone(),
             cache_dir: None,
+            strip_cross_origin_referer: true,
         });
 
         let (selectors, _) = engine.cosmetic_payload("https://news.example/article").unwrap();
@@ -761,5 +910,52 @@ mod tests {
         assert!(js.contains(".ad\\\"slot\\nline{display:none!important;}"));
         assert!(js.contains("DOMContentLoaded"));
         assert!(js.contains("try{\nwindow.__ok = 1; // comment\n}catch(_){}"));
+        assert!(is_cross_origin("https://news.example/a", "https://tracker.example/b"));
+        assert!(!is_cross_origin("https://news.example/a", "https://News.Example/b"));
+    }
+
+    #[test]
+    fn blocks_top_level_threats_even_when_adblock_disabled() {
+        let dir = make_temp_dir("threats");
+        let filters = dir.join("filters");
+        fs::create_dir_all(&filters).unwrap();
+        fs::write(
+            filters.join("phishing-filter.txt"),
+            "||evil-phish.example^$all\n",
+        )
+        .unwrap();
+        let shield_file = dir.join("shield_disabled.txt");
+
+        let mut engine = AdblockEngine::load(AdblockConfig {
+            enabled: false,
+            filters_dir: filters,
+            shield_disabled_file: shield_file.clone(),
+            cache_dir: None,
+            strip_cross_origin_referer: true,
+        });
+        assert!(engine.should_block(
+            "https://evil-phish.example/login",
+            "https://evil-phish.example/login",
+            "document"
+        ));
+        assert!(engine.should_block("https://evil-phish.example/login", "", "document"));
+        assert!(!engine.should_block(
+            "https://safe.example/",
+            "https://safe.example/",
+            "document"
+        ));
+
+        // Explicit per-host :shield off bypasses false positives.
+        fs::write(&shield_file, "evil-phish.example\n").unwrap();
+        let f = fs::File::options().write(true).open(&shield_file).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1_800_000_010)).unwrap();
+        drop(f);
+        assert!(!engine.should_block(
+            "https://evil-phish.example/login",
+            "https://evil-phish.example/login",
+            "document"
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

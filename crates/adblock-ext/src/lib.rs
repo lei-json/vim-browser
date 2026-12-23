@@ -12,8 +12,8 @@ use webkit_web_process_extension6::{
 };
 
 use crate::engine::{
-    AdblockEngine, build_cosmetic_js, infer_resource_type_with_headers, is_http_or_https,
-    parse_user_data,
+    AdblockEngine, build_cosmetic_js, infer_resource_type_with_headers, is_cross_origin,
+    is_http_or_https, parse_user_data,
 };
 
 /// Connects to `WebKitWebPage::send-request` without dereferencing the nullable
@@ -101,12 +101,14 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
             "parsed"
         };
         eprintln!(
-            "[adblock-ext] loaded {} rule file(s) ({mode}) in {}ms",
+            "[adblock-ext] loaded {} rule file(s) ({mode}), {} resource(s) in {}ms",
             engine.rule_file_count(),
+            engine.resource_count(),
             started.elapsed().as_millis()
         );
     }
 
+    let strip_referer = engine.strip_cross_origin_referer();
     let engine = Rc::new(RefCell::new(engine));
     if let Some(world) = ScriptWorld::default() {
         let engine = Rc::clone(&engine);
@@ -141,10 +143,17 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                 let Some(request_url) = request.uri() else {
                     return false;
                 };
+                let source_url = page.uri().unwrap_or_default();
                 let (sec_fetch_dest, accept) = if let Some(headers) = request.http_headers() {
                     if is_http_or_https(&request_url) {
                         headers.replace("Sec-GPC", "1");
                         headers.replace("DNT", "1");
+                        if strip_referer
+                            && is_http_or_https(&source_url)
+                            && is_cross_origin(&source_url, &request_url)
+                        {
+                            headers.remove("Referer");
+                        }
                     }
                     (
                         headers.one("Sec-Fetch-Dest").map(|v| v.to_string()),
@@ -157,7 +166,6 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                     .http_method()
                     .map(|m| m.to_string())
                     .unwrap_or_else(|| "get".to_string());
-                let source_url = page.uri().unwrap_or_default();
                 let resource_type = infer_resource_type_with_headers(
                     &request_url,
                     sec_fetch_dest.as_deref(),
