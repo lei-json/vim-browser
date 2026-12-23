@@ -546,50 +546,22 @@ pub fn open_window(
     }
     {
         let state = Rc::clone(&state);
+        sidebar.search_entry.connect_activate(move |_| {
+            let sidebar = {
+                let mut st = state.borrow_mut();
+                set_mode(&mut st, Mode::Normal);
+                Rc::clone(&st.sidebar)
+            };
+            sidebar.select_first_activatable();
+            sidebar.list_box.grab_focus();
+        });
+    }
+    {
+        let state = Rc::clone(&state);
         sidebar.list_box.connect_row_activated(move |_, row| {
             let idx = row.index();
-            if idx < 0 {
-                return;
-            }
-            let (entry, active_kind) = {
-                let st = state.borrow();
-                (
-                    st.sidebar.entry_at(idx as usize),
-                    st.sidebar.active_kind(),
-                )
-            };
-            let Some(entry) = entry else {
-                return;
-            };
-            match entry {
-                SidebarEntry::Group { key } => {
-                    let sidebar = Rc::clone(&state.borrow().sidebar);
-                    sidebar.toggle_group(&key);
-                    if let Some(kind) = active_kind {
-                        render_sidebar(&state, kind, false);
-                    }
-                }
-                SidebarEntry::OpenUrl(url) => {
-                    let (sanitized, wv) = {
-                        let st = state.borrow();
-                        let sanitized = sanitize_for_runtime(&st.runtime, &url);
-                        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
-                        (sanitized, wv)
-                    };
-                    if let Some(wv) = wv {
-                        wv.load_uri(&sanitized);
-                        wv.grab_focus();
-                    }
-                }
-                SidebarEntry::CopyText(text) => {
-                    let win = state.borrow().window.clone();
-                    win.clipboard().set_text(&text);
-                    set_status(&state.borrow(), &format!("Copied {text}"));
-                }
-                SidebarEntry::PasswordAction(mode) => {
-                    handle_password_command(&state, mode);
-                }
-                SidebarEntry::Static => {}
+            if idx >= 0 {
+                activate_sidebar_row(&state, idx as usize);
             }
         });
     }
@@ -663,6 +635,29 @@ pub fn open_window(
                 }
                 if mode == Mode::Insert {
                     return Propagation::Proceed;
+                }
+            }
+
+            if sb_search_focused {
+                if (chord.mods.is_empty() && chord.key == Key::Down)
+                    || (chord.mods.ctrl
+                        && !chord.mods.alt
+                        && !chord.mods.shift
+                        && chord.key == Key::Char('n'))
+                {
+                    let sidebar = Rc::clone(&state.borrow().sidebar);
+                    sidebar.move_selection(1, false);
+                    return Propagation::Stop;
+                }
+                if (chord.mods.is_empty() && chord.key == Key::Up)
+                    || (chord.mods.ctrl
+                        && !chord.mods.alt
+                        && !chord.mods.shift
+                        && chord.key == Key::Char('p'))
+                {
+                    let sidebar = Rc::clone(&state.borrow().sidebar);
+                    sidebar.move_selection(-1, false);
+                    return Propagation::Stop;
                 }
             }
 
@@ -791,25 +786,68 @@ pub fn open_window(
                 return Propagation::Stop;
             }
 
-            if mode == Mode::Normal && chord.mods.is_empty() && chord.key == Key::Char('/') {
-                let search_entry = {
-                    let mut st = state.borrow_mut();
-                    let sidebar_focused = st.sidebar.is_visible()
+            if mode == Mode::Normal {
+                let sidebar_focused = {
+                    let st = state.borrow();
+                    st.sidebar.is_visible()
                         && gtk4::prelude::GtkWindowExt::focus(&st.window).is_some_and(|w| {
                             w == st.sidebar.container.clone().upcast::<gtk4::Widget>()
                                 || w.is_ancestor(&st.sidebar.container)
-                        });
-                    if sidebar_focused {
-                        set_mode(&mut st, Mode::Find);
-                        Some(st.sidebar.search_entry.clone())
-                    } else {
-                        None
-                    }
+                        })
                 };
-                if let Some(entry) = search_entry {
-                    entry.grab_focus();
-                    entry.set_position(-1);
-                    return Propagation::Stop;
+                if sidebar_focused {
+                    let sidebar = Rc::clone(&state.borrow().sidebar);
+                    if chord.mods.is_empty() {
+                        match chord.key {
+                            Key::Char('/') => {
+                                let entry = {
+                                    let mut st = state.borrow_mut();
+                                    set_mode(&mut st, Mode::Find);
+                                    st.sidebar.search_entry.clone()
+                                };
+                                entry.grab_focus();
+                                entry.set_position(-1);
+                                return Propagation::Stop;
+                            }
+                            Key::Char('j') | Key::Down => {
+                                sidebar.move_selection(1, true);
+                                return Propagation::Stop;
+                            }
+                            Key::Char('k') | Key::Up => {
+                                sidebar.move_selection(-1, true);
+                                return Propagation::Stop;
+                            }
+                            Key::Return | Key::Char('l') | Key::Right => {
+                                if let Some((idx, _)) = sidebar.selected_entry() {
+                                    activate_sidebar_row(&state, idx);
+                                }
+                                return Propagation::Stop;
+                            }
+                            Key::Char('h') | Key::Left => {
+                                if let Some((idx, SidebarEntry::Group { key })) =
+                                    sidebar.selected_entry()
+                                    && sidebar.collapse_group(&key)
+                                    && let Some(kind) = sidebar.active_kind()
+                                {
+                                    render_sidebar(&state, kind, false);
+                                    sidebar.select_row_at(idx);
+                                }
+                                return Propagation::Stop;
+                            }
+                            Key::Char('q') => {
+                                let wv = {
+                                    let st = state.borrow();
+                                    st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+                                };
+                                sidebar.close();
+                                if let Some(wv) = wv {
+                                    wv.grab_focus();
+                                }
+                                return Propagation::Stop;
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
 
@@ -3388,6 +3426,47 @@ fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {
     win.present();
 }
 
+fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
+    let (entry, active_kind) = {
+        let st = state.borrow();
+        (st.sidebar.entry_at(idx), st.sidebar.active_kind())
+    };
+    let Some(entry) = entry else {
+        return;
+    };
+    match entry {
+        SidebarEntry::Group { key } => {
+            let sidebar = Rc::clone(&state.borrow().sidebar);
+            sidebar.toggle_group(&key);
+            if let Some(kind) = active_kind {
+                render_sidebar(state, kind, false);
+                sidebar.select_row_at(idx);
+            }
+        }
+        SidebarEntry::OpenUrl(url) => {
+            let (sanitized, wv) = {
+                let st = state.borrow();
+                let sanitized = sanitize_for_runtime(&st.runtime, &url);
+                let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                (sanitized, wv)
+            };
+            if let Some(wv) = wv {
+                wv.load_uri(&sanitized);
+                wv.grab_focus();
+            }
+        }
+        SidebarEntry::CopyText(text) => {
+            let win = state.borrow().window.clone();
+            win.clipboard().set_text(&text);
+            set_status(&state.borrow(), &format!("Copied {text}"));
+        }
+        SidebarEntry::PasswordAction(mode) => {
+            handle_password_command(state, mode);
+        }
+        SidebarEntry::Static => {}
+    }
+}
+
 fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
     let (closing, sidebar, wv) = {
         let st = state.borrow();
@@ -3403,6 +3482,7 @@ fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
         return;
     }
     render_sidebar(state, kind, true);
+    sidebar.list_box.grab_focus();
 }
 
 fn refresh_sidebar_if_open(state: &Rc<RefCell<BrowserState>>) {

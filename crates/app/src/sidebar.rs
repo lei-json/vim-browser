@@ -85,7 +85,7 @@ impl Sidebar {
         let close_btn = Button::with_label("×");
         close_btn.add_css_class("sidebar-close");
         close_btn.set_has_frame(false);
-        close_btn.set_tooltip_text(Some("Close sidebar"));
+        close_btn.set_tooltip_text(Some("Close sidebar (q / Esc)"));
 
         header_row.append(&header_label);
         header_row.append(&close_btn);
@@ -96,7 +96,7 @@ impl Sidebar {
         search_prefix.add_css_class("sidebar-search-prefix");
         let search_entry = Entry::builder().hexpand(true).build();
         search_entry.set_has_frame(false);
-        search_entry.set_tooltip_text(Some("Filter tree (press / or i)"));
+        search_entry.set_tooltip_text(Some("Filter tree (press / to search, Enter to select)"));
         search_entry.add_css_class("nvim-cmdline");
         search_entry.set_editable(false);
         search_row.append(&search_prefix);
@@ -151,10 +151,82 @@ impl Sidebar {
         self.active_kind.set(Some(kind));
         self.render(kind, data);
         self.container.set_visible(true);
+        self.select_first_activatable();
     }
 
     pub fn entry_at(&self, row_idx: usize) -> Option<SidebarEntry> {
         self.entries.borrow().get(row_idx).cloned()
+    }
+
+    pub fn selected_entry(&self) -> Option<(usize, SidebarEntry)> {
+        let row = self.list_box.selected_row()?;
+        let idx = usize::try_from(row.index()).ok()?;
+        let entry = self.entry_at(idx)?;
+        Some((idx, entry))
+    }
+
+    pub fn select_row_at(&self, idx: usize) {
+        if let Ok(i) = i32::try_from(idx)
+            && let Some(row) = self.list_box.row_at_index(i)
+            && row.is_activatable()
+        {
+            self.list_box.select_row(Some(&row));
+            row.grab_focus();
+        }
+    }
+
+    pub fn select_first_activatable(&self) {
+        let entries = self.entries.borrow();
+        if let Some(idx) = entries
+            .iter()
+            .position(|e| !matches!(e, SidebarEntry::Static))
+            && let Ok(i) = i32::try_from(idx)
+            && let Some(row) = self.list_box.row_at_index(i)
+        {
+            self.list_box.select_row(Some(&row));
+        }
+    }
+
+    pub fn move_selection(&self, delta: i32, focus_row: bool) {
+        let indices: Vec<i32> = self
+            .entries
+            .borrow()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                if matches!(e, SidebarEntry::Static) {
+                    None
+                } else {
+                    i32::try_from(i).ok()
+                }
+            })
+            .collect();
+        if indices.is_empty() {
+            return;
+        }
+        let current = self.list_box.selected_row().map(|r| r.index());
+        let next_pos = match current.and_then(|c| indices.iter().position(|&x| x == c)) {
+            Some(pos) => {
+                if delta >= 0 {
+                    (pos + 1).min(indices.len() - 1)
+                } else {
+                    pos.saturating_sub(1)
+                }
+            }
+            None => {
+                if delta >= 0 {
+                    0
+                } else {
+                    indices.len() - 1
+                }
+            }
+        };
+        if let Some(row) = self.list_box.row_at_index(indices[next_pos]) {
+            self.list_box.select_row(Some(&row));
+            if focus_row {
+                row.grab_focus();
+            }
+        }
     }
 
     pub fn toggle_group(&self, key: &str) {
@@ -164,7 +236,15 @@ impl Sidebar {
         }
     }
 
+    pub fn collapse_group(&self, key: &str) -> bool {
+        self.collapsed_groups.borrow_mut().insert(key.to_string())
+    }
+
     pub fn render(&self, kind: SidebarKind, data: SidebarData) {
+        let prev_idx = self
+            .list_box
+            .selected_row()
+            .and_then(|r| usize::try_from(r.index()).ok());
         self.clear_rows();
         let mut entries = Vec::new();
         let collapsed = self.collapsed_groups.borrow();
@@ -177,26 +257,20 @@ impl Sidebar {
                 let total = items.len();
                 let filtered = filter_bookmarks(&items, query);
                 let header = if query.is_empty() {
-                    format!("-- bookmarks ({total})")
+                    format!("bookmarks ({total})")
                 } else {
-                    format!("-- bookmarks ({}/{total})", filtered.len())
+                    format!("bookmarks ({}/{total})", filtered.len())
                 };
-                self.header_label.set_markup(&span(FG_COMMENT, false, &header));
-                self.append_row(
-                    &format!("{} {}", span(PURPLE, true, "bookmarks"), span(FG_PUNCT, false, "= {")),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
+                self.header_label.set_markup(&span(PURPLE, true, &header));
                 let groups = group_bookmarks_by_host(&filtered);
                 if groups.is_empty() {
                     let msg = if query.is_empty() {
-                        "-- empty (use :bookmark or <C-d>)"
+                        "No bookmarks yet (press Ctrl+d)"
                     } else {
-                        "-- no matching bookmarks"
+                        "No matching bookmarks"
                     };
                     self.append_row(
-                        &format!("  {}", span(FG_COMMENT, false, msg)),
+                        &span(FG_COMMENT, false, msg),
                         SidebarEntry::Static,
                         &mut entries,
                         false,
@@ -207,7 +281,7 @@ impl Sidebar {
                         let is_collapsed = query.is_empty() && collapsed.contains(&key);
                         let glyph = if is_collapsed { "▸" } else { "▾" };
                         let group_markup = format!(
-                            "  {} {} {}",
+                            "{} {} {}",
                             span(FG_PUNCT, false, glyph),
                             span(PURPLE, true, &host),
                             span(AMBER, false, &format!("({})", list.len())),
@@ -224,11 +298,9 @@ impl Sidebar {
                                 let branch = if i == last_idx { "└─" } else { "├─" };
                                 let title = display_title(&bm.title, &bm.url);
                                 let markup = format!(
-                                    "    {} {}{}{}",
+                                    "  {} {}",
                                     span(FG_COMMENT, false, branch),
-                                    span(FG_PUNCT, false, "\""),
                                     span(GREEN, false, title),
-                                    span(FG_PUNCT, false, "\""),
                                 );
                                 self.append_row(
                                     &markup,
@@ -240,33 +312,26 @@ impl Sidebar {
                         }
                     }
                 }
-                self.append_row(&span(FG_PUNCT, false, "}"), SidebarEntry::Static, &mut entries, false);
             }
             SidebarData::History(items) => {
                 let total = items.len();
                 let filtered = filter_history(&items, query);
                 let header = if query.is_empty() {
-                    format!("-- history ({total})")
+                    format!("history ({total})")
                 } else {
-                    format!("-- history ({}/{total})", filtered.len())
+                    format!("history ({}/{total})", filtered.len())
                 };
-                self.header_label.set_markup(&span(FG_COMMENT, false, &header));
-                self.append_row(
-                    &format!("{} {}", span(PURPLE, true, "history"), span(FG_PUNCT, false, "= {")),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
+                self.header_label.set_markup(&span(PURPLE, true, &header));
                 let now = unix_now();
                 let groups = group_history_by_recency(&filtered, now);
                 if groups.is_empty() {
                     let msg = if query.is_empty() {
-                        "-- no history yet"
+                        "No history yet"
                     } else {
-                        "-- no matching history"
+                        "No matching history"
                     };
                     self.append_row(
-                        &format!("  {}", span(FG_COMMENT, false, msg)),
+                        &span(FG_COMMENT, false, msg),
                         SidebarEntry::Static,
                         &mut entries,
                         false,
@@ -277,7 +342,7 @@ impl Sidebar {
                         let is_collapsed = query.is_empty() && collapsed.contains(&key);
                         let glyph = if is_collapsed { "▸" } else { "▾" };
                         let group_markup = format!(
-                            "  {} {} {}",
+                            "{} {} {}",
                             span(FG_PUNCT, false, glyph),
                             span(AMBER, true, bucket),
                             span(FG_COMMENT, false, &format!("({})", list.len())),
@@ -296,20 +361,15 @@ impl Sidebar {
                                 let host = host_from_url(&h.url).unwrap_or_default();
                                 let markup = if host.is_empty() || title == host {
                                     format!(
-                                        "    {} {}{}{}",
+                                        "  {} {}",
                                         span(FG_COMMENT, false, branch),
-                                        span(FG_PUNCT, false, "\""),
                                         span(FG_BRIGHT, false, title),
-                                        span(FG_PUNCT, false, "\""),
                                     )
                                 } else {
                                     format!(
-                                        "    {} {}{}{} {} {}",
+                                        "  {} {}  {}",
                                         span(FG_COMMENT, false, branch),
-                                        span(FG_PUNCT, false, "\""),
                                         span(FG_BRIGHT, false, title),
-                                        span(FG_PUNCT, false, "\""),
-                                        span(FG_COMMENT, false, "--"),
                                         span(CYAN, false, &host),
                                     )
                                 };
@@ -323,122 +383,47 @@ impl Sidebar {
                         }
                     }
                 }
-                self.append_row(&span(FG_PUNCT, false, "}"), SidebarEntry::Static, &mut entries, false);
             }
             SidebarData::Passwords(meta) => {
                 self.header_label
-                    .set_markup(&span(FG_COMMENT, false, "-- passwords (masked)"));
-                let str_val = |v: &str| {
-                    format!(
-                        "{}{}{}",
-                        span(FG_PUNCT, false, "\""),
-                        span(GREEN, false, v),
-                        span(FG_PUNCT, false, "\""),
-                    )
-                };
+                    .set_markup(&span(PURPLE, true, "passwords (masked)"));
                 self.append_row(
-                    &format!(
-                        "{} {} {} {}",
-                        span(PINK, true, "local"),
-                        span(PURPLE, true, "passwords"),
-                        span(FG_PUNCT, false, "="),
-                        span(FG_PUNCT, false, "{"),
-                    ),
+                    &format!("{} {}", span(FG_PUNCT, false, "▾"), span(AMBER, true, "status")),
                     SidebarEntry::Static,
                     &mut entries,
                     false,
                 );
                 let resolved = meta.resolved_provider.unwrap_or("none");
                 let host = meta.active_host.as_deref().unwrap_or("none");
-                let db_markup = match meta.db_path.as_deref() {
-                    Some(db) => str_val(db),
-                    None => span(PINK, true, "nil"),
-                };
-                let cmd_markup = if meta.custom_cmd_set {
-                    str_val("<configured>")
+                let db = meta.db_path.as_deref().unwrap_or("none");
+                let custom = if meta.custom_cmd_set {
+                    "configured"
                 } else {
-                    span(PINK, true, "nil")
+                    "none"
                 };
+                for (branch, key, value, val_color) in [
+                    ("├─", "provider  ", meta.configured_provider.as_str(), GREEN),
+                    ("├─", "resolved  ", resolved, GREEN),
+                    ("├─", "host      ", host, CYAN),
+                    ("├─", "db        ", db, FG_PUNCT),
+                    ("├─", "custom    ", custom, FG_PUNCT),
+                    ("└─", "secret    ", "•••••••• (masked)", FG_COMMENT),
+                ] {
+                    self.append_row(
+                        &format!(
+                            "  {} {} {}",
+                            span(FG_COMMENT, false, branch),
+                            span(CYAN, false, key),
+                            span(val_color, false, value),
+                        ),
+                        SidebarEntry::Static,
+                        &mut entries,
+                        false,
+                    );
+                }
+
                 self.append_row(
-                    &format!(
-                        "  {} {} {}{}",
-                        span(CYAN, false, "provider"),
-                        span(FG_PUNCT, false, "="),
-                        str_val(&meta.configured_provider),
-                        span(FG_PUNCT, false, ","),
-                    ),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &format!(
-                        "  {} {} {}{}",
-                        span(CYAN, false, "resolved"),
-                        span(FG_PUNCT, false, "="),
-                        str_val(resolved),
-                        span(FG_PUNCT, false, ","),
-                    ),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &format!(
-                        "  {} {} {}{}",
-                        span(CYAN, false, "host"),
-                        span(FG_PUNCT, false, "="),
-                        str_val(host),
-                        span(FG_PUNCT, false, ","),
-                    ),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &format!(
-                        "  {} {} {}{}",
-                        span(CYAN, false, "db"),
-                        span(FG_PUNCT, false, "="),
-                        db_markup,
-                        span(FG_PUNCT, false, ","),
-                    ),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &format!(
-                        "  {} {} {}{}",
-                        span(CYAN, false, "custom_cmd"),
-                        span(FG_PUNCT, false, "="),
-                        cmd_markup,
-                        span(FG_PUNCT, false, ","),
-                    ),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &format!(
-                        "  {} {} {}{} {}",
-                        span(CYAN, false, "secret"),
-                        span(FG_PUNCT, false, "="),
-                        str_val("••••••••"),
-                        span(FG_PUNCT, false, ","),
-                        span(FG_COMMENT, false, "-- masked"),
-                    ),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &format!(
-                        "  {} {} {}",
-                        span(PURPLE, true, "actions"),
-                        span(FG_PUNCT, false, "="),
-                        span(FG_PUNCT, false, "{"),
-                    ),
+                    &format!("{} {}", span(FG_PUNCT, false, "▾"), span(PURPLE, true, "actions")),
                     SidebarEntry::Static,
                     &mut entries,
                     false,
@@ -447,7 +432,7 @@ impl Sidebar {
                     (":pw fill", "autofill login", PasswordMode::Fill),
                     (":pw user", "autofill username", PasswordMode::User),
                     (":pw copy", "copy (30s clear)", PasswordMode::Copy),
-                    (":pw gen 16", "generate CSPRNG", PasswordMode::Generate(None)),
+                    (":pw gen 16", "generate password", PasswordMode::Generate(None)),
                 ];
                 let matching: Vec<_> = actions
                     .into_iter()
@@ -461,10 +446,9 @@ impl Sidebar {
                 for (i, (cmd_label, desc, mode)) in matching.into_iter().enumerate() {
                     let branch = if i == last_idx { "└─" } else { "├─" };
                     let markup = format!(
-                        "    {} {} {} {}",
+                        "  {} {}  {}",
                         span(FG_COMMENT, false, branch),
-                        str_val(cmd_label),
-                        span(FG_COMMENT, false, "--"),
+                        span(GREEN, false, cmd_label),
                         span(FG_COMMENT, false, desc),
                     );
                     self.append_row(
@@ -474,44 +458,22 @@ impl Sidebar {
                         true,
                     );
                 }
-                self.append_row(
-                    &format!("  {}", span(FG_PUNCT, false, "}")),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
-                    &span(FG_PUNCT, false, "}"),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
             }
             SidebarData::Downloads { dir, items } => {
                 let total = items.len();
                 let filtered = filter_downloads(&items, query);
                 let header = if query.is_empty() {
-                    format!("-- downloads ({total})")
+                    format!("downloads ({total})")
                 } else {
-                    format!("-- downloads ({}/{total})", filtered.len())
+                    format!("downloads ({}/{total})", filtered.len())
                 };
-                self.header_label.set_markup(&span(FG_COMMENT, false, &header));
+                self.header_label.set_markup(&span(PURPLE, true, &header));
                 let dir_str = dir.to_string_lossy();
                 self.append_row(
-                    &format!("{} {}", span(PURPLE, true, "downloads"), span(FG_PUNCT, false, "= {")),
-                    SidebarEntry::Static,
-                    &mut entries,
-                    false,
-                );
-                self.append_row(
                     &format!(
-                        "  {} {} {}{}{}{}",
+                        "{} {}",
                         span(CYAN, false, "dir"),
-                        span(FG_PUNCT, false, "="),
-                        span(FG_PUNCT, false, "\""),
-                        span(GREEN, false, &dir_str),
-                        span(FG_PUNCT, false, "\""),
-                        span(FG_PUNCT, false, ","),
+                        span(FG_PUNCT, false, &dir_str),
                     ),
                     SidebarEntry::CopyText(dir_str.into_owned()),
                     &mut entries,
@@ -520,12 +482,12 @@ impl Sidebar {
                 let groups = group_downloads_by_state(&filtered);
                 if groups.is_empty() {
                     let msg = if query.is_empty() {
-                        "-- no downloads yet"
+                        "No downloads yet"
                     } else {
-                        "-- no matching downloads"
+                        "No matching downloads"
                     };
                     self.append_row(
-                        &format!("  {}", span(FG_COMMENT, false, msg)),
+                        &span(FG_COMMENT, false, msg),
                         SidebarEntry::Static,
                         &mut entries,
                         false,
@@ -541,7 +503,7 @@ impl Sidebar {
                             _ => PINK,
                         };
                         let group_markup = format!(
-                            "  {} {} {}",
+                            "{} {} {}",
                             span(FG_PUNCT, false, glyph),
                             span(bucket_color, true, bucket),
                             span(FG_COMMENT, false, &format!("({})", list.len())),
@@ -566,17 +528,15 @@ impl Sidebar {
                                 let dest_str = item.dest.to_string_lossy().into_owned();
                                 let extra = match &item.state {
                                     DownloadState::Failed(err) => {
-                                        format!(" {} {}", span(FG_COMMENT, false, "--"), span(PINK, false, err))
+                                        format!("  {}", span(PINK, false, err))
                                     }
                                     _ => String::new(),
                                 };
                                 let markup = format!(
-                                    "    {} {} {}{}{}{}",
+                                    "  {} {} {}{}",
                                     span(FG_COMMENT, false, branch),
                                     badge,
-                                    span(FG_PUNCT, false, " \""),
                                     span(FG_BRIGHT, false, &item.filename),
-                                    span(FG_PUNCT, false, "\""),
                                     extra,
                                 );
                                 self.append_row(
@@ -589,12 +549,25 @@ impl Sidebar {
                         }
                     }
                 }
-                self.append_row(&span(FG_PUNCT, false, "}"), SidebarEntry::Static, &mut entries, false);
             }
         }
 
         drop(collapsed);
         *self.entries.borrow_mut() = entries;
+
+        if let Some(idx) = prev_idx
+            && self
+                .entries
+                .borrow()
+                .get(idx)
+                .is_some_and(|e| !matches!(e, SidebarEntry::Static))
+            && let Ok(i) = i32::try_from(idx)
+            && let Some(row) = self.list_box.row_at_index(i)
+        {
+            self.list_box.select_row(Some(&row));
+        } else if !query.is_empty() {
+            self.select_first_activatable();
+        }
     }
 
     pub fn history_limit() -> usize {
@@ -629,7 +602,7 @@ impl Sidebar {
             }
             SidebarEntry::CopyText(text) => {
                 row.add_css_class("sidebar-leaf");
-                row.set_tooltip_text(Some(&format!("Click to copy path:\n{text}")));
+                row.set_tooltip_text(Some(&format!("Click or Enter to copy path:\n{text}")));
             }
             SidebarEntry::PasswordAction(_) => row.add_css_class("sidebar-leaf"),
             SidebarEntry::Static => row.add_css_class("sidebar-static"),
