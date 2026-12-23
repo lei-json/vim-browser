@@ -195,11 +195,11 @@ pub fn open_window(
     let root = GtkBox::new(Orientation::Vertical, 0);
     root.add_css_class("root-box");
 
-    // Compact top tab strip: Waybar-style workspace pills (no redundant URL bar).
-    let top_bar = GtkBox::new(Orientation::Horizontal, 6);
+    // Compact square Neovim-style tabline (window/tab titles, no rounded pills).
+    let top_bar = GtkBox::new(Orientation::Horizontal, 0);
     top_bar.add_css_class("top-bar");
 
-    let tab_strip = GtkBox::new(Orientation::Horizontal, 4);
+    let tab_strip = GtkBox::new(Orientation::Horizontal, 0);
     tab_strip.add_css_class("tab-strip");
     let tab_scroll = ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -224,8 +224,8 @@ pub fn open_window(
     content_row.append(&sidebar.container);
     content_row.append(&stack);
 
-    // Compact Neovim-style bottom bar: statusline (mode, container, status, URL), find bar, always-visible `:` cmdline.
-    let bottom_bar = GtkBox::new(Orientation::Vertical, 2);
+    // Compact Neovim-style bottom bar: mini.statusline row, find prompt, bare `:` cmdline.
+    let bottom_bar = GtkBox::new(Orientation::Vertical, 0);
     bottom_bar.add_css_class("bottom-bar");
 
     let mode_label = Label::new(Some(Mode::Normal.short_label()));
@@ -244,29 +244,27 @@ pub fn open_window(
         container_label.add_css_class("container-pill-private");
     }
 
-    let command_bar = GtkBox::new(Orientation::Horizontal, 4);
+    let command_bar = GtkBox::new(Orientation::Horizontal, 0);
     command_bar.add_css_class("command-bar");
     let command_prefix = Label::new(Some(":"));
     command_prefix.add_css_class("command-prefix");
-    let command_entry = Entry::builder()
-        .placeholder_text("command (press :, o, or <C-l>)")
-        .hexpand(true)
-        .build();
-    command_entry.add_css_class("nvim-entry");
+    let command_entry = Entry::builder().hexpand(true).build();
+    command_entry.set_has_frame(false);
+    command_entry.set_tooltip_text(Some("Command line (press :, o, or <C-l>)"));
+    command_entry.add_css_class("nvim-cmdline");
     command_entry.set_editable(false);
     command_bar.append(&command_prefix);
     command_bar.append(&command_entry);
     command_bar.set_visible(true);
 
-    let find_bar = GtkBox::new(Orientation::Horizontal, 4);
+    let find_bar = GtkBox::new(Orientation::Horizontal, 0);
     find_bar.add_css_class("find-bar");
     let find_prefix = Label::new(Some("/"));
     find_prefix.add_css_class("find-prefix");
-    let find_entry = Entry::builder()
-        .placeholder_text("Find in page")
-        .hexpand(true)
-        .build();
-    find_entry.add_css_class("nvim-entry");
+    let find_entry = Entry::builder().hexpand(true).build();
+    find_entry.set_has_frame(false);
+    find_entry.set_tooltip_text(Some("Find in page"));
+    find_entry.add_css_class("nvim-cmdline");
     find_entry.set_editable(false);
     let find_count_label = Label::new(None);
     find_count_label.add_css_class("find-count");
@@ -277,7 +275,7 @@ pub fn open_window(
     find_bar.append(&find_count_label);
     find_bar.set_visible(false);
 
-    let status_row = GtkBox::new(Orientation::Horizontal, 6);
+    let status_row = GtkBox::new(Orientation::Horizontal, 0);
     status_row.add_css_class("status-row");
     let status_label = Label::new(Some("Ready"));
     status_label.add_css_class("status-line");
@@ -285,7 +283,7 @@ pub fn open_window(
     status_label.set_hexpand(true);
     status_label.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-    let status_buffer_label = Label::new(Some("about:blank"));
+    let status_buffer_label = Label::new(Some("[No Name]"));
     status_buffer_label.add_css_class("status-buffer");
     status_buffer_label.set_halign(Align::End);
     status_buffer_label.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
@@ -976,6 +974,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     set_status_buffer(&st, &tab_title, &uri);
                     sync_runtime_tab(&st);
                 }
+                rebuild_tab_strip(&state, &st);
                 ucm.map(|manager| (filters, manager, enabled))
             };
             if let Some((filters, ucm, enabled)) = shield_target {
@@ -2023,14 +2022,7 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
     }
 
     for (idx, tab) in st.tabs.iter().enumerate() {
-        let num = idx + 1;
-        let label = if tab.private {
-            format!("{num}P")
-        } else if tab.container.as_str() != "default" {
-            format!("{num}·{}", tab.container.as_str())
-        } else {
-            num.to_string()
-        };
+        let label = format_tab_label(idx, &tab.title, &tab.url, &tab.container, tab.private);
         let btn = Button::with_label(&label);
         btn.add_css_class("ws-tab");
         if idx == st.active_index {
@@ -3033,11 +3025,52 @@ fn set_mode(st: &mut BrowserState, mode: Mode) {
     st.runtime.set_mode(mode);
 }
 
-fn format_status_buffer(title: &str, url: &str) -> (String, String) {
-    let clean_url = if url.trim().is_empty() {
-        "about:blank"
+const TAB_TITLE_MAX_CHARS: usize = 20;
+
+fn format_tab_label(
+    index: usize,
+    title: &str,
+    url: &str,
+    container: &ContainerId,
+    private: bool,
+) -> String {
+    let num = index + 1;
+    let trimmed_title = title.trim();
+    let raw_name = if !trimmed_title.is_empty() && trimmed_title != "New Tab" {
+        trimmed_title.to_string()
+    } else if let Some(host) = host_from_url(url) {
+        host
+    } else if !url.trim().is_empty() && url.trim() != "about:blank" {
+        url.trim().to_string()
     } else {
-        url
+        "[No Name]".to_string()
+    };
+    let name = truncate_chars(&raw_name, TAB_TITLE_MAX_CHARS);
+    if private {
+        format!("{num} {name} [P]")
+    } else if container.as_str() != "default" {
+        format!("{num} {name} [{}]", container.as_str())
+    } else {
+        format!("{num} {name}")
+    }
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
+fn format_status_buffer(title: &str, url: &str) -> (String, String) {
+    let trimmed_url = url.trim();
+    let clean_url = if trimmed_url.is_empty() || trimmed_url == "about:blank" {
+        "[No Name]"
+    } else {
+        trimmed_url
     };
     let clean_title = title.trim();
     let tip = if clean_title.is_empty() || clean_title == clean_url {
@@ -3292,5 +3325,51 @@ fn load_sidebar_data(
                     .is_some_and(|s| !s.trim().is_empty()),
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_tab_labels_and_status_buffer_like_neovim() {
+        let default = ContainerId::default();
+        let work = ContainerId::new("work").unwrap();
+
+        assert_eq!(
+            format_tab_label(0, "New Tab", "about:blank", &default, false),
+            "1 [No Name]"
+        );
+        assert_eq!(
+            format_tab_label(1, "", "https://example.com/path", &default, false),
+            "2 example.com"
+        );
+        assert_eq!(
+            format_tab_label(2, "YouTube", "https://www.youtube.com/", &work, false),
+            "3 YouTube [work]"
+        );
+        assert_eq!(
+            format_tab_label(
+                3,
+                "A very long browser window title here",
+                "https://example.com/",
+                &default,
+                true
+            ),
+            "4 A very long browser … [P]"
+        );
+
+        assert_eq!(
+            format_status_buffer("New Tab", "about:blank"),
+            ("[No Name]".to_string(), "New Tab\n[No Name]".to_string())
+        );
+        assert_eq!(
+            format_status_buffer("Example", "https://example.com/"),
+            (
+                "https://example.com/".to_string(),
+                "Example\nhttps://example.com/".to_string()
+            )
+        );
     }
 }

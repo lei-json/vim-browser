@@ -35,19 +35,19 @@ viewport {
 .top-bar {
   background-color: #000000;
   border-bottom: 1px solid #1f1f1f;
-  padding: 4px 6px;
+  padding: 0;
 }
 
 .bottom-bar {
   background-color: #000000;
-  border-top: 1px solid #1f1f1f;
-  padding: 3px 6px 4px 6px;
+  border-top: none;
+  padding: 0;
 }
 
 .mode-pill {
   font-weight: bold;
-  border-radius: 3px;
-  padding: 2px 8px;
+  border-radius: 0;
+  padding: 1px 8px;
   min-width: 24px;
   color: #000000;
 }
@@ -77,65 +77,67 @@ viewport {
 }
 
 .container-pill {
-  background-color: #141414;
+  background-color: #1a1a1a;
   color: #c48dff;
-  border: 1px solid #2a2a2a;
-  border-radius: 3px;
-  padding: 2px 6px;
+  border: none;
+  border-right: 1px solid #1f1f1f;
+  border-radius: 0;
+  padding: 1px 8px;
   font-weight: bold;
 }
 
 .container-pill-private {
   color: #fa2573;
-  border-color: #4d1930;
 }
 
 .tab-strip {
-  padding: 0 2px;
+  padding: 0;
 }
 
 button.ws-tab {
   background-image: none;
-  background-color: #111111;
-  color: #888888;
-  border: 1px solid #242424;
-  border-radius: 9px;
+  background-color: #000000;
+  color: #6e6e6e;
+  border: none;
+  border-right: 1px solid #1f1f1f;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
   box-shadow: none;
   text-shadow: none;
-  padding: 1px 7px;
-  min-height: 20px;
-  min-width: 22px;
-  font-weight: bold;
+  padding: 3px 10px;
+  min-height: 22px;
+  min-width: 0;
+  font-weight: normal;
 }
 
 button.ws-tab:hover {
-  background-color: #1a1a1a;
-  color: #f2f2f2;
-  border-color: #545454;
+  background-color: #111111;
+  color: #bbbbbb;
 }
 
 button.ws-tab.ws-tab-active {
-  background-color: #222222;
-  color: #67d9f0;
-  border-color: #67d9f0;
-  border-radius: 12px;
-  padding: 1px 11px;
+  background-color: #1a1a1a;
+  color: #f2f2f2;
+  border-bottom-color: #67d9f0;
+  font-weight: bold;
 }
 
 button.ws-tab.ws-tab-private {
-  color: #fa2573;
+  color: #b03a62;
 }
 
 button.ws-tab.ws-tab-private.ws-tab-active {
-  border-color: #fa2573;
+  color: #fa2573;
+  border-bottom-color: #fa2573;
 }
 
 button.ws-tab.ws-tab-container {
-  color: #c48dff;
+  color: #8b6cb0;
 }
 
 button.ws-tab.ws-tab-container.ws-tab-active {
-  border-color: #c48dff;
+  color: #c48dff;
+  border-bottom-color: #c48dff;
 }
 
 entry.nvim-entry {
@@ -143,44 +145,75 @@ entry.nvim-entry {
   background-color: #0d0d0d;
   color: #f2f2f2;
   border: 1px solid #242424;
-  border-radius: 3px;
+  border-radius: 0;
   box-shadow: none;
+  outline: none;
   padding: 2px 6px;
   min-height: 22px;
   caret-color: #67d9f0;
 }
 
-entry.nvim-entry:focus {
+entry.nvim-entry:focus,
+entry.nvim-entry:focus-within {
   background-color: #141414;
   border-color: #545454;
+  outline: none;
 }
 
 entry.nvim-entry.entry-locked {
-  color: #888888;
+  color: #6e6e6e;
   background-color: #050505;
   border-color: #1a1a1a;
+  caret-color: transparent;
+}
+
+entry.nvim-cmdline,
+entry.nvim-cmdline:focus,
+entry.nvim-cmdline:focus-within,
+entry.nvim-cmdline.entry-locked {
+  background-image: none;
+  background-color: #000000;
+  color: #f2f2f2;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  outline: none;
+  outline-style: none;
+  padding: 0;
+  margin: 0;
+  min-height: 19px;
+  caret-color: #67d9f0;
+}
+
+entry.nvim-cmdline.entry-locked {
+  color: #545454;
+  caret-color: transparent;
+}
+
+entry.nvim-cmdline text {
+  background-color: #000000;
 }
 
 .command-bar {
-  background-color: #050505;
-  padding: 1px 0;
+  background-color: #000000;
+  padding: 1px 6px 2px 4px;
 }
 
 .command-prefix {
   color: #fc951e;
   font-weight: bold;
-  padding: 0 2px;
+  padding: 0 2px 0 0;
 }
 
 .find-bar {
-  background-color: #050505;
-  padding: 1px 0;
+  background-color: #000000;
+  padding: 1px 6px 1px 4px;
 }
 
 .find-prefix {
   color: #c48dff;
   font-weight: bold;
-  padding: 0 2px;
+  padding: 0 2px 0 0;
 }
 
 .find-count {
@@ -188,21 +221,25 @@ entry.nvim-entry.entry-locked {
 }
 
 .status-row {
-  padding: 2px 0 3px 0;
+  background-color: #000000;
+  border-top: 1px solid #1f1f1f;
+  padding: 0;
 }
 
 .status-line {
   color: #bbbbbb;
+  padding: 1px 8px;
 }
 
 .status-buffer {
   color: #888888;
+  padding: 1px 8px;
 }
 
 .picker-box {
   background-color: #0a0a0a;
   border: 1px solid #2a2a2a;
-  border-radius: 4px;
+  border-radius: 0;
   padding: 6px;
 }
 
@@ -214,7 +251,7 @@ entry.nvim-entry.entry-locked {
 listbox.picker-list {
   background-color: #000000;
   border: 1px solid #1f1f1f;
-  border-radius: 3px;
+  border-radius: 0;
 }
 
 listbox.picker-list row {
@@ -262,7 +299,7 @@ button.sidebar-close {
 button.sidebar-close:hover {
   color: #fa2573;
   background-color: #1a1a1a;
-  border-radius: 3px;
+  border-radius: 0;
 }
 
 listbox.sidebar-list {
