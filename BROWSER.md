@@ -34,7 +34,7 @@ Persistent state lives under `$XDG_DATA_HOME/browser` and caches live under `$XD
 
 - `history.sqlite3` stores browsing history, bookmarks, per-host shield overrides, per-host allowed permissions, and saved session tabs in WAL mode.
 - `shield/shield_disabled.txt` mirrors the persisted per-host shield overrides atomically (one lowercase host per line) inside its own sandboxed read-only directory so the web-process adblock extension picks up `:shield` changes on reload without exposing `history.sqlite3` or container cookies.
-- `extensions/` holds optional web-process extensions such as `libbrowser_adblock.so`. On startup, `browser-app` checks `$XDG_DATA_HOME/browser/extensions/libbrowser_adblock.so` first and falls back to the directory containing the `browser` executable.
+- `extensions/` holds optional web-process extensions such as `libbrowser_adblock.so`. On startup, `browser-app` checks the directory containing the `browser` executable first and falls back to `$XDG_DATA_HOME/browser/extensions/libbrowser_adblock.so` (printing a warning on stderr if falling back to the user-writable directory or if the extension is missing).
 - Downloads save to `$XDG_DOWNLOAD_DIR` (fallback `~/Downloads`) with sanitized, collision-free filenames.
 - `containers/<name>/` isolates cookies, storage, and caches per named container via `webkit6::NetworkSession`.
 - Private windows and tabs use an ephemeral `NetworkSession`.

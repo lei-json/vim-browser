@@ -254,6 +254,9 @@ fn strip_execute_bits(path: &std::path::Path) {
 
 pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
+    if lower.contains(".so.") {
+        return true;
+    }
     [
         ".sh",
         ".bash",
@@ -268,6 +271,7 @@ pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
         ".run",
         ".elf",
         ".py",
+        ".pyw",
         ".pl",
         ".rb",
         ".js",
@@ -280,7 +284,30 @@ pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
         ".bat",
         ".cmd",
         ".ps1",
+        ".vbs",
+        ".hta",
+        ".lnk",
+        ".scf",
         ".so",
+        ".svg",
+        ".svgz",
+        ".html",
+        ".htm",
+        ".xhtml",
+        ".deb",
+        ".rpm",
+        ".pkg.tar.zst",
+        ".tar.zst",
+        ".pkg",
+        ".iso",
+        ".img",
+        ".dmg",
+        ".apk",
+        ".xpi",
+        ".crx",
+        ".docm",
+        ".xlsm",
+        ".pptm",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -296,6 +323,12 @@ mod tests {
         assert!(is_potentially_dangerous_filename("App.AppImage"));
         assert!(is_potentially_dangerous_filename("evil.desktop"));
         assert!(is_potentially_dangerous_filename("payload.EXE"));
+        assert!(is_potentially_dangerous_filename("libevil.so.1"));
+        assert!(is_potentially_dangerous_filename("poc.svg"));
+        assert!(is_potentially_dangerous_filename("phish.html"));
+        assert!(is_potentially_dangerous_filename("pkg.pkg.tar.zst"));
+        assert!(is_potentially_dangerous_filename("disk.iso"));
+        assert!(is_potentially_dangerous_filename("app.deb"));
         assert!(!is_potentially_dangerous_filename("notes.pdf"));
         assert!(!is_potentially_dangerous_filename("photo.png"));
     }

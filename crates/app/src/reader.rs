@@ -75,8 +75,10 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
     BR: true
   };
 
-  function cleanTextLen(node) {
-    if (!node) return 0;
+  var MAX_DEPTH = 64;
+
+  function cleanTextLen(node, depth) {
+    if (!node || depth > MAX_DEPTH) return 0;
     if (node.nodeType === 3) {
       return (node.nodeValue || "").trim().length;
     }
@@ -85,7 +87,7 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
     if (SCORE_SKIP_TAGS[tag]) return 0;
     var total = 0;
     for (var child = node.firstChild; child; child = child.nextSibling) {
-      total += cleanTextLen(child);
+      total += cleanTextLen(child, depth + 1);
     }
     return total;
   }
@@ -108,7 +110,8 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
     return null;
   }
 
-  function sanitizeInto(source, target) {
+  function sanitizeInto(source, target, depth) {
+    if (depth > MAX_DEPTH) return;
     for (var child = source.firstChild; child; child = child.nextSibling) {
       if (child.nodeType === 3) {
         target.appendChild(document.createTextNode(child.nodeValue || ""));
@@ -118,7 +121,7 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
       var tag = (child.tagName || "").toUpperCase();
       if (DROP_TAGS[tag]) continue;
       if (!ALLOW_TAGS[tag]) {
-        sanitizeInto(child, target);
+        sanitizeInto(child, target, depth + 1);
         continue;
       }
       if (tag === "IMG") {
@@ -140,7 +143,7 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
           el.setAttribute("href", safeHref);
         }
       }
-      sanitizeInto(child, el);
+      sanitizeInto(child, el, depth + 1);
       target.appendChild(el);
     }
   }
@@ -150,7 +153,7 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
   var primaries = document.querySelectorAll('article, main, [role="main"]');
   for (var i = 0; i < primaries.length; i++) {
     var el = primaries[i];
-    var len = cleanTextLen(el);
+    var len = cleanTextLen(el, 0);
     if (len > bestLen) {
       bestLen = len;
       candidate = el;
@@ -180,7 +183,7 @@ pub const TOGGLE_READER_JS: &str = r##"(function() {
   if (!candidate) return "empty";
 
   var article = document.createElement("article");
-  sanitizeInto(candidate, article);
+  sanitizeInto(candidate, article, 0);
   if ((article.textContent || "").trim().length < 120) {
     return "empty";
   }

@@ -133,24 +133,46 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
 
   function isVisible(el) {{
     if (!el || el.disabled || el.readOnly) return false;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({{ checkOpacity: true, checkVisibilityCSS: true }})) {{
+      return false;
+    }}
     var style = window.getComputedStyle(el);
+    var opacity = parseFloat(style.opacity || "1");
+    var clipPath = (style.clipPath || "").toLowerCase();
+    var clip = (style.clip || "").toLowerCase();
     if (
       style.visibility === "hidden" ||
       style.display === "none" ||
-      parseFloat(style.opacity || "1") === 0 ||
-      style.pointerEvents === "none"
+      isNaN(opacity) || opacity < 0.1 ||
+      style.pointerEvents === "none" ||
+      clipPath.indexOf("inset(100%") !== -1 ||
+      clipPath.indexOf("inset(50%") !== -1 ||
+      clipPath.indexOf("circle(0") !== -1 ||
+      clip.indexOf("rect(0px, 0px, 0px, 0px)") !== -1
     ) {{
       return false;
     }}
     var rect = el.getBoundingClientRect();
     return (
-      rect.width > 0 &&
-      rect.height > 0 &&
+      rect.width >= 10 &&
+      rect.height >= 10 &&
       rect.bottom > 0 &&
       rect.right > 0 &&
       rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
       rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
     );
+  }}
+
+  function hasCrossOriginFormAction(el) {{
+    if (!el || !el.form) return false;
+    var rawAction = el.form.getAttribute("action");
+    if (!rawAction || !rawAction.trim()) return false;
+    try {{
+      var resolved = new URL(rawAction, window.location.href);
+      return resolved.origin !== window.location.origin;
+    }} catch (_) {{
+      return true;
+    }}
   }}
 
   function isUsernameCandidate(el) {{
@@ -227,8 +249,13 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
   var filled = false;
   if (fillPass) {{
     if (pwInput) {{
+      if (hasCrossOriginFormAction(pwInput)) {{
+        user = "";
+        pass = "";
+        return "cross_origin_form";
+      }}
       var userInput = user ? findPrecedingUser(pwInput) : null;
-      if (fillUser && user && userInput) {{
+      if (fillUser && user && userInput && !hasCrossOriginFormAction(userInput)) {{
         setNativeValue(userInput, user);
       }}
       setNativeValue(pwInput, pass);
@@ -237,6 +264,11 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
   }} else if (fillUser && user) {{
     var target = pwInput ? findPrecedingUser(pwInput) : findFallbackUser();
     if (target) {{
+      if (hasCrossOriginFormAction(target)) {{
+        user = "";
+        pass = "";
+        return "cross_origin_form";
+      }}
       setNativeValue(target, user);
       filled = true;
     }}
@@ -249,22 +281,76 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
     )
 }
 
-/// Builds JS that fills visible password inputs with a newly generated password.
+/// Builds JS that fills visible same-origin password inputs with a newly generated password.
 pub fn fill_generated_password_js(password: &str) -> String {
     let pass_lit = js_string_literal(password);
     format!(
         r#"(function() {{
   var pw = {pass_lit};
-  var inputs = document.querySelectorAll('input[type="password"]');
-  var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
-  var filled = false;
-  for (var i = 0; i < inputs.length; i++) {{
-    var el = inputs[i];
-    if (el.disabled || el.readOnly) continue;
+  function isVisible(el) {{
+    if (!el || el.disabled || el.readOnly) return false;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({{ checkOpacity: true, checkVisibilityCSS: true }})) {{
+      return false;
+    }}
     var style = window.getComputedStyle(el);
-    if (style.visibility === "hidden" || style.display === "none") continue;
+    var opacity = parseFloat(style.opacity || "1");
+    var clipPath = (style.clipPath || "").toLowerCase();
+    var clip = (style.clip || "").toLowerCase();
+    if (
+      style.visibility === "hidden" ||
+      style.display === "none" ||
+      isNaN(opacity) || opacity < 0.1 ||
+      style.pointerEvents === "none" ||
+      clipPath.indexOf("inset(100%") !== -1 ||
+      clipPath.indexOf("inset(50%") !== -1 ||
+      clipPath.indexOf("circle(0") !== -1 ||
+      clip.indexOf("rect(0px, 0px, 0px, 0px)") !== -1
+    ) {{
+      return false;
+    }}
     var rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) continue;
+    return (
+      rect.width >= 10 &&
+      rect.height >= 10 &&
+      rect.bottom > 0 &&
+      rect.right > 0 &&
+      rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
+      rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
+    );
+  }}
+  function hasCrossOriginFormAction(el) {{
+    if (!el || !el.form) return false;
+    var rawAction = el.form.getAttribute("action");
+    if (!rawAction || !rawAction.trim()) return false;
+    try {{
+      var resolved = new URL(rawAction, window.location.href);
+      return resolved.origin !== window.location.origin;
+    }} catch (_) {{
+      return true;
+    }}
+  }}
+  var inputs = document.querySelectorAll('input[type="password"]');
+  var primary = null;
+  for (var i = 0; i < inputs.length; i++) {{
+    if (isVisible(inputs[i])) {{
+      primary = inputs[i];
+      break;
+    }}
+  }}
+  if (!primary) {{
+    pw = "";
+    return "no_form";
+  }}
+  if (hasCrossOriginFormAction(primary)) {{
+    pw = "";
+    return "cross_origin_form";
+  }}
+  var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+  var scope = primary.form ? primary.form.querySelectorAll('input[type="password"]') : [primary];
+  var filled = false;
+  for (var j = 0; j < scope.length; j++) {{
+    var el = scope[j];
+    if (!isVisible(el) || hasCrossOriginFormAction(el)) continue;
     if (desc && desc.set) {{
       desc.set.call(el, pw);
     }} else {{
@@ -273,6 +359,7 @@ pub fn fill_generated_password_js(password: &str) -> String {
     el.dispatchEvent(new Event("input", {{ bubbles: true }}));
     el.dispatchEvent(new Event("change", {{ bubbles: true }}));
     filled = true;
+    if (!primary.form || j >= 1) break;
   }}
   pw = "";
   return filled ? "filled" : "no_form";

@@ -100,6 +100,14 @@ viewport {
   font-weight: bold;
 }
 
+.fullscreen-banner {
+  background-color: #16181d;
+  color: #f2f2f2;
+  border-bottom: 1px solid #30343f;
+  padding: 4px 12px;
+  font-weight: bold;
+}
+
 .tab-strip {
   padding: 0;
 }

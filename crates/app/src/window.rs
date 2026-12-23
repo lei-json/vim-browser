@@ -2,14 +2,15 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use browser_core::{
     BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore, HostEffect, Key,
     KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
     PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
-    origin_from_url, resolve_input, sanitize_navigation_url, suggest_save_filename,
+    origin_from_url, parse_origin, resolve_input, sanitize_navigation_url, suggest_save_filename,
     unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
@@ -24,10 +25,10 @@ use webkit6::{
     GeolocationPermissionRequest, LoadEvent, NavigationPolicyDecision, NavigationType,
     NetworkSession, NotificationPermissionRequest, PermissionRequest,
     PointerLockPermissionRequest, PolicyDecisionType, PrintOperation, UserContentManager,
-    UserMediaPermissionRequest, WebView,
+    UserMediaPermissionRequest, WebView, WebsiteDataAccessPermissionRequest, XRPermissionRequest,
 };
 
-use crate::blocking::{FilterManager, sync_shield_disabled_file};
+use crate::blocking::{FilterManager, sync_adblock_config_file, sync_shield_disabled_file};
 use crate::downloads::DownloadTracker;
 use crate::hints;
 use crate::keys::gdk_to_key_chord;
@@ -46,10 +47,14 @@ const PICKER_HISTORY_LIMIT: usize = 500;
 const MAX_FIND_MATCHES: u32 = 1000;
 const ISOLATED_JS_WORLD: &str = "browser_isolated";
 const MAX_POPUPS_PER_TAB: u32 = 5;
+const MAX_POPUPS_GLOBAL: u32 = 20;
+const MAX_VIEW_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+static FILTERS_UPDATING: AtomicBool = AtomicBool::new(false);
 
 pub struct SessionCoordinator {
     open_normal_windows: RefCell<HashSet<i64>>,
     windows: RefCell<Vec<(i64, Weak<RefCell<BrowserState>>)>>,
+    all_sessions: RefCell<HashMap<ContainerId, NetworkSession>>,
     next_window_id: Cell<i64>,
     quitting: Cell<bool>,
 }
@@ -59,9 +64,18 @@ impl SessionCoordinator {
         Rc::new(Self {
             open_normal_windows: RefCell::new(HashSet::new()),
             windows: RefCell::new(Vec::new()),
+            all_sessions: RefCell::new(HashMap::new()),
             next_window_id: Cell::new(1),
             quitting: Cell::new(false),
         })
+    }
+
+    fn register_session(&self, container: ContainerId, session: NetworkSession) {
+        self.all_sessions.borrow_mut().insert(container, session);
+    }
+
+    fn all_sessions(&self) -> Vec<NetworkSession> {
+        self.all_sessions.borrow().values().cloned().collect()
     }
 
     pub fn seed_next_window_id(&self, max_existing: i64) {
@@ -140,6 +154,7 @@ struct BrowserState {
     window_id: i64,
     picker: Rc<Picker>,
     top_bar: GtkBox,
+    fullscreen_banner: Label,
     bottom_bar: GtkBox,
     sidebar: Rc<Sidebar>,
     which_key: Rc<WhichKey>,
@@ -174,10 +189,15 @@ struct BrowserState {
     hints_show_ready: bool,
     hints_in_flight: bool,
     last_block_enabled: bool,
+    last_strip_referer: bool,
     restoring_session: bool,
     last_blocked_permission: Option<(String, PermissionKind)>,
+    private_permissions: HashSet<(String, String)>,
+    redirect_rewrites: HashMap<u64, (String, Instant)>,
+    global_popups: u32,
     inspector_open: HashMap<u64, bool>,
     chrome_fullscreen: bool,
+    html5_fullscreen: bool,
     sidebar_was_open: bool,
 }
 
@@ -322,14 +342,22 @@ pub fn open_window(
     let picker = Picker::new();
     let which_key = WhichKey::new();
 
+    let fullscreen_banner = Label::new(None);
+    fullscreen_banner.add_css_class("fullscreen-banner");
+    fullscreen_banner.set_halign(Align::Fill);
+    fullscreen_banner.set_visible(false);
+
     root.append(&top_bar);
+    root.append(&fullscreen_banner);
     root.append(&content_row);
     root.append(&picker.container);
     root.append(&which_key.container);
     root.append(&bottom_bar);
     window.set_child(Some(&root));
 
-    let last_block_enabled = runtime.options().block_enabled;
+    let init_opts = runtime.options();
+    let last_block_enabled = init_opts.block_enabled;
+    let last_strip_referer = init_opts.strip_cross_origin_referer;
     let state = Rc::new(RefCell::new(BrowserState {
         app: app.clone(),
         window: window.clone(),
@@ -342,6 +370,7 @@ pub fn open_window(
         session_coord: Rc::clone(&session_coord),
         window_id,
         top_bar: top_bar.clone(),
+        fullscreen_banner,
         bottom_bar: bottom_bar.clone(),
         picker: Rc::clone(&picker),
         sidebar: Rc::clone(&sidebar),
@@ -377,10 +406,15 @@ pub fn open_window(
         hints_show_ready: false,
         hints_in_flight: false,
         last_block_enabled,
+        last_strip_referer,
         restoring_session: false,
         last_blocked_permission: None,
+        private_permissions: HashSet::new(),
+        redirect_rewrites: HashMap::new(),
+        global_popups: 0,
         inspector_open: HashMap::new(),
         chrome_fullscreen: false,
+        html5_fullscreen: false,
         sidebar_was_open: false,
     }));
 
@@ -460,14 +494,12 @@ pub fn open_window(
                     persist_session(&state);
                 }
                 if session_coord.should_clear_data_on_close() {
-                    let (clear_on_exit, sessions, app) = {
+                    let (clear_on_exit, app) = {
                         let st = state.borrow();
-                        let sessions: Vec<NetworkSession> =
-                            st.sessions.values().cloned().collect();
-                        (st.runtime.options().clear_data_on_exit, sessions, st.app.clone())
+                        (st.runtime.options().clear_data_on_exit, st.app.clone())
                     };
                     if clear_on_exit {
-                        clear_website_data_async(&app, sessions, false);
+                        clear_website_data_async(&app, session_coord.all_sessions(), false);
                     }
                 }
                 session_coord.unregister_normal_window(window_id);
@@ -894,6 +926,37 @@ pub fn open_window(
                 }
             }
 
+            if chord.mods.is_empty() && chord.key == Key::Escape {
+                let exit_html5_fs = {
+                    let st = state.borrow();
+                    if st.html5_fullscreen {
+                        Some((
+                            st.window.clone(),
+                            st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                        ))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((win, wv)) = exit_html5_fs {
+                    if let Some(wv) = wv {
+                        wv.evaluate_javascript(
+                            "(function(){var fn=document.exitFullscreen||document.webkitExitFullscreen;if(fn&&(document.fullscreenElement||document.webkitFullscreenElement)){try{fn.call(document);}catch(_){}}})();",
+                            None,
+                            Some(ISOLATED_JS_WORLD),
+                            None::<&gio::Cancellable>,
+                            |_| {},
+                        );
+                    }
+                    win.unfullscreen();
+                    set_chrome_fullscreen(&state, false);
+                    if let Ok(mut st) = state.try_borrow_mut() {
+                        st.html5_fullscreen = false;
+                    }
+                    return Propagation::Stop;
+                }
+            }
+
             if mode == Mode::Normal && chord.mods.is_empty() && chord.key == Key::Escape {
                 let (dirty, wk_manual_open, sidebar_focused) = {
                     let st = state.borrow();
@@ -1086,7 +1149,12 @@ fn clear_website_data_async(app: &Application, sessions: Vec<NetworkSession>, qu
         while rx.try_recv().is_ok() {
             done += 1;
         }
-        if done >= total || started.elapsed() >= Duration::from_secs(2) {
+        if done >= total || started.elapsed() >= Duration::from_secs(10) {
+            if done < total {
+                eprintln!(
+                    "[privacy warning] clear_data_on_exit timed out ({done}/{total} sessions cleared)"
+                );
+            }
             hold.take();
             if quit_after {
                 app.quit();
@@ -1150,6 +1218,8 @@ fn session_for(
     let cache = dirs.cache_dir.to_string_lossy().into_owned();
     let session = NetworkSession::new(Some(&data), Some(&cache));
     configure_network_session(&session);
+    st.session_coord
+        .register_session(container.clone(), session.clone());
     st.sessions.insert(container.clone(), session.clone());
     (session, true)
 }
@@ -1187,7 +1257,13 @@ fn add_tab(
             .build();
         web_view.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
         let raw_target = url.unwrap_or_else(|| opts.home_url.clone());
-        let target_url = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
+        let candidate_target = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
+        let blocked_target = should_block_navigation("", &candidate_target);
+        let target_url = if blocked_target {
+            "about:blank".to_string()
+        } else {
+            candidate_target
+        };
         let js_enabled = js_enabled_for_url(&opts, &st.history, &target_url);
         configure_webview_settings(&web_view, &opts, js_enabled);
         let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
@@ -1210,6 +1286,15 @@ fn add_tab(
         st.active_index = idx;
         rebuild_tab_strip(state, &st);
         sync_active_tab_ui(&st);
+        if blocked_target {
+            set_status(
+                &st,
+                &format!(
+                    "Blocked navigation to unsafe scheme: {}",
+                    sanitize_display_text(&raw_target)
+                ),
+            );
+        }
         (
             tab_id,
             web_view,
@@ -1374,18 +1459,37 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         let popup_count = Rc::new(Cell::new(0u32));
         web_view.connect_create(move |parent_wv, nav_action| {
             let count = popup_count.get();
-            if count >= MAX_POPUPS_PER_TAB {
+            let global_ok = state
+                .try_borrow()
+                .ok()
+                .is_some_and(|st| st.global_popups < MAX_POPUPS_GLOBAL);
+            if count >= MAX_POPUPS_PER_TAB || !global_ok {
                 if let Ok(st) = state.try_borrow() {
                     set_status(&st, "Blocked excessive popup");
                 }
                 return None;
             }
-            popup_count.set(count + 1);
             let initial_uri = nav_action
                 .request()
                 .and_then(|req| req.uri())
                 .map(|uri| uri.to_string())
                 .unwrap_or_default();
+            if !initial_uri.is_empty() && should_block_navigation("", &initial_uri) {
+                if let Ok(st) = state.try_borrow() {
+                    set_status(
+                        &st,
+                        &format!(
+                            "Blocked popup to unsafe scheme: {}",
+                            sanitize_display_text(&initial_uri)
+                        ),
+                    );
+                }
+                return None;
+            }
+            popup_count.set(count + 1);
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.global_popups = st.global_popups.saturating_add(1);
+            }
             let ucm = UserContentManager::new();
             let new_wv = WebView::builder()
                 .related_view(parent_wv)
@@ -1447,6 +1551,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     {
         let state = Rc::clone(state);
         web_view.connect_enter_fullscreen(move |_| {
+            if let Ok(mut st) = state.try_borrow_mut() {
+                st.html5_fullscreen = true;
+            }
             set_chrome_fullscreen(&state, true);
             false
         });
@@ -1454,10 +1561,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     {
         let state = Rc::clone(state);
         web_view.connect_leave_fullscreen(move |_| {
-            let win_fullscreen = state
-                .try_borrow()
-                .ok()
-                .is_some_and(|st| st.window.is_fullscreen());
+            let win_fullscreen = if let Ok(mut st) = state.try_borrow_mut() {
+                st.html5_fullscreen = false;
+                st.window.is_fullscreen()
+            } else {
+                false
+            };
             if !win_fullscreen {
                 set_chrome_fullscreen(&state, false);
             }
@@ -1477,9 +1586,29 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 req.deny();
                 return true;
             };
-            let origin = wv.uri().and_then(|uri| origin_from_url(&uri));
-            let history = state.try_borrow().ok().map(|st| Rc::clone(&st.history));
-            if let (Some(origin), Some(history)) = (origin.as_deref(), history.as_ref())
+            let origin = permission_request_origin(wv, req);
+            let (history, is_private, private_allowed) = match state.try_borrow() {
+                Ok(st) => {
+                    let priv_tab = st
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.private)
+                        || st.window_private;
+                    let priv_ok = origin.as_ref().is_some_and(|o| {
+                        st.private_permissions
+                            .contains(&(o.clone(), kind.as_str().to_string()))
+                    });
+                    (Some(Rc::clone(&st.history)), priv_tab, priv_ok)
+                }
+                Err(_) => (None, true, false),
+            };
+            if is_private {
+                if private_allowed {
+                    req.allow();
+                    return true;
+                }
+            } else if let (Some(origin), Some(history)) = (origin.as_deref(), history.as_ref())
                 && history
                     .is_permission_allowed(origin, kind.as_str())
                     .unwrap_or(false)
@@ -1514,12 +1643,26 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let Some(action) = nav_decision.navigation_action() else {
                 return false;
             };
-            let Some(uri) = action.request().and_then(|req| req.uri()) else {
+            let Some(req) = action.request() else {
+                return false;
+            };
+            let Some(uri) = req.uri() else {
                 return false;
             };
             let uri_str = uri.to_string();
-            let current_url = wv.uri().map(|u| u.to_string()).unwrap_or_default();
-            if should_block_navigation(&current_url, &uri_str) {
+            let (previous_url, rt, tab_container, tab_private) = match state.try_borrow() {
+                Ok(st) => {
+                    let tab = st.tabs.iter().find(|t| t.id == tab_id);
+                    (
+                        tab.map(|t| t.url.clone()).unwrap_or_default(),
+                        Some(Rc::clone(&st.runtime)),
+                        tab.map(|t| t.container.clone()),
+                        tab.is_some_and(|t| t.private) || st.window_private,
+                    )
+                }
+                Err(_) => (String::new(), None, None, true),
+            };
+            if should_block_navigation(&previous_url, &uri_str) {
                 decision.ignore();
                 if let Ok(st) = state.try_borrow() {
                     set_status(
@@ -1532,30 +1675,75 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 }
                 return true;
             }
-            if decision_type == PolicyDecisionType::NewWindowAction {
+            let Some(rt) = rt else {
                 return false;
-            }
-            if action.is_redirect() || action.frame_name().is_some() {
-                return false;
-            }
-            let intercept = match action.navigation_type() {
-                NavigationType::LinkClicked => true,
-                NavigationType::Other => action.is_user_gesture(),
-                NavigationType::FormSubmitted
-                | NavigationType::FormResubmitted
-                | NavigationType::Reload
-                | NavigationType::BackForward => false,
-                _ => false,
             };
+            let opts = rt.options();
+            let sanitized = sanitize_for_runtime(&rt, &uri_str);
+            if decision_type == PolicyDecisionType::NewWindowAction {
+                if sanitized == uri_str {
+                    return false;
+                }
+                decision.ignore();
+                let state_ref = Rc::clone(&state);
+                glib::idle_add_local_once(move || {
+                    add_tab(&state_ref, Some(sanitized), tab_container, tab_private);
+                });
+                return true;
+            }
+            if action.frame_name().is_some() {
+                return false;
+            }
+            if action.navigation_type() == NavigationType::FormSubmitted {
+                let is_post = req
+                    .http_method()
+                    .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+                if is_post {
+                    if opts.https_only && sanitized != uri_str && uri_str.to_ascii_lowercase().starts_with("http://") {
+                        decision.ignore();
+                        if let Ok(st) = state.try_borrow() {
+                            set_status(&st, "Blocked plaintext HTTP form submission");
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+            }
+            let intercept = matches!(
+                action.navigation_type(),
+                NavigationType::LinkClicked
+                    | NavigationType::Other
+                    | NavigationType::FormSubmitted
+            );
             if !intercept {
                 return false;
             }
-            let Some(rt) = state.try_borrow().ok().map(|st| Rc::clone(&st.runtime)) else {
-                return false;
-            };
-            let sanitized = sanitize_for_runtime(&rt, &uri_str);
             if sanitized == uri_str {
                 return false;
+            }
+            // Guard against http -> https -> http redirect/upgrade loops.
+            let loop_detected = if let Ok(mut st) = state.try_borrow_mut() {
+                let now = Instant::now();
+                let is_loop = st
+                    .redirect_rewrites
+                    .get(&tab_id)
+                    .is_some_and(|(prev_sanitized, at)| {
+                        prev_sanitized == &uri_str && now.duration_since(*at) < Duration::from_secs(5)
+                    });
+                if !is_loop {
+                    st.redirect_rewrites
+                        .insert(tab_id, (sanitized.clone(), now));
+                }
+                is_loop
+            } else {
+                false
+            };
+            if loop_detected {
+                decision.ignore();
+                if let Ok(st) = state.try_borrow() {
+                    set_status(&st, "Blocked HTTPS downgrade redirect loop");
+                }
+                return true;
             }
             decision.ignore();
             wv.load_uri(&sanitized);
@@ -1758,15 +1946,12 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 win.close();
             }
             HostEffect::Quit => {
-                let (session_coord, app, clear_on_exit, sessions) = {
+                let (session_coord, app, clear_on_exit) = {
                     let st = state.borrow();
-                    let sessions: Vec<NetworkSession> =
-                        st.sessions.values().cloned().collect();
                     (
                         Rc::clone(&st.session_coord),
                         st.app.clone(),
                         st.runtime.options().clear_data_on_exit,
-                        sessions,
                     )
                 };
                 session_coord.mark_quitting();
@@ -1774,7 +1959,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     session_coord.persist_all_normal_windows();
                     app.quit();
                 } else {
-                    clear_website_data_async(&app, sessions, true);
+                    clear_website_data_async(&app, session_coord.all_sessions(), true);
                 }
             }
             HostEffect::Back => {
@@ -1803,7 +1988,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::GoHome => {
-                let (home, wv) = {
+                let (home, cur_url, wv) = {
                     let st = state.borrow();
                     let opts = st.runtime.options();
                     let target = sanitize_navigation_url(
@@ -1811,24 +1996,44 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         opts.strip_tracking,
                         opts.https_only,
                     );
+                    let tab = st.tabs.get(st.active_index);
                     (
                         target,
-                        st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                        tab.map(|t| t.url.clone()).unwrap_or_default(),
+                        tab.map(|t| t.web_view.clone()),
                     )
                 };
-                if let Some(wv) = wv {
+                if should_block_navigation(&cur_url, &home) {
+                    set_status(
+                        &state.borrow(),
+                        &format!(
+                            "Blocked navigation to unsafe scheme: {}",
+                            sanitize_display_text(&home)
+                        ),
+                    );
+                } else if let Some(wv) = wv {
                     wv.load_uri(&home);
                 }
             }
             HostEffect::OpenUrl(url) => {
-                let (target, wv) = {
+                let (target, cur_url, wv) = {
                     let st = state.borrow();
+                    let tab = st.tabs.get(st.active_index);
                     (
                         sanitize_for_runtime(&st.runtime, &url),
-                        st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                        tab.map(|t| t.url.clone()).unwrap_or_default(),
+                        tab.map(|t| t.web_view.clone()),
                     )
                 };
-                if let Some(wv) = wv {
+                if should_block_navigation(&cur_url, &target) {
+                    set_status(
+                        &state.borrow(),
+                        &format!(
+                            "Blocked navigation to unsafe scheme: {}",
+                            sanitize_display_text(&target)
+                        ),
+                    );
+                } else if let Some(wv) = wv {
                     wv.load_uri(&target);
                 }
             }
@@ -1869,14 +2074,34 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         }
                         return;
                     }
-                    let target = {
+                    let (target, cur_url) = {
                         let Ok(st) = state_ref.try_borrow() else {
                             return;
                         };
                         let opts = st.runtime.options();
                         let resolved = resolve_input(trimmed, &opts.search_url_template);
-                        sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only)
+                        let cur = st
+                            .tabs
+                            .get(st.active_index)
+                            .map(|t| t.url.clone())
+                            .unwrap_or_default();
+                        (
+                            sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only),
+                            cur,
+                        )
                     };
+                    if should_block_navigation(&cur_url, &target) {
+                        if let Ok(st) = state_ref.try_borrow() {
+                            set_status(
+                                &st,
+                                &format!(
+                                    "Blocked navigation to unsafe scheme: {}",
+                                    sanitize_display_text(&target)
+                                ),
+                            );
+                        }
+                        return;
+                    }
                     if new_tab {
                         if state_ref.try_borrow().is_ok() {
                             add_tab(&state_ref, Some(target), None, false);
@@ -2007,7 +2232,16 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         let state_ref = Rc::clone(state);
                         resource.data(None::<&gio::Cancellable>, move |res| match res {
                             Ok(bytes) => {
-                                let text = String::from_utf8_lossy(&bytes);
+                                let truncated = bytes.len() > MAX_VIEW_SOURCE_BYTES;
+                                let slice = if truncated {
+                                    &bytes[..MAX_VIEW_SOURCE_BYTES]
+                                } else {
+                                    &bytes[..]
+                                };
+                                let mut text = String::from_utf8_lossy(slice).into_owned();
+                                if truncated {
+                                    text.push_str("\n\n[Truncated at 2 MiB]\n");
+                                }
                                 let title = if url.is_empty() {
                                     "Source".to_string()
                                 } else {
@@ -2070,14 +2304,19 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 let bookmarked = {
                     let st = state.borrow();
                     if let Some(tab) = st.tabs.get(st.active_index) {
-                        match st.history.add_bookmark(&tab.url, &tab.title) {
-                            Ok(()) => {
-                                set_status(&st, &format!("Bookmarked {}", tab.url));
-                                true
-                            }
-                            Err(e) => {
-                                set_status(&st, &format!("Bookmark failed: {e}"));
-                                false
+                        if tab.private || st.window_private {
+                            set_status(&st, "Skipped bookmarking private tab");
+                            false
+                        } else {
+                            match st.history.add_bookmark(&tab.url, &tab.title) {
+                                Ok(()) => {
+                                    set_status(&st, &format!("Bookmarked {}", tab.url));
+                                    true
+                                }
+                                Err(e) => {
+                                    set_status(&st, &format!("Bookmark failed: {e}"));
+                                    false
+                                }
                             }
                         }
                     } else {
@@ -2092,14 +2331,26 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 let count = {
                     let st = state.borrow();
                     let mut count = 0usize;
+                    let mut skipped_private = 0usize;
                     for tab in &st.tabs {
+                        if tab.private || st.window_private {
+                            skipped_private += 1;
+                            continue;
+                        }
                         if !tab.url.is_empty()
                             && st.history.add_bookmark(&tab.url, &tab.title).is_ok()
                         {
                             count += 1;
                         }
                     }
-                    set_status(&st, &format!("Bookmarked {count} tabs"));
+                    if skipped_private > 0 {
+                        set_status(
+                            &st,
+                            &format!("Bookmarked {count} tabs (skipped {skipped_private} private)"),
+                        );
+                    } else {
+                        set_status(&st, &format!("Bookmarked {count} tabs"));
+                    }
                     count
                 };
                 if count > 0 {
@@ -2235,17 +2486,27 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 entry.set_position(-1);
             }
             HostEffect::ReloadConfig => {
-                let (rt, prev_block) = {
+                let (rt, prev_block, prev_strip) = {
                     let st = state.borrow();
-                    (Rc::clone(&st.runtime), st.last_block_enabled)
+                    (
+                        Rc::clone(&st.runtime),
+                        st.last_block_enabled,
+                        st.last_strip_referer,
+                    )
                 };
                 match rt.reload() {
                     Ok(extra) => {
-                        let next_block = rt.options().block_enabled;
+                        let opts = rt.options();
+                        let next_block = opts.block_enabled;
+                        let next_strip = opts.strip_cross_origin_referer;
                         {
                             let mut st = state.borrow_mut();
                             st.last_block_enabled = next_block;
+                            st.last_strip_referer = next_strip;
                             set_status(&st, "Reloaded config");
+                        }
+                        if next_block != prev_block || next_strip != prev_strip {
+                            sync_adblock_config_file(&rt.paths(), next_block, next_strip);
                         }
                         if next_block != prev_block {
                             sync_all_shields(state);
@@ -2441,23 +2702,30 @@ fn sync_shield_pill(st: &BrowserState) {
 }
 
 fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
-    let (history, shield_disabled_file, url, global_enabled, active_wv) = {
+    let (history, shield_disabled_file, url, is_private, global_enabled, active_wv) = {
         let st = state.borrow();
-        let url = st
-            .tabs
-            .get(st.active_index)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
-        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let tab = st.tabs.get(st.active_index);
+        let url = tab.map(|t| t.url.clone()).unwrap_or_default();
+        let is_private = tab.is_some_and(|t| t.private) || st.window_private;
+        let wv = tab.map(|t| t.web_view.clone());
         let shield_disabled_file = st.runtime.paths().shield_disabled_file;
         (
             Rc::clone(&st.history),
             shield_disabled_file,
             url,
+            is_private,
             st.runtime.options().block_enabled,
             wv,
         )
     };
+
+    if is_private {
+        set_status(
+            &state.borrow(),
+            "Skipped persisting shield override for private tab",
+        );
+        return;
+    }
 
     let Some(host) = host_from_url(&url) else {
         set_status(&state.borrow(), "Shield override requires an http(s) page");
@@ -2583,10 +2851,25 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
             }
         }
         Some(PickerTarget::Url(url)) => {
-            let sanitized = {
+            let (sanitized, cur_url) = {
                 let st = state.borrow();
-                sanitize_for_runtime(&st.runtime, &url)
+                let cur = st
+                    .tabs
+                    .get(st.active_index)
+                    .map(|t| t.url.clone())
+                    .unwrap_or_default();
+                (sanitize_for_runtime(&st.runtime, &url), cur)
             };
+            if should_block_navigation(&cur_url, &sanitized) {
+                set_status(
+                    &state.borrow(),
+                    &format!(
+                        "Blocked navigation to unsafe scheme: {}",
+                        sanitize_display_text(&sanitized)
+                    ),
+                );
+                return;
+            }
             if new_tab {
                 add_tab(state, Some(sanitized), None, false);
             } else if let Some(wv) = active_webview(state) {
@@ -3025,7 +3308,20 @@ fn save_active_page(state: &Rc<RefCell<BrowserState>>) {
         }
         let suggested = suggest_save_filename(&title, &url);
         let dest = unique_download_path(&downloads_dir, &suggested);
-        match fs::write(&dest, &bytes) {
+        let write_res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&dest)?;
+            file.write_all(&bytes)?;
+            Ok(())
+        })();
+        match write_res {
             Ok(()) => {
                 let filename = dest
                     .file_name()
@@ -3222,7 +3518,6 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         };
         let clipboard = win.clipboard();
         let script = passwords::fill_generated_password_js(&generated);
-        copy_secret_with_auto_clear(clipboard, generated);
         if let Some((wv, true, true)) = tab_info {
             let state_ref = Rc::clone(state);
             wv.evaluate_javascript(
@@ -3231,9 +3526,19 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                 Some(ISOLATED_JS_WORLD),
                 None::<&gio::Cancellable>,
                 move |res| {
+                    let result = res.ok().map(|v| v.to_str().to_string());
+                    if result.as_deref() == Some("cross_origin_form") {
+                        if let Ok(st) = state_ref.try_borrow() {
+                            set_status(
+                                &st,
+                                "Blocked generated password fill on cross-origin form action",
+                            );
+                        }
+                        return;
+                    }
+                    copy_secret_with_auto_clear(clipboard, generated);
                     if let Ok(st) = state_ref.try_borrow() {
-                        let filled = res.ok().is_some_and(|v| v.to_str() == "filled");
-                        if filled {
+                        if result.as_deref() == Some("filled") {
                             set_status(&st, "Generated password filled and copied (clears in 30s)");
                         } else {
                             set_status(&st, "Generated password copied (clears in 30s)");
@@ -3241,14 +3546,17 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                     }
                 },
             );
-        } else if let Ok(st) = state.try_borrow() {
-            if matches!(tab_info, Some((_, _, false))) {
-                set_status(
-                    &st,
-                    "Generated password copied (skipped fill on non-HTTPS page)",
-                );
-            } else {
-                set_status(&st, "Generated password copied (clears in 30s)");
+        } else {
+            copy_secret_with_auto_clear(clipboard, generated);
+            if let Ok(st) = state.try_borrow() {
+                if matches!(tab_info, Some((_, _, false))) {
+                    set_status(
+                        &st,
+                        "Generated password copied (skipped fill on non-HTTPS page)",
+                    );
+                } else {
+                    set_status(&st, "Generated password copied (clears in 30s)");
+                }
             }
         }
         return;
@@ -3264,10 +3572,12 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         (Rc::clone(&st.runtime), tab.id, tab.url.clone())
     };
 
-    let Some(host) = host_from_url(&url) else {
+    let Some(parsed_origin) = parse_origin(&url).filter(|o| matches!(o.scheme.as_str(), "http" | "https")) else {
         set_status(&state.borrow(), "Password lookup requires an http(s) page");
         return;
     };
+    let expected_origin = parsed_origin.as_key();
+    let host = password_lookup_key(&parsed_origin);
     if matches!(mode, PasswordMode::Fill | PasswordMode::User) && !is_secure_for_autofill(&url) {
         set_status(
             &state.borrow(),
@@ -3333,14 +3643,14 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                 let live_url = tab
                     .and_then(|t| t.web_view.uri())
                     .map(|u| u.to_string());
-                let cached_host = host_from_url(cached_url);
-                let live_host = live_url.as_deref().and_then(host_from_url);
-                let host_matches = cached_host.as_deref() == Some(host.as_str())
-                    && live_host.as_deref() == Some(host.as_str());
+                let cached_origin = origin_from_url(cached_url);
+                let live_origin = live_url.as_deref().and_then(origin_from_url);
+                let origin_matches = cached_origin.as_deref() == Some(expected_origin.as_str())
+                    && live_origin.as_deref() == Some(expected_origin.as_str());
                 let secure_ok = !matches!(mode, PasswordMode::Fill | PasswordMode::User)
                     || (is_secure_for_autofill(cached_url)
                         && live_url.as_deref().is_some_and(is_secure_for_autofill));
-                let matches = host_matches && secure_ok;
+                let matches = origin_matches && secure_ok;
                 tab.map(|t| {
                     let js_on = WebViewExt::settings(&t.web_view)
                         .map(|s| s.enables_javascript())
@@ -3397,6 +3707,14 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                                     }
                                     Some("filled") => {
                                         set_status(&st, &format!("Filled login for {cb_host}"));
+                                    }
+                                    Some("cross_origin_form") => {
+                                        set_status(
+                                            &st,
+                                            &format!(
+                                                "Blocked autofill for {cb_host}: cross-origin form action"
+                                            ),
+                                        );
                                     }
                                     Some("no_form") => {
                                         set_status(&st, "No login field found");
@@ -3575,18 +3893,39 @@ fn classify_permission_request(req: &PermissionRequest) -> Option<PermissionKind
     }
 }
 
+fn permission_request_origin(wv: &WebView, req: &PermissionRequest) -> Option<String> {
+    if let Ok(data_req) = req.clone().downcast::<WebsiteDataAccessPermissionRequest>() {
+        return data_req
+            .requesting_domain()
+            .map(|d| d.trim().to_ascii_lowercase())
+            .filter(|d| !d.is_empty());
+    }
+    if let Ok(xr_req) = req.clone().downcast::<XRPermissionRequest>() {
+        return xr_req
+            .security_origin()
+            .and_then(|o| origin_from_url(o.to_str().as_str()));
+    }
+    wv.uri().and_then(|uri| origin_from_url(&uri))
+}
+
+fn password_lookup_key(origin: &browser_core::UrlOrigin) -> String {
+    match (origin.scheme.as_str(), origin.port) {
+        ("https", 443) | ("http", 80) => origin.host.clone(),
+        _ => format!("{}:{}", origin.host, origin.port),
+    }
+}
+
 fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermAction) {
-    let (win, history, url, last_blocked) = {
+    let (win, history, url, is_private, last_blocked) = {
         let st = state.borrow();
-        let url = st
-            .tabs
-            .get(st.active_index)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
+        let tab = st.tabs.get(st.active_index);
+        let url = tab.map(|t| t.url.clone()).unwrap_or_default();
+        let is_private = tab.is_some_and(|t| t.private) || st.window_private;
         (
             st.window.clone(),
             Rc::clone(&st.history),
             url,
+            is_private,
             st.last_blocked_permission.clone(),
         )
     };
@@ -3597,6 +3936,27 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
     };
 
     match action {
+        PermAction::List if is_private => {
+            let kinds: Vec<String> = state
+                .borrow()
+                .private_permissions
+                .iter()
+                .filter(|(o, _)| o == &host)
+                .map(|(_, k)| k.clone())
+                .collect();
+            if kinds.is_empty() {
+                set_status(
+                    &state.borrow(),
+                    &format!("No temporary allowed permissions for {host}"),
+                );
+            } else {
+                let text = format!(
+                    "Temporary allowed permissions for {host} (private):\n\n{}",
+                    kinds.join("\n")
+                );
+                show_text_window(&win, &format!("Permissions ({host})"), &text);
+            }
+        }
         PermAction::List => match history.list_permissions_for_host(&host) {
             Ok(kinds) if kinds.is_empty() => {
                 set_status(&state.borrow(), &format!("No allowed permissions for {host}"));
@@ -3624,6 +3984,31 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
                 );
                 return;
             };
+            if is_private {
+                {
+                    let mut st = state.borrow_mut();
+                    let key = (host.clone(), kind.as_str().to_string());
+                    if allowed {
+                        st.private_permissions.insert(key);
+                    } else {
+                        st.private_permissions.remove(&key);
+                    }
+                }
+                if kind == PermissionKind::JavaScript
+                    && let Some(wv) = active_webview(state)
+                    && let Some(settings) = WebViewExt::settings(&wv)
+                {
+                    settings.set_enable_javascript(allowed);
+                }
+                set_status(
+                    &state.borrow(),
+                    &format!(
+                        "{} {kind} for {host} (private, not persisted)",
+                        if allowed { "Allowed" } else { "Denied" }
+                    ),
+                );
+                return;
+            }
             match history.set_permission_allowed(&host, kind.as_str(), allowed) {
                 Ok(()) if allowed => {
                     if kind == PermissionKind::JavaScript
@@ -3729,13 +4114,25 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
             }
         }
         SidebarEntry::OpenUrl(url) => {
-            let (sanitized, wv) = {
+            let (sanitized, cur_url, wv) = {
                 let st = state.borrow();
                 let sanitized = sanitize_for_runtime(&st.runtime, &url);
-                let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
-                (sanitized, wv)
+                let tab = st.tabs.get(st.active_index);
+                (
+                    sanitized,
+                    tab.map(|t| t.url.clone()).unwrap_or_default(),
+                    tab.map(|t| t.web_view.clone()),
+                )
             };
-            if let Some(wv) = wv {
+            if should_block_navigation(&cur_url, &sanitized) {
+                set_status(
+                    &state.borrow(),
+                    &format!(
+                        "Blocked navigation to unsafe scheme: {}",
+                        sanitize_display_text(&sanitized)
+                    ),
+                );
+            } else if let Some(wv) = wv {
                 wv.load_uri(&sanitized);
                 wv.grab_focus();
             }
@@ -3763,11 +4160,22 @@ fn set_chrome_fullscreen(state: &Rc<RefCell<BrowserState>>, fullscreen: bool) {
         st.chrome_fullscreen = fullscreen;
         if fullscreen {
             st.sidebar_was_open = st.sidebar.is_visible();
+            let origin_label = st
+                .tabs
+                .get(st.active_index)
+                .and_then(|t| origin_from_url(&t.url))
+                .unwrap_or_else(|| "this page".to_string());
+            st.fullscreen_banner.set_text(&format!(
+                "{} is fullscreen (press Esc or F11 to exit)",
+                sanitize_display_text(&origin_label)
+            ));
+            st.fullscreen_banner.set_visible(true);
             st.top_bar.set_visible(false);
             st.bottom_bar.set_visible(false);
             st.sidebar.container.set_visible(false);
             Some((Rc::clone(&st.picker), Rc::clone(&st.which_key)))
         } else {
+            st.fullscreen_banner.set_visible(false);
             st.top_bar.set_visible(true);
             st.bottom_bar.set_visible(true);
             if st.sidebar_was_open {
@@ -3860,7 +4268,9 @@ fn load_sidebar_data(
             SidebarData::Passwords(PasswordSidebarMeta {
                 configured_provider: opts.password_provider,
                 resolved_provider,
-                active_host: host_from_url(active_url),
+                active_host: parse_origin(active_url)
+                    .filter(|o| matches!(o.scheme.as_str(), "http" | "https"))
+                    .map(|o| password_lookup_key(&o)),
                 db_path: opts.password_db,
                 custom_cmd_set: opts
                     .password_command
@@ -3876,19 +4286,33 @@ fn load_sidebar_data(
 }
 
 fn update_filters_async(state: &Rc<RefCell<BrowserState>>) {
-    let paths = {
+    if FILTERS_UPDATING
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        set_status(&state.borrow(), "Filter update already in progress");
+        return;
+    }
+    let (paths, filters) = {
         let st = state.borrow();
         set_status(&st, "Updating adblock filter lists...");
-        st.runtime.paths()
+        (st.runtime.paths(), Rc::clone(&st.filters))
     };
+    let filters_dir = paths.filters_dir.clone();
+    let cache_dir = paths.adblock_cache_dir.clone();
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let report = crate::blocking::update_filter_lists(&paths.filters_dir, &paths.adblock_cache_dir);
+        let report = crate::blocking::update_filter_lists(&filters_dir, &cache_dir);
         let _ = tx.send(report);
     });
     let state_ref = Rc::clone(state);
+    let reload_dir = paths.filters_dir;
     glib::timeout_add_local(Duration::from_millis(100), move || match rx.try_recv() {
         Ok(report) => {
+            FILTERS_UPDATING.store(false, Ordering::Release);
+            if report.updated > 0 {
+                filters.reload_threat_ws_filters(&reload_dir);
+            }
             if let Ok(st) = state_ref.try_borrow() {
                 if report.errors.is_empty() {
                     set_status(
@@ -3913,7 +4337,10 @@ fn update_filters_async(state: &Rc<RefCell<BrowserState>>) {
             glib::ControlFlow::Break
         }
         Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(TryRecvError::Disconnected) => glib::ControlFlow::Break,
+        Err(TryRecvError::Disconnected) => {
+            FILTERS_UPDATING.store(false, Ordering::Release);
+            glib::ControlFlow::Break
+        }
     });
 }
 
@@ -3924,20 +4351,15 @@ fn sanitize_display_text(input: &str) -> String {
         .collect()
 }
 
-fn should_block_navigation(current_url: &str, target_url: &str) -> bool {
-    let target = target_url.trim().to_ascii_lowercase();
-    if target.starts_with("javascript:")
-        || target.starts_with("data:")
-        || target.starts_with("blob:")
-        || target.starts_with("view-source:")
-        || target.starts_with("ftp:")
-    {
+fn should_block_navigation(_current_url: &str, target_url: &str) -> bool {
+    let trimmed = target_url.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return true;
     }
-    if target.starts_with("file:") && (is_http_or_https(current_url) || current_url.is_empty()) {
-        return true;
+    if trimmed.eq_ignore_ascii_case("about:blank") {
+        return false;
     }
-    false
+    !is_http_or_https(trimmed)
 }
 
 fn is_http_or_https(url: &str) -> bool {
@@ -3984,7 +4406,9 @@ mod tests {
         assert!(should_block_navigation("https://example.com/", "ftp://example.com/"));
         assert!(should_block_navigation("https://example.com/", "file:///etc/passwd"));
         assert!(should_block_navigation("", "file:///etc/passwd"));
-        assert!(!should_block_navigation("about:blank", "file:///home/user/doc.html"));
+        assert!(should_block_navigation("about:blank", "file:///home/user/doc.html"));
+        assert!(should_block_navigation("https://example.com/", "mailto:test@example.com"));
+        assert!(!should_block_navigation("https://example.com/", "about:blank"));
         assert!(!should_block_navigation("https://example.com/", "https://other.example/"));
     }
 

@@ -26,7 +26,22 @@ const RESOURCES_COMMIT: &str = "f86113be156df2728634820d8b53fbda6d7da84f";
 const RESOURCES_URL: &str = "https://raw.githubusercontent.com/brave/adblock-resources/f86113be156df2728634820d8b53fbda6d7da84f/dist/resources.json";
 const PINNED_RESOURCES_SHA256: &str =
     "c7e90e504479d8769778798ac7dec4fd6c386956271ed7ce14355daff7ffab6a";
-const THREAT_FILTER_FILENAMES: &[&str] = &["phishing-filter.txt", "urlhaus-domains.txt"];
+const THREAT_FILTER_FILENAMES: &[&str] = &[
+    "phishing-filter.txt",
+    "urlhaus-domains.txt",
+    "ublock-badware.txt",
+];
+const ADBLOCK_CONFIG_FILENAME: &str = "adblock_config.json";
+const THREAT_WS_CHUNK_SIZE: usize = 40_000;
+const SKIP_HOSTS: &[&str] = &[
+    "localhost",
+    "localhost.localdomain",
+    "local",
+    "localdomain",
+    "broadcasthost",
+    "ip6-localhost",
+    "ip6-loopback",
+];
 const FILTER_MAX_BYTES: &str = "20971520";
 static TMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -108,6 +123,7 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
         let filename = source.filename;
         let output = std::process::Command::new("curl")
             .args([
+                "-q",
                 "--proto",
                 "=https",
                 "--tlsv1.2",
@@ -173,6 +189,7 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
 fn update_resources_bundle(filters_dir: &Path) -> Option<String> {
     let output = std::process::Command::new("curl")
         .args([
+            "-q",
             "--proto",
             "=https",
             "--tlsv1.2",
@@ -297,19 +314,15 @@ fn convert_hosts_list_to_abp(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut out = String::from("! Converted from domain blocklist\n");
     let mut count = 0usize;
     for raw in text.lines() {
-        let line = raw.trim();
+        let line = raw.trim().trim_end_matches('.').to_ascii_lowercase();
         if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
             continue;
         }
-        // Only accept safe domain/IP literals (no whitespace, HTML, or slashes).
-        if !line
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
-        {
+        if !is_safe_threat_host(&line) {
             continue;
         }
         out.push_str("||");
-        out.push_str(line);
+        out.push_str(&line);
         out.push_str("^$all\n");
         count += 1;
     }
@@ -318,6 +331,46 @@ fn convert_hosts_list_to_abp(bytes: &[u8]) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+fn is_safe_threat_host(raw: &str) -> bool {
+    if raw.is_empty()
+        || raw.len() > 253
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+    {
+        return false;
+    }
+    if SKIP_HOSTS.contains(&raw) || raw.ends_with(".localhost") || raw.ends_with(".local") {
+        return false;
+    }
+    if let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() {
+        return !ip.is_loopback() && !ip.is_private() && !ip.is_unspecified() && !ip.is_link_local();
+    }
+    if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
+        return !ip.is_loopback() && !ip.is_unspecified();
+    }
+    // Reject single-label hosts/TLDs (e.g. `com`, `org`) so threat rules cannot brick browsing.
+    let labels: Vec<&str> = raw.split('.').collect();
+    if labels.len() < 2 {
+        return false;
+    }
+    let Some(tld) = labels.last() else {
+        return false;
+    };
+    if tld.len() < 2 || !tld.bytes().any(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    labels.iter().all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
 }
 
 fn looks_like_filter_list(bytes: &[u8]) -> bool {
@@ -333,24 +386,123 @@ fn looks_like_filter_list(bytes: &[u8]) -> bool {
     for line in text.lines() {
         lines += 1;
         let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('!') || trimmed.starts_with('[') {
+            continue;
+        }
         if trimmed.starts_with("||")
-            || trimmed.starts_with("@@")
+            || trimmed.starts_with("@@||")
             || trimmed.contains("##")
-            || trimmed.starts_with("[Adblock")
-            || trimmed.starts_with("! ")
+            || trimmed.contains("#@#")
+            || trimmed.contains("#?#")
+            || (trimmed.starts_with('/') && trimmed.len() > 2 && trimmed[1..].contains('/'))
         {
             rule_lines += 1;
         }
-        if lines >= 100 && rule_lines >= 5 {
+        if lines >= 100 && rule_lines >= 10 {
             return true;
         }
     }
     false
 }
 
+fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
+    let files: Vec<PathBuf> = THREAT_FILTER_FILENAMES
+        .iter()
+        .map(|name| filters_dir.join(name))
+        .filter(|path| path.is_file())
+        .collect();
+    if files.is_empty() {
+        return Vec::new();
+    }
+    let stamp = stamp_for_files(&files);
+    let mut domains = std::collections::BTreeSet::new();
+    for path in &files {
+        let Ok(content) = fs::read_to_string(path) else {
+            continue;
+        };
+        for raw in content.lines() {
+            let line = raw.trim();
+            if !line.starts_with("||") {
+                continue;
+            }
+            let Some(after) = line.strip_prefix("||") else {
+                continue;
+            };
+            let Some((host_raw, opts)) = after.split_once('^') else {
+                continue;
+            };
+            let opts_lower = opts.to_ascii_lowercase();
+            // Skip scoped allow/third-party-only rules; keep empty, $all, $doc, $document, $websocket.
+            if !opts_lower.is_empty() {
+                let Some(opt_str) = opts_lower.strip_prefix('$') else {
+                    continue;
+                };
+                let ok = opt_str
+                    .split(',')
+                    .all(|o| matches!(o.trim(), "all" | "doc" | "document" | "websocket" | "important"));
+                if !ok {
+                    continue;
+                }
+            }
+            let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
+            {
+                if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                    domains.insert(ip.to_string());
+                    let segs = ip.to_ipv6_mapped().segments();
+                    domains.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
+                } else if host.contains('.') && !host.starts_with('-') && !host.ends_with('-') {
+                    domains.insert(host);
+                }
+            }
+        }
+    }
+    if domains.is_empty() {
+        return Vec::new();
+    }
+    let all_domains: Vec<String> = domains.into_iter().collect();
+    let mut specs = Vec::new();
+    for (idx, chunk) in all_domains.chunks(THREAT_WS_CHUNK_SIZE).enumerate() {
+        let rules: Vec<serde_json::Value> = chunk
+            .iter()
+            .map(|domain| {
+                let escaped = domain
+                    .replace('.', "\\.")
+                    .replace('[', "\\[")
+                    .replace(']', "\\]");
+                let pattern = if domain.starts_with('[') {
+                    format!("^wss?://{escaped}[:/]")
+                } else {
+                    format!("^wss?://([^/]+\\.)?{escaped}\\.?[:/]")
+                };
+                serde_json::json!({
+                    "trigger": { "url-filter": pattern },
+                    "action": { "type": "block" }
+                })
+            })
+            .collect();
+        let Ok(json) = serde_json::to_vec(&rules) else {
+            continue;
+        };
+        let len = json.len() as u64;
+        specs.push(FilterSpec {
+            id: format!("threat-ws-{}", idx + 1),
+            len,
+            stamp: format!("{stamp}#ws-{}", idx + 1),
+            source: FilterSource::Owned(json),
+            is_threat: true,
+        });
+    }
+    specs
+}
+
 enum FilterSource {
     Static(&'static [u8]),
     File(PathBuf),
+    Owned(Vec<u8>),
 }
 
 struct FilterSpec {
@@ -358,6 +510,7 @@ struct FilterSpec {
     len: u64,
     stamp: String,
     source: FilterSource,
+    is_threat: bool,
 }
 
 /// Compiles and caches Safari/WebKit content blocker rule lists.
@@ -375,6 +528,7 @@ pub struct FilterManager {
     manifest_seq: Cell<u64>,
     profile: bool,
     compiled: RefCell<Vec<UserContentFilter>>,
+    threat_compiled: RefCell<Vec<UserContentFilter>>,
     listeners: RefCell<Vec<(u64, FilterReadyListener)>>,
     next_listener_id: Cell<u64>,
 }
@@ -388,7 +542,8 @@ impl FilterManager {
         let profile = env::var("BROWSER_PROFILE").is_ok_and(|v| v == "1");
 
         let mut manifest = load_manifest(&manifest_path);
-        let specs = discover_filters(paths);
+        let mut specs = discover_filters(paths);
+        specs.extend(build_threat_ws_specs(&paths.filters_dir));
         let active_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
         let prev_len = manifest.len();
         manifest.retain(|id, _| active_ids.contains(id));
@@ -403,6 +558,7 @@ impl FilterManager {
             manifest_seq: Cell::new(1),
             profile,
             compiled: RefCell::new(Vec::new()),
+            threat_compiled: RefCell::new(Vec::new()),
             listeners: RefCell::new(Vec::new()),
             next_listener_id: Cell::new(1),
         });
@@ -423,6 +579,13 @@ impl FilterManager {
         manager
     }
 
+    pub fn reload_threat_ws_filters(self: &Rc<Self>, filters_dir: &Path) {
+        self.threat_compiled.borrow_mut().clear();
+        for spec in build_threat_ws_specs(filters_dir) {
+            self.compile_filter_from_source(spec);
+        }
+    }
+
     pub fn add_listener<F>(&self, callback: F) -> u64
     where
         F: Fn() + 'static,
@@ -441,6 +604,10 @@ impl FilterManager {
 
     pub fn apply_to_ucm(&self, ucm: &UserContentManager, enabled: bool) {
         ucm.remove_all_filters();
+        let threat = self.threat_compiled.borrow().clone();
+        for filter in &threat {
+            ucm.add_filter(filter);
+        }
         if !enabled {
             return;
         }
@@ -451,12 +618,13 @@ impl FilterManager {
     }
 
     pub fn filter_count(&self) -> usize {
-        self.compiled.borrow().len()
+        self.compiled.borrow().len() + self.threat_compiled.borrow().len()
     }
 
     fn load_cached_filter(self: &Rc<Self>, spec: FilterSpec) {
         let manager = Rc::clone(self);
         let id = spec.id.clone();
+        let is_threat = spec.is_threat;
         let started = Instant::now();
         self.store
             .load(&id, None::<&gio::Cancellable>, move |result| match result {
@@ -468,7 +636,7 @@ impl FilterManager {
                             started.elapsed().as_millis()
                         );
                     }
-                    manager.publish_filter(filter);
+                    manager.publish_filter(filter, is_threat);
                 }
                 Err(_) => {
                     manager.compile_filter_from_source(spec);
@@ -479,6 +647,7 @@ impl FilterManager {
     fn compile_filter_from_source(self: &Rc<Self>, spec: FilterSpec) {
         let bytes = match &spec.source {
             FilterSource::Static(raw) => glib::Bytes::from_static(raw),
+            FilterSource::Owned(raw) => glib::Bytes::from_owned(raw.clone()),
             FilterSource::File(path) => match fs::read(path) {
                 Ok(raw) => glib::Bytes::from_owned(raw),
                 Err(err) => {
@@ -492,6 +661,7 @@ impl FilterManager {
         let id = spec.id;
         let len = spec.len;
         let stamp = spec.stamp;
+        let is_threat = spec.is_threat;
         let id_for_cb = id.clone();
         let started = Instant::now();
         self.store
@@ -516,7 +686,7 @@ impl FilterManager {
                                 started.elapsed().as_millis()
                             );
                         }
-                        manager.publish_filter(filter);
+                        manager.publish_filter(filter, is_threat);
                     }
                     Err(err) => {
                         eprintln!("failed to compile content filter '{id_for_cb}': {err}");
@@ -525,8 +695,12 @@ impl FilterManager {
             });
     }
 
-    fn publish_filter(&self, filter: UserContentFilter) {
-        self.compiled.borrow_mut().push(filter);
+    fn publish_filter(&self, filter: UserContentFilter, is_threat: bool) {
+        if is_threat {
+            self.threat_compiled.borrow_mut().push(filter);
+        } else {
+            self.compiled.borrow_mut().push(filter);
+        }
         let listeners: Vec<_> = self
             .listeners
             .borrow()
@@ -546,6 +720,7 @@ fn discover_filters(paths: &XdgPaths) -> Vec<FilterSpec> {
         len: starter_bytes.len() as u64,
         stamp: fnv1a_64_hex(starter_bytes),
         source: FilterSource::Static(starter_bytes),
+        is_threat: false,
     }];
 
     if let Ok(entries) = fs::read_dir(&paths.filters_dir) {
@@ -558,6 +733,10 @@ fn discover_filters(paths: &XdgPaths) -> Vec<FilterSpec> {
                         .extension()
                         .and_then(|ext| ext.to_str())
                         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+                    && path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| !n.eq_ignore_ascii_case(RESOURCES_FILENAME))
             })
             .collect();
         files.sort();
@@ -581,6 +760,7 @@ fn discover_filters(paths: &XdgPaths) -> Vec<FilterSpec> {
                         len,
                         stamp,
                         source: FilterSource::File(path),
+                        is_threat: false,
                     });
                 }
                 Err(err) => {
@@ -648,18 +828,36 @@ fn load_manifest(path: &Path) -> ManifestMap {
         .unwrap_or_default()
 }
 
-fn save_manifest_atomic(path: &Path, map: &ManifestMap, seq: u64) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let tmp_path = path.with_extension(format!("tsv.tmp.{}.{seq}", std::process::id()));
+fn save_manifest_atomic(path: &Path, map: &ManifestMap, _seq: u64) -> std::io::Result<()> {
     let content = format_manifest(map);
-    fs::write(&tmp_path, content)?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+    write_bytes_atomic(path, content.as_bytes())
+}
+
+pub fn adblock_config_file_path(paths: &XdgPaths) -> Option<PathBuf> {
+    paths
+        .shield_disabled_file
+        .parent()
+        .map(|dir| dir.join(ADBLOCK_CONFIG_FILENAME))
+}
+
+pub fn sync_adblock_config_file(
+    paths: &XdgPaths,
+    block_enabled: bool,
+    strip_cross_origin_referer: bool,
+) {
+    let Some(path) = adblock_config_file_path(paths) else {
+        return;
+    };
+    let payload = serde_json::json!({
+        "enabled": block_enabled,
+        "strip_referer": strip_cross_origin_referer,
+    })
+    .to_string();
+    if let Err(err) = write_bytes_atomic(&path, payload.as_bytes()) {
+        eprintln!("failed to sync {}: {err}", path.display());
+    } else {
+        set_unix_mode(&path, 0o600);
     }
-    Ok(())
 }
 
 fn sanitize_filter_id(raw: &str) -> String {
@@ -728,8 +926,17 @@ pub fn configure_web_context(
     strip_cross_origin_referer: bool,
 ) {
     let Some(ext_dir) = find_adblock_extension_dir(paths) else {
+        eprintln!(
+            "[security warning] {ADBLOCK_EXT_LIB} not found — Tier-2 adblock, threat engine, GPC/DNT, Referer stripping, and ping blocking are INACTIVE"
+        );
         return;
     };
+    if ext_dir == paths.extensions_dir {
+        eprintln!(
+            "[security warning] loading {ADBLOCK_EXT_LIB} from user-writable extensions directory ({})",
+            ext_dir.display()
+        );
+    }
     let Some(ctx) = WebContext::default() else {
         return;
     };
@@ -745,6 +952,7 @@ pub fn configure_web_context(
         set_unix_mode(shield_dir, 0o700);
         ctx.add_path_to_sandbox(shield_dir, true);
     }
+    sync_adblock_config_file(paths, block_enabled, strip_cross_origin_referer);
 
     let filters_dir = paths.filters_dir.clone();
     let cache_dir = paths.adblock_cache_dir.clone();
@@ -754,12 +962,16 @@ pub fn configure_web_context(
     });
 
     let ext_dir_str = ext_dir.to_string_lossy().into_owned();
+    let config_file = adblock_config_file_path(paths)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let payload = serde_json::json!({
         "enabled": block_enabled,
         "filters_dir": paths.filters_dir.to_string_lossy(),
         "shield_disabled_file": paths.shield_disabled_file.to_string_lossy(),
         "cache_dir": paths.adblock_cache_dir.to_string_lossy(),
         "strip_referer": strip_cross_origin_referer,
+        "config_file": config_file,
     })
     .to_string();
     let user_data = glib::Variant::from(payload);
@@ -899,7 +1111,7 @@ fn list_abp_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String)
     (files, stamp)
 }
 
-fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1016,14 +1228,19 @@ mod tests {
         assert!(!looks_like_filter_list(html.as_bytes()));
         assert!(!looks_like_filter_list(b"||tiny.example^\n"));
         assert!(!looks_like_filter_list(&[0xff, 0xfe, 0xfd]));
+        let comments_only = format!("{}{}", "! comment\n".repeat(10), "\n".repeat(100));
+        assert!(!looks_like_filter_list(comments_only.as_bytes()));
 
-        let mut hosts = String::from("# Title: Malware\n");
+        let mut hosts = String::from("# Title: Malware\nlocalhost\ncom\n127.0.0.1\n");
         for i in 0..60 {
             hosts.push_str(&format!("evil{i}.example\n"));
         }
         hosts.push_str("<script>bad()</script>\n");
         let abp = String::from_utf8(convert_hosts_list_to_abp(hosts.as_bytes()).unwrap()).unwrap();
         assert!(abp.contains("||evil0.example^$all\n"));
+        assert!(!abp.contains("||localhost^"));
+        assert!(!abp.contains("||com^"));
+        assert!(!abp.contains("||127.0.0.1^"));
         assert!(!abp.contains("script"));
         assert!(convert_hosts_list_to_abp(b"# only comments\n").is_none());
         assert!(!looks_like_resources_json(b"[]"));
