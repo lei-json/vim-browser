@@ -1000,6 +1000,17 @@ pub fn open_window(
 fn configure_network_session(session: &NetworkSession) {
     session.set_itp_enabled(true);
     session.set_tls_errors_policy(webkit6::TLSErrorsPolicy::Fail);
+    if let Some(cookies) = session.cookie_manager() {
+        cookies.set_accept_policy(webkit6::CookieAcceptPolicy::NoThirdParty);
+    }
+}
+
+fn configure_webview_settings(web_view: &WebView, opts: &browser_core::Options) {
+    if let Some(settings) = WebViewExt::settings(web_view) {
+        settings.set_enable_javascript(opts.js_enabled);
+        settings.set_media_playback_requires_user_gesture(!opts.autoplay);
+        settings.set_enable_write_console_messages_to_stdout(false);
+    }
 }
 
 fn session_for(
@@ -1062,10 +1073,7 @@ fn add_tab(
             .user_content_manager(&ucm)
             .build();
         web_view.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
-        if let Some(settings) = WebViewExt::settings(&web_view) {
-            settings.set_enable_javascript(opts.js_enabled);
-            settings.set_media_playback_requires_user_gesture(!opts.autoplay);
-        }
+        configure_webview_settings(&web_view, &opts);
 
         let raw_target = url.unwrap_or_else(|| opts.home_url.clone());
         let target_url = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
@@ -1294,10 +1302,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             };
 
             let (new_tab_id, opts, filters, shield_enabled, stack) = registered;
-            if let Some(settings) = WebViewExt::settings(&new_wv) {
-                settings.set_enable_javascript(opts.js_enabled);
-                settings.set_media_playback_requires_user_gesture(!opts.autoplay);
-            }
+            configure_webview_settings(&new_wv, &opts);
             filters.apply_to_ucm(&ucm, shield_enabled);
             wire_tab_signals(&state, new_tab_id, &new_wv);
             let stack_name = format!("tab-{new_tab_id}");
@@ -1375,6 +1380,18 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let Some(action) = nav_decision.navigation_action() else {
                 return false;
             };
+            let Some(uri) = action.request().and_then(|req| req.uri()) else {
+                return false;
+            };
+            let uri_str = uri.to_string();
+            let current_url = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+            if action.frame_name().is_none() && should_block_navigation(&current_url, &uri_str) {
+                decision.ignore();
+                if let Ok(st) = state.try_borrow() {
+                    set_status(&st, &format!("Blocked navigation to unsafe scheme: {uri_str}"));
+                }
+                return true;
+            }
             if action.is_redirect() || action.frame_name().is_some() {
                 return false;
             }
@@ -1390,10 +1407,6 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             if !intercept {
                 return false;
             }
-            let Some(uri) = action.request().and_then(|req| req.uri()) else {
-                return false;
-            };
-            let uri_str = uri.to_string();
             let Some(rt) = state.try_borrow().ok().map(|st| Rc::clone(&st.runtime)) else {
                 return false;
             };
@@ -1941,6 +1954,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::OpenPicker(source) => open_picker(state, source),
             HostEffect::ToggleShield(arg) => toggle_shield(state, arg),
+            HostEffect::UpdateFilters => update_filters_async(state),
             HostEffect::StartHints(mode) => start_hints(state, mode),
             HostEffect::ClearSession => {
                 let history = Rc::clone(&state.borrow().history);
@@ -3651,6 +3665,59 @@ fn load_sidebar_data(
     }
 }
 
+fn update_filters_async(state: &Rc<RefCell<BrowserState>>) {
+    let paths = {
+        let st = state.borrow();
+        set_status(&st, "Updating adblock filter lists...");
+        st.runtime.paths()
+    };
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let report = crate::blocking::update_filter_lists(&paths.filters_dir, &paths.adblock_cache_dir);
+        let _ = tx.send(report);
+    });
+    let state_ref = Rc::clone(state);
+    glib::timeout_add_local(Duration::from_millis(100), move || match rx.try_recv() {
+        Ok(report) => {
+            if let Ok(st) = state_ref.try_borrow() {
+                if report.errors.is_empty() {
+                    set_status(
+                        &st,
+                        &format!(
+                            "Updated {}/{} filter lists — restart/reload to apply",
+                            report.updated, report.total
+                        ),
+                    );
+                } else {
+                    set_status(
+                        &st,
+                        &format!(
+                            "Updated {}/{} filter lists ({})",
+                            report.updated,
+                            report.total,
+                            report.errors.join("; ")
+                        ),
+                    );
+                }
+            }
+            glib::ControlFlow::Break
+        }
+        Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
+        Err(TryRecvError::Disconnected) => glib::ControlFlow::Break,
+    });
+}
+
+fn should_block_navigation(current_url: &str, target_url: &str) -> bool {
+    let target = target_url.trim().to_ascii_lowercase();
+    if target.starts_with("javascript:") || target.starts_with("data:") {
+        return true;
+    }
+    if target.starts_with("file:") && is_http_or_https(current_url) {
+        return true;
+    }
+    false
+}
+
 fn is_http_or_https(url: &str) -> bool {
     let trimmed = url.trim();
     let bytes = trimmed.as_bytes();
@@ -3696,6 +3763,12 @@ mod tests {
         assert!(!is_secure_for_autofill("http://example.com/login"));
         assert!(!is_secure_for_autofill("javascript:alert(1)"));
         assert!(!is_secure_for_autofill("file:///tmp/login.html"));
+
+        assert!(should_block_navigation("https://example.com/", "javascript:alert(1)"));
+        assert!(should_block_navigation("https://example.com/", "data:text/html,<script>"));
+        assert!(should_block_navigation("https://example.com/", "file:///etc/passwd"));
+        assert!(!should_block_navigation("about:blank", "file:///home/user/doc.html"));
+        assert!(!should_block_navigation("https://example.com/", "https://other.example/"));
     }
 
     #[test]

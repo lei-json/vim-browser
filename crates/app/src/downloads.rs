@@ -152,16 +152,23 @@ impl DownloadTracker {
             {
                 let tracker = Rc::clone(&tracker);
                 download.connect_finished(move |_| {
-                    let filename = {
+                    let info = {
                         let mut entries = tracker.entries.borrow_mut();
                         entries.iter_mut().find(|e| e.id == id).map(|entry| {
                             entry.status = DownloadStatus::Finished;
                             entry.last_pct = 100;
-                            entry.filename.clone()
+                            (entry.filename.clone(), entry.dest.clone())
                         })
                     };
-                    if let Some(filename) = filename {
-                        tracker.notify(&format!("Downloaded {filename}"));
+                    if let Some((filename, dest)) = info {
+                        strip_execute_bits(&dest);
+                        if is_potentially_dangerous_filename(&filename) {
+                            tracker.notify(&format!(
+                                "Downloaded {filename} (WARNING: executable/script file)"
+                            ));
+                        } else {
+                            tracker.notify(&format!("Downloaded {filename}"));
+                        }
                     }
                 });
             }
@@ -221,5 +228,65 @@ impl DownloadTracker {
         for cb in listeners {
             cb(message);
         }
+    }
+}
+
+fn strip_execute_bits(path: &std::path::Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path) {
+            let mode = meta.permissions().mode();
+            let safe = mode & !0o111;
+            if safe != mode {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(safe));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    [
+        ".sh",
+        ".bash",
+        ".zsh",
+        ".appimage",
+        ".desktop",
+        ".bin",
+        ".run",
+        ".elf",
+        ".py",
+        ".pl",
+        ".rb",
+        ".js",
+        ".jar",
+        ".exe",
+        ".msi",
+        ".bat",
+        ".cmd",
+        ".ps1",
+        ".so",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_executable_and_script_download_extensions() {
+        assert!(is_potentially_dangerous_filename("installer.sh"));
+        assert!(is_potentially_dangerous_filename("App.AppImage"));
+        assert!(is_potentially_dangerous_filename("evil.desktop"));
+        assert!(is_potentially_dangerous_filename("payload.EXE"));
+        assert!(!is_potentially_dangerous_filename("notes.pdf"));
+        assert!(!is_potentially_dangerous_filename("photo.png"));
     }
 }

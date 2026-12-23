@@ -19,6 +19,106 @@ const MANIFEST_FILENAME: &str = "manifest.tsv";
 const ADBLOCK_EXT_LIB: &str = "libbrowser_adblock.so";
 const ADBLOCK_CACHE_DATA_FILENAME: &str = "engine.dat";
 const ADBLOCK_CACHE_STAMP_FILENAME: &str = "engine.stamp";
+const FILTER_MAX_BYTES: &str = "20971520";
+
+const FILTER_SOURCES: &[(&str, &str)] = &[
+    ("easylist-raw.txt", "https://easylist.to/easylist/easylist.txt"),
+    ("easyprivacy-raw.txt", "https://easylist.to/easylist/easyprivacy.txt"),
+    (
+        "peterlowe-raw.txt",
+        "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
+    ),
+];
+
+pub struct FilterUpdateReport {
+    pub updated: usize,
+    pub total: usize,
+    pub errors: Vec<String>,
+}
+
+/// Downloads official HTTPS-only ABP filter lists using `curl`, validates each
+/// response before atomically replacing existing files (`0600`), and rebuilds
+/// the serialized adblock engine cache.
+pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdateReport {
+    let _ = fs::create_dir_all(filters_dir);
+    let _ = fs::create_dir_all(cache_dir);
+
+    let mut updated = 0usize;
+    let mut errors = Vec::new();
+    for &(filename, url) in FILTER_SOURCES {
+        let output = std::process::Command::new("curl")
+            .args([
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "-fsSL",
+                "--max-time",
+                "30",
+                "--max-filesize",
+                FILTER_MAX_BYTES,
+                url,
+            ])
+            .output();
+        match output {
+            Ok(out) if out.status.success() => {
+                if !looks_like_filter_list(&out.stdout) {
+                    errors.push(format!("{filename}: invalid filter content"));
+                    continue;
+                }
+                let dest = filters_dir.join(filename);
+                if let Err(err) = write_bytes_atomic(&dest, &out.stdout) {
+                    errors.push(format!("{filename}: write failed ({err})"));
+                    continue;
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+                }
+                updated += 1;
+            }
+            Ok(out) => {
+                errors.push(format!("{filename}: curl exited with {}", out.status));
+            }
+            Err(err) => {
+                errors.push(format!("{filename}: failed to run curl ({err})"));
+            }
+        }
+    }
+
+    if updated > 0 {
+        refresh_adblock_engine_cache(filters_dir, cache_dir, false);
+    }
+    FilterUpdateReport {
+        updated,
+        total: FILTER_SOURCES.len(),
+        errors,
+    }
+}
+
+fn looks_like_filter_list(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut lines = 0usize;
+    let mut saw_marker = false;
+    for line in text.lines() {
+        lines += 1;
+        let trimmed = line.trim_start();
+        if !saw_marker
+            && (trimmed.starts_with("[Adblock")
+                || trimmed.starts_with("! ")
+                || trimmed.starts_with("||")
+                || trimmed.contains("##"))
+        {
+            saw_marker = true;
+        }
+        if lines >= 100 && saw_marker {
+            return true;
+        }
+    }
+    false
+}
 
 enum FilterSource {
     Static(&'static [u8]),
@@ -627,5 +727,19 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_downloaded_filter_lists_and_rejects_html() {
+        let mut valid = String::from("[Adblock Plus 2.0]\n! Title: Test\n");
+        for i in 0..120 {
+            valid.push_str(&format!("||tracker{i}.example^\n"));
+        }
+        assert!(looks_like_filter_list(valid.as_bytes()));
+
+        let html = "<!doctype html><html><body>".repeat(20);
+        assert!(!looks_like_filter_list(html.as_bytes()));
+        assert!(!looks_like_filter_list(b"||tiny.example^\n"));
+        assert!(!looks_like_filter_list(&[0xff, 0xfe, 0xfd]));
     }
 }
