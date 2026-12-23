@@ -132,6 +132,8 @@ struct BrowserState {
     session_coord: Rc<SessionCoordinator>,
     window_id: i64,
     picker: Rc<Picker>,
+    top_bar: GtkBox,
+    bottom_bar: GtkBox,
     sidebar: Rc<Sidebar>,
     which_key: Rc<WhichKey>,
     mode_label: Label,
@@ -167,6 +169,8 @@ struct BrowserState {
     restoring_session: bool,
     last_blocked_permission: Option<(String, PermissionKind)>,
     inspector_open: HashMap<u64, bool>,
+    chrome_fullscreen: bool,
+    sidebar_was_open: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -323,6 +327,8 @@ pub fn open_window(
         download_listener_id: 0,
         session_coord: Rc::clone(&session_coord),
         window_id,
+        top_bar: top_bar.clone(),
+        bottom_bar: bottom_bar.clone(),
         picker: Rc::clone(&picker),
         sidebar: Rc::clone(&sidebar),
         which_key: Rc::clone(&which_key),
@@ -359,7 +365,18 @@ pub fn open_window(
         restoring_session: false,
         last_blocked_permission: None,
         inspector_open: HashMap::new(),
+        chrome_fullscreen: false,
+        sidebar_was_open: false,
     }));
+
+    // Keep browser chrome hidden whenever the window enters fullscreen
+    // (covers F11, HTML5 video fullscreen, and WM fullscreen).
+    {
+        let state = Rc::clone(&state);
+        window.connect_fullscreened_notify(move |win| {
+            set_chrome_fullscreen(&state, win.is_fullscreen());
+        });
+    }
 
     // Ensure initial mode pill classes and locked entry state are applied.
     {
@@ -1293,6 +1310,26 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     }
     {
         let state = Rc::clone(state);
+        web_view.connect_enter_fullscreen(move |_| {
+            set_chrome_fullscreen(&state, true);
+            false
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_leave_fullscreen(move |_| {
+            let win_fullscreen = state
+                .try_borrow()
+                .ok()
+                .is_some_and(|st| st.window.is_fullscreen());
+            if !win_fullscreen {
+                set_chrome_fullscreen(&state, false);
+            }
+            false
+        });
+    }
+    {
+        let state = Rc::clone(state);
         web_view.connect_close(move |_| {
             close_tab_by_id(&state, tab_id);
         });
@@ -1748,10 +1785,13 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::ToggleFullscreen => {
                 let win = state.borrow().window.clone();
-                if win.is_fullscreen() {
-                    win.unfullscreen();
-                } else {
+                let next = !win.is_fullscreen();
+                if next {
+                    set_chrome_fullscreen(state, true);
                     win.fullscreen();
+                } else {
+                    win.unfullscreen();
+                    set_chrome_fullscreen(state, false);
                 }
             }
             HostEffect::ToggleDevTools => {
@@ -3485,6 +3525,37 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
             handle_password_command(state, mode);
         }
         SidebarEntry::Static => {}
+    }
+}
+
+fn set_chrome_fullscreen(state: &Rc<RefCell<BrowserState>>, fullscreen: bool) {
+    let close_overlays = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        if st.chrome_fullscreen == fullscreen {
+            return;
+        }
+        st.chrome_fullscreen = fullscreen;
+        if fullscreen {
+            st.sidebar_was_open = st.sidebar.is_visible();
+            st.top_bar.set_visible(false);
+            st.bottom_bar.set_visible(false);
+            st.sidebar.container.set_visible(false);
+            Some((Rc::clone(&st.picker), Rc::clone(&st.which_key)))
+        } else {
+            st.top_bar.set_visible(true);
+            st.bottom_bar.set_visible(true);
+            if st.sidebar_was_open {
+                st.sidebar.container.set_visible(true);
+                st.sidebar_was_open = false;
+            }
+            None
+        }
+    };
+    if let Some((picker, which_key)) = close_overlays {
+        picker.close();
+        which_key.close();
     }
 }
 
