@@ -1,0 +1,26 @@
+pkgbase = vim-browser
+	pkgdesc = Minimal Wayland/GTK4/WebKitGTK browser with LuaJIT config and native adblocking
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/lei-json/vim-browser
+	arch = x86_64
+	license = MIT
+	makedepends = cargo
+	depends = webkitgtk-6.0
+	depends = gtk4
+	depends = luajit
+	depends = sqlite
+	depends = curl
+	depends = glibc
+	depends = gcc-libs
+	optdepends = rbw: Bitwarden CLI password manager adapter
+	optdepends = bitwarden-cli: official Bitwarden CLI password manager adapter
+	optdepends = pass: standard Unix password store adapter
+	optdepends = keepassxc: KeePassXC CLI password manager adapter
+	optdepends = libsecret: secret-tool password manager adapter
+	optdepends = python: for scripts/update-filters.py
+	options = !debug
+	source = vim-browser-0.1.0.tar.gz::https://github.com/lei-json/vim-browser/archive/refs/tags/v0.1.0.tar.gz
+	sha256sums = 34b915309bc0f8ddabea344965ff97e236d355f8717370a680c4901b59c38456
+
+pkgname = vim-browser
