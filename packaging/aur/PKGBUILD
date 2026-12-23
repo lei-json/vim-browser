@@ -53,6 +53,7 @@ package() {
   install -Dm755 "target/release/libbrowser_adblock.so" "${pkgdir}/usr/lib/vim-browser/libbrowser_adblock.so"
   install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
   install -Dm644 "packaging/io.github.lei_json.vim_browser.desktop" "${pkgdir}/usr/share/applications/io.github.lei_json.vim_browser.desktop"
+  install -Dm644 "packaging/io.github.lei_json.vim_browser.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/io.github.lei_json.vim_browser.svg"
   install -Dm755 "scripts/update-filters.py" "${pkgdir}/usr/share/vim-browser/update-filters.py"
   install -Dm644 "examples/init.lua" "${pkgdir}/usr/share/doc/${pkgname}/init.lua"
   install -Dm644 "BROWSER.md" "${pkgdir}/usr/share/doc/${pkgname}/BROWSER.md"
