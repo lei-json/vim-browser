@@ -4,7 +4,7 @@ edition.workspace = true
 version.workspace = true
 
 [[bin]]
-name = "browser"
+name = "vim-browser"
 path = "src/main.rs"
 
 [dependencies]

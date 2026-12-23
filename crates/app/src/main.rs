@@ -18,7 +18,7 @@ use browser_core::{BrowserRuntime, HistoryStore, XdgPaths};
 use gtk4::Application;
 use gtk4::prelude::*;
 
-const APP_ID: &str = "dev.local.browser";
+const APP_ID: &str = "io.github.lei_json.vim_browser";
 
 fn main() {
     if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {

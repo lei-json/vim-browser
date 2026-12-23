@@ -1,0 +1,58 @@
+# Maintainer: jasonlei
+pkgname=vim-browser-git
+pkgver=r0.0000000
+pkgrel=1
+pkgdesc="Minimal Wayland/GTK4/WebKitGTK browser with LuaJIT config and native adblocking"
+arch=('x86_64')
+url="https://github.com/lei-json/vim-browser"
+license=('MIT')
+depends=('webkitgtk-6.0' 'gtk4' 'luajit' 'sqlite' 'curl' 'glibc' 'gcc-libs')
+makedepends=('cargo' 'git')
+optdepends=(
+  'rbw: Bitwarden CLI password manager adapter'
+  'bitwarden-cli: official Bitwarden CLI password manager adapter'
+  'pass: standard Unix password store adapter'
+  'keepassxc: KeePassXC CLI password manager adapter'
+  'libsecret: secret-tool password manager adapter'
+  'python: for scripts/update-filters.py'
+)
+provides=('vim-browser')
+conflicts=('vim-browser')
+source=("${pkgname}::git+https://github.com/lei-json/vim-browser.git")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "${srcdir}/${pkgname}"
+  printf "r%s.%s" "$(git rev-list --count HEAD)" "$(git rev-parse --short=7 HEAD)"
+}
+
+prepare() {
+  cd "${srcdir}/${pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
+}
+
+build() {
+  cd "${srcdir}/${pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "${srcdir}/${pkgname}"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "${srcdir}/${pkgname}"
+  install -Dm755 "target/release/vim-browser" "${pkgdir}/usr/bin/vim-browser"
+  install -Dm755 "target/release/libbrowser_adblock.so" "${pkgdir}/usr/lib/vim-browser/libbrowser_adblock.so"
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm644 "packaging/io.github.lei_json.vim_browser.desktop" "${pkgdir}/usr/share/applications/io.github.lei_json.vim_browser.desktop"
+  install -Dm755 "scripts/update-filters.py" "${pkgdir}/usr/share/vim-browser/update-filters.py"
+  install -Dm644 "examples/init.lua" "${pkgdir}/usr/share/doc/${pkgname}/init.lua"
+  install -Dm644 "BROWSER.md" "${pkgdir}/usr/share/doc/${pkgname}/BROWSER.md"
+}

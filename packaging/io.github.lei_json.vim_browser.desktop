@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Vim Browser
+Comment=Minimal Linux browser with LuaJIT config, Firefox keybinds, and native adblocking
+Exec=vim-browser %u
+Terminal=false
+Type=Application
+Categories=Network;WebBrowser;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupWMClass=io.github.lei_json.vim_browser

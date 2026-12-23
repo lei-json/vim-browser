@@ -901,15 +901,26 @@ fn write_hosts_atomic(path: &Path, hosts: &[String]) -> std::io::Result<()> {
     write_bytes_atomic(path, content.as_bytes())
 }
 
+const SYSTEM_EXT_DIR: &str = "/usr/lib/vim-browser";
+
 pub fn find_adblock_extension_dir(paths: &XdgPaths) -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    find_adblock_extension_dir_in(paths, exe_dir.as_deref())
+    find_adblock_extension_dir_in(paths, exe_dir.as_deref(), Some(Path::new(SYSTEM_EXT_DIR)))
 }
 
-fn find_adblock_extension_dir_in(paths: &XdgPaths, exe_dir: Option<&Path>) -> Option<PathBuf> {
+fn find_adblock_extension_dir_in(
+    paths: &XdgPaths,
+    exe_dir: Option<&Path>,
+    system_dir: Option<&Path>,
+) -> Option<PathBuf> {
     if let Some(dir) = exe_dir
+        && dir.join(ADBLOCK_EXT_LIB).is_file()
+    {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(dir) = system_dir
         && dir.join(ADBLOCK_EXT_LIB).is_file()
     {
         return Some(dir.to_path_buf());
@@ -1187,27 +1198,40 @@ mod tests {
             base.join("cache"),
         );
         let exe_dir = base.join("bin");
+        let sys_dir = base.join("lib");
         fs::create_dir_all(&exe_dir).unwrap();
-        assert_eq!(find_adblock_extension_dir_in(&paths, Some(&exe_dir)), None);
+        fs::create_dir_all(&sys_dir).unwrap();
+        assert_eq!(
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            None
+        );
 
         fs::write(exe_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
             Some(exe_dir.clone())
         );
 
+        fs::write(sys_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
         fs::create_dir_all(&paths.extensions_dir).unwrap();
         fs::write(paths.extensions_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
-        // exe_dir takes precedence over user-writable extensions_dir.
+        // exe_dir takes precedence over system_dir and user-writable extensions_dir.
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
             Some(exe_dir.clone())
         );
 
-        // Falls back to extensions_dir when exe_dir does not contain the extension.
+        // system_dir takes precedence over user-writable extensions_dir.
         fs::remove_file(exe_dir.join(ADBLOCK_EXT_LIB)).unwrap();
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            Some(sys_dir.clone())
+        );
+
+        // Falls back to extensions_dir when neither exe_dir nor system_dir contains the extension.
+        fs::remove_file(sys_dir.join(ADBLOCK_EXT_LIB)).unwrap();
+        assert_eq!(
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
             Some(paths.extensions_dir.clone())
         );
 
