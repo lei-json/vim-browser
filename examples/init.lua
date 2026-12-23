@@ -21,10 +21,13 @@ b.opt.autoplay = false
 -- end, { desc = "Open fuzzy picker" })
 
 -- Optional convenience actions (unbound by default; map to any keys you like).
--- Note: binding <Leader>... chords switches <Space> into which-key prefix mode.
+-- Note: <C-b>/<C-S-o>/<C-S-b> toggle bookmarks, <C-h> toggles history, and
+-- <C-j> toggles downloads (all in the searchable left tree-sitter sidebar).
+-- Binding <Leader>... chords switches <Space> into which-key prefix mode.
 -- b.keymap.set("n", "<Leader>eb", "toggle_bookmarks_sidebar", { desc = "Toggle bookmarks sidebar" })
 -- b.keymap.set("n", "<Leader>eh", "toggle_history_sidebar", { desc = "Toggle history sidebar" })
 -- b.keymap.set("n", "<Leader>ep", "toggle_passwords_sidebar", { desc = "Toggle passwords sidebar" })
+-- b.keymap.set("n", "<Leader>ed", "toggle_downloads_sidebar", { desc = "Toggle downloads sidebar" })
 -- b.keymap.set("n", "<Leader>pf", "pw_fill", { desc = "Autofill login" })
 -- b.keymap.set("n", "<Leader>pu", "pw_user", { desc = "Autofill username" })
 -- b.keymap.set("n", "<Leader>pc", "pw_copy", { desc = "Copy password (30s auto-clear)" })

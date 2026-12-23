@@ -382,14 +382,23 @@ pub fn open_window(
         state.borrow_mut().filter_listener_id = listener_id;
     }
 
-    // Surface download progress, completion, and failures in the status line.
+    // Surface download progress, completion, and failures in the status line
+    // and refresh the downloads sidebar when open.
     {
         let weak_state = Rc::downgrade(&state);
         let listener_id = downloads.add_listener(move |msg| {
-            if let Some(state_rc) = weak_state.upgrade()
-                && let Ok(st) = state_rc.try_borrow()
-            {
+            let Some(state_rc) = weak_state.upgrade() else {
+                return;
+            };
+            let refresh_downloads = {
+                let Ok(st) = state_rc.try_borrow() else {
+                    return;
+                };
                 set_status(&st, msg);
+                st.sidebar.is_visible() && st.sidebar.active_kind() == Some(SidebarKind::Downloads)
+            };
+            if refresh_downloads {
+                render_sidebar(&state_rc, SidebarKind::Downloads, false);
             }
         });
         state.borrow_mut().download_listener_id = listener_id;
@@ -512,7 +521,7 @@ pub fn open_window(
         });
     }
 
-    // Left Neo-tree-style sidebar close and row activation.
+    // Left Neo-tree-style sidebar close, live search filter, and row activation.
     {
         let state = Rc::clone(&state);
         sidebar.close_btn.connect_clicked(move |_| {
@@ -527,6 +536,12 @@ pub fn open_window(
             if let Some(wv) = wv {
                 wv.grab_focus();
             }
+        });
+    }
+    {
+        let state = Rc::clone(&state);
+        sidebar.search_entry.connect_changed(move |_| {
+            refresh_sidebar_if_open(&state);
         });
     }
     {
@@ -566,6 +581,11 @@ pub fn open_window(
                         wv.grab_focus();
                     }
                 }
+                SidebarEntry::CopyText(text) => {
+                    let win = state.borrow().window.clone();
+                    win.clipboard().set_text(&text);
+                    set_status(&state.borrow(), &format!("Copied {text}"));
+                }
                 SidebarEntry::PasswordAction(mode) => {
                     handle_password_command(&state, mode);
                 }
@@ -584,17 +604,19 @@ pub fn open_window(
                 return Propagation::Proceed;
             };
 
-            let (picker_open, entry_focused, cmd_focused, find_focused, mode, rt) = {
+            let (picker_open, entry_focused, cmd_focused, find_focused, sb_search_focused, mode, rt) = {
                 let st = state.borrow();
                 let picker_open = st.picker.is_visible();
                 let cmd_focused = st.command_entry.has_focus();
                 let find_focused = st.find_entry.has_focus();
-                let focused = cmd_focused || find_focused;
+                let sb_search_focused = st.sidebar.search_entry.has_focus();
+                let focused = cmd_focused || find_focused || sb_search_focused;
                 (
                     picker_open,
                     focused,
                     cmd_focused,
                     find_focused,
+                    sb_search_focused,
                     st.mode,
                     Rc::clone(&st.runtime),
                 )
@@ -672,6 +694,24 @@ pub fn open_window(
                     }
                 }
                 if chord.mods.is_empty() && chord.key == Key::Escape {
+                    if sb_search_focused {
+                        let (had_query, sidebar, wv) = {
+                            let mut st = state.borrow_mut();
+                            let had_query = !st.sidebar.search_entry.text().is_empty();
+                            if had_query {
+                                st.sidebar.search_entry.set_text("");
+                            }
+                            set_mode(&mut st, Mode::Normal);
+                            let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                            (had_query, Rc::clone(&st.sidebar), wv)
+                        };
+                        if had_query {
+                            sidebar.list_box.grab_focus();
+                        } else if let Some(wv) = wv {
+                            wv.grab_focus();
+                        }
+                        return Propagation::Stop;
+                    }
                     let (fc, was_links_only, wv) = {
                         let mut st = state.borrow_mut();
                         let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
@@ -708,7 +748,7 @@ pub fn open_window(
                 }
                 let typing_allowed = mode == Mode::Insert
                     || (mode == Mode::Command && cmd_focused)
-                    || (mode == Mode::Find && find_focused);
+                    || (mode == Mode::Find && (find_focused || sb_search_focused));
                 if typing_allowed {
                     return Propagation::Proceed;
                 }
@@ -749,6 +789,28 @@ pub fn open_window(
                     return Propagation::Stop;
                 }
                 return Propagation::Stop;
+            }
+
+            if mode == Mode::Normal && chord.mods.is_empty() && chord.key == Key::Char('/') {
+                let search_entry = {
+                    let mut st = state.borrow_mut();
+                    let sidebar_focused = st.sidebar.is_visible()
+                        && gtk4::prelude::GtkWindowExt::focus(&st.window).is_some_and(|w| {
+                            w == st.sidebar.container.clone().upcast::<gtk4::Widget>()
+                                || w.is_ancestor(&st.sidebar.container)
+                        });
+                    if sidebar_focused {
+                        set_mode(&mut st, Mode::Find);
+                        Some(st.sidebar.search_entry.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(entry) = search_entry {
+                    entry.grab_focus();
+                    entry.set_position(-1);
+                    return Propagation::Stop;
+                }
             }
 
             if mode == Mode::Normal && chord.mods.is_empty() && chord.key == Key::Escape {
@@ -1802,13 +1864,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     Err(err) => set_status(&state.borrow(), &format!("Session clear failed: {err}")),
                 }
             }
-            HostEffect::OpenDownloads => {
-                let (win, report) = {
-                    let st = state.borrow();
-                    (st.window.clone(), st.downloads.format_report())
-                };
-                show_text_window(&win, "Downloads", &report);
-            }
             HostEffect::SavePage => save_active_page(state),
             HostEffect::PrintPage => {
                 let target = {
@@ -2178,6 +2233,17 @@ fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
 }
 
 fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
+    match source {
+        PickerSource::Bookmarks => {
+            toggle_sidebar(state, SidebarKind::Bookmarks);
+            return;
+        }
+        PickerSource::History => {
+            toggle_sidebar(state, SidebarKind::History);
+            return;
+        }
+        PickerSource::All => {}
+    }
     cancel_hints_if_active(state);
     clear_link_find_if_active(state);
     let (picker, history, tab_items) = {
@@ -3091,6 +3157,7 @@ fn set_mode(st: &mut BrowserState, mode: Mode) {
     sync_entry_editability(&st.picker.entry, insert);
     sync_entry_editability(&st.command_entry, insert || cmd);
     sync_entry_editability(&st.find_entry, insert || find);
+    sync_entry_editability(&st.sidebar.search_entry, insert || find);
     st.runtime.set_mode(mode);
 }
 
@@ -3353,7 +3420,7 @@ fn refresh_sidebar_if_open(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bool) {
-    let (sidebar, history, runtime, active_url) = {
+    let (sidebar, history, downloads, runtime, active_url) = {
         let st = state.borrow();
         let url = st
             .tabs
@@ -3363,11 +3430,12 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
         (
             Rc::clone(&st.sidebar),
             Rc::clone(&st.history),
+            Rc::clone(&st.downloads),
             Rc::clone(&st.runtime),
             url,
         )
     };
-    let data = load_sidebar_data(&history, &runtime, &active_url, kind);
+    let data = load_sidebar_data(&history, &downloads, &runtime, &active_url, kind);
     if show {
         sidebar.show(kind, data);
     } else {
@@ -3377,6 +3445,7 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
 
 fn load_sidebar_data(
     history: &HistoryStore,
+    downloads: &DownloadTracker,
     runtime: &BrowserRuntime,
     active_url: &str,
     kind: SidebarKind,
@@ -3403,6 +3472,10 @@ fn load_sidebar_data(
                     .is_some_and(|s| !s.trim().is_empty()),
             })
         }
+        SidebarKind::Downloads => SidebarData::Downloads {
+            dir: downloads.downloads_dir(),
+            items: downloads.snapshot(),
+        },
     }
 }
 

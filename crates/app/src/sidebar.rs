@@ -1,16 +1,21 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use browser_core::{BookmarkEntry, HistoryEntry, PasswordMode, SidebarKind, host_from_url};
+use browser_core::{
+    BookmarkEntry, HistoryEntry, PasswordMode, SidebarKind, fuzzy_score, host_from_url,
+};
 use gtk4::glib::markup_escape_text;
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow,
+    Align, Box as GtkBox, Button, Entry, Label, ListBox, ListBoxRow, Orientation, ScrolledWindow,
     SelectionMode,
 };
+
+use crate::downloads::{DownloadItem, DownloadState};
 
 const SIDEBAR_WIDTH: i32 = 340;
 const SIDEBAR_HISTORY_LIMIT: usize = 200;
@@ -28,6 +33,7 @@ const FG_PUNCT: &str = "#888888";
 pub enum SidebarEntry {
     Group { key: String },
     OpenUrl(String),
+    CopyText(String),
     PasswordAction(PasswordMode),
     Static,
 }
@@ -44,12 +50,17 @@ pub enum SidebarData {
     Bookmarks(Vec<BookmarkEntry>),
     History(Vec<HistoryEntry>),
     Passwords(PasswordSidebarMeta),
+    Downloads {
+        dir: PathBuf,
+        items: Vec<DownloadItem>,
+    },
 }
 
 pub struct Sidebar {
     pub container: GtkBox,
     header_label: Label,
     pub close_btn: Button,
+    pub search_entry: Entry,
     pub list_box: ListBox,
     active_kind: Cell<Option<SidebarKind>>,
     collapsed_groups: RefCell<HashSet<String>>,
@@ -79,6 +90,18 @@ impl Sidebar {
         header_row.append(&header_label);
         header_row.append(&close_btn);
 
+        let search_row = GtkBox::new(Orientation::Horizontal, 0);
+        search_row.add_css_class("sidebar-search");
+        let search_prefix = Label::new(Some("/"));
+        search_prefix.add_css_class("sidebar-search-prefix");
+        let search_entry = Entry::builder().hexpand(true).build();
+        search_entry.set_has_frame(false);
+        search_entry.set_tooltip_text(Some("Filter tree (press / or i)"));
+        search_entry.add_css_class("nvim-cmdline");
+        search_entry.set_editable(false);
+        search_row.append(&search_prefix);
+        search_row.append(&search_entry);
+
         let list_box = ListBox::new();
         list_box.add_css_class("sidebar-list");
         list_box.set_selection_mode(SelectionMode::Single);
@@ -93,12 +116,14 @@ impl Sidebar {
         scroll.add_css_class("nvim-scroll");
 
         container.append(&header_row);
+        container.append(&search_row);
         container.append(&scroll);
 
         Rc::new(Self {
             container,
             header_label,
             close_btn,
+            search_entry,
             list_box,
             active_kind: Cell::new(None),
             collapsed_groups: RefCell::new(HashSet::new()),
@@ -117,6 +142,7 @@ impl Sidebar {
     pub fn close(&self) {
         self.active_kind.set(None);
         self.container.set_visible(false);
+        self.search_entry.set_text("");
         self.clear_rows();
         self.entries.borrow_mut().clear();
     }
@@ -142,24 +168,35 @@ impl Sidebar {
         self.clear_rows();
         let mut entries = Vec::new();
         let collapsed = self.collapsed_groups.borrow();
+        let raw_query = self.search_entry.text().to_string();
+        let query = raw_query.trim();
+        let _ = kind;
 
         match data {
             SidebarData::Bookmarks(items) => {
-                self.header_label.set_markup(&span(
-                    FG_COMMENT,
-                    false,
-                    &format!("-- bookmarks ({})", items.len()),
-                ));
+                let total = items.len();
+                let filtered = filter_bookmarks(&items, query);
+                let header = if query.is_empty() {
+                    format!("-- bookmarks ({total})")
+                } else {
+                    format!("-- bookmarks ({}/{total})", filtered.len())
+                };
+                self.header_label.set_markup(&span(FG_COMMENT, false, &header));
                 self.append_row(
                     &format!("{} {}", span(PURPLE, true, "bookmarks"), span(FG_PUNCT, false, "= {")),
                     SidebarEntry::Static,
                     &mut entries,
                     false,
                 );
-                let groups = group_bookmarks_by_host(&items);
+                let groups = group_bookmarks_by_host(&filtered);
                 if groups.is_empty() {
+                    let msg = if query.is_empty() {
+                        "-- empty (use :bookmark or <C-d>)"
+                    } else {
+                        "-- no matching bookmarks"
+                    };
                     self.append_row(
-                        &format!("  {}", span(FG_COMMENT, false, "-- empty (use :bookmark or <C-d>)")),
+                        &format!("  {}", span(FG_COMMENT, false, msg)),
                         SidebarEntry::Static,
                         &mut entries,
                         false,
@@ -167,7 +204,7 @@ impl Sidebar {
                 } else {
                     for (host, list) in groups {
                         let key = format!("b:{host}");
-                        let is_collapsed = collapsed.contains(&key);
+                        let is_collapsed = query.is_empty() && collapsed.contains(&key);
                         let glyph = if is_collapsed { "▸" } else { "▾" };
                         let group_markup = format!(
                             "  {} {} {}",
@@ -206,11 +243,14 @@ impl Sidebar {
                 self.append_row(&span(FG_PUNCT, false, "}"), SidebarEntry::Static, &mut entries, false);
             }
             SidebarData::History(items) => {
-                self.header_label.set_markup(&span(
-                    FG_COMMENT,
-                    false,
-                    &format!("-- history ({})", items.len()),
-                ));
+                let total = items.len();
+                let filtered = filter_history(&items, query);
+                let header = if query.is_empty() {
+                    format!("-- history ({total})")
+                } else {
+                    format!("-- history ({}/{total})", filtered.len())
+                };
+                self.header_label.set_markup(&span(FG_COMMENT, false, &header));
                 self.append_row(
                     &format!("{} {}", span(PURPLE, true, "history"), span(FG_PUNCT, false, "= {")),
                     SidebarEntry::Static,
@@ -218,10 +258,15 @@ impl Sidebar {
                     false,
                 );
                 let now = unix_now();
-                let groups = group_history_by_recency(&items, now);
+                let groups = group_history_by_recency(&filtered, now);
                 if groups.is_empty() {
+                    let msg = if query.is_empty() {
+                        "-- no history yet"
+                    } else {
+                        "-- no matching history"
+                    };
                     self.append_row(
-                        &format!("  {}", span(FG_COMMENT, false, "-- no history yet")),
+                        &format!("  {}", span(FG_COMMENT, false, msg)),
                         SidebarEntry::Static,
                         &mut entries,
                         false,
@@ -229,7 +274,7 @@ impl Sidebar {
                 } else {
                     for (bucket, list) in groups {
                         let key = format!("h:{bucket}");
-                        let is_collapsed = collapsed.contains(&key);
+                        let is_collapsed = query.is_empty() && collapsed.contains(&key);
                         let glyph = if is_collapsed { "▸" } else { "▾" };
                         let group_markup = format!(
                             "  {} {} {}",
@@ -283,7 +328,6 @@ impl Sidebar {
             SidebarData::Passwords(meta) => {
                 self.header_label
                     .set_markup(&span(FG_COMMENT, false, "-- passwords (masked)"));
-                let _ = kind;
                 let str_val = |v: &str| {
                     format!(
                         "{}{}{}",
@@ -399,12 +443,23 @@ impl Sidebar {
                     &mut entries,
                     false,
                 );
-                for (branch, cmd_label, desc, mode) in [
-                    ("├─", ":pw fill", "autofill login", PasswordMode::Fill),
-                    ("├─", ":pw user", "autofill username", PasswordMode::User),
-                    ("├─", ":pw copy", "copy (30s clear)", PasswordMode::Copy),
-                    ("└─", ":pw gen 16", "generate CSPRNG", PasswordMode::Generate(None)),
-                ] {
+                let actions = [
+                    (":pw fill", "autofill login", PasswordMode::Fill),
+                    (":pw user", "autofill username", PasswordMode::User),
+                    (":pw copy", "copy (30s clear)", PasswordMode::Copy),
+                    (":pw gen 16", "generate CSPRNG", PasswordMode::Generate(None)),
+                ];
+                let matching: Vec<_> = actions
+                    .into_iter()
+                    .filter(|(cmd, desc, _)| {
+                        query.is_empty()
+                            || fuzzy_score(query, cmd).is_some()
+                            || fuzzy_score(query, desc).is_some()
+                    })
+                    .collect();
+                let last_idx = matching.len().saturating_sub(1);
+                for (i, (cmd_label, desc, mode)) in matching.into_iter().enumerate() {
+                    let branch = if i == last_idx { "└─" } else { "├─" };
                     let markup = format!(
                         "    {} {} {} {}",
                         span(FG_COMMENT, false, branch),
@@ -431,6 +486,110 @@ impl Sidebar {
                     &mut entries,
                     false,
                 );
+            }
+            SidebarData::Downloads { dir, items } => {
+                let total = items.len();
+                let filtered = filter_downloads(&items, query);
+                let header = if query.is_empty() {
+                    format!("-- downloads ({total})")
+                } else {
+                    format!("-- downloads ({}/{total})", filtered.len())
+                };
+                self.header_label.set_markup(&span(FG_COMMENT, false, &header));
+                let dir_str = dir.to_string_lossy();
+                self.append_row(
+                    &format!("{} {}", span(PURPLE, true, "downloads"), span(FG_PUNCT, false, "= {")),
+                    SidebarEntry::Static,
+                    &mut entries,
+                    false,
+                );
+                self.append_row(
+                    &format!(
+                        "  {} {} {}{}{}{}",
+                        span(CYAN, false, "dir"),
+                        span(FG_PUNCT, false, "="),
+                        span(FG_PUNCT, false, "\""),
+                        span(GREEN, false, &dir_str),
+                        span(FG_PUNCT, false, "\""),
+                        span(FG_PUNCT, false, ","),
+                    ),
+                    SidebarEntry::CopyText(dir_str.into_owned()),
+                    &mut entries,
+                    true,
+                );
+                let groups = group_downloads_by_state(&filtered);
+                if groups.is_empty() {
+                    let msg = if query.is_empty() {
+                        "-- no downloads yet"
+                    } else {
+                        "-- no matching downloads"
+                    };
+                    self.append_row(
+                        &format!("  {}", span(FG_COMMENT, false, msg)),
+                        SidebarEntry::Static,
+                        &mut entries,
+                        false,
+                    );
+                } else {
+                    for (bucket, list) in groups {
+                        let key = format!("d:{bucket}");
+                        let is_collapsed = query.is_empty() && collapsed.contains(&key);
+                        let glyph = if is_collapsed { "▸" } else { "▾" };
+                        let bucket_color = match bucket {
+                            "active" => AMBER,
+                            "finished" => GREEN,
+                            _ => PINK,
+                        };
+                        let group_markup = format!(
+                            "  {} {} {}",
+                            span(FG_PUNCT, false, glyph),
+                            span(bucket_color, true, bucket),
+                            span(FG_COMMENT, false, &format!("({})", list.len())),
+                        );
+                        self.append_row(
+                            &group_markup,
+                            SidebarEntry::Group { key },
+                            &mut entries,
+                            true,
+                        );
+                        if !is_collapsed {
+                            let last_idx = list.len().saturating_sub(1);
+                            for (i, item) in list.iter().enumerate() {
+                                let branch = if i == last_idx { "└─" } else { "├─" };
+                                let badge = match &item.state {
+                                    DownloadState::Active(pct) => {
+                                        span(AMBER, true, &format!("[{pct:>3}%]"))
+                                    }
+                                    DownloadState::Finished => span(GREEN, true, "[done]"),
+                                    DownloadState::Failed(_) => span(PINK, true, "[fail]"),
+                                };
+                                let dest_str = item.dest.to_string_lossy().into_owned();
+                                let extra = match &item.state {
+                                    DownloadState::Failed(err) => {
+                                        format!(" {} {}", span(FG_COMMENT, false, "--"), span(PINK, false, err))
+                                    }
+                                    _ => String::new(),
+                                };
+                                let markup = format!(
+                                    "    {} {} {}{}{}{}",
+                                    span(FG_COMMENT, false, branch),
+                                    badge,
+                                    span(FG_PUNCT, false, " \""),
+                                    span(FG_BRIGHT, false, &item.filename),
+                                    span(FG_PUNCT, false, "\""),
+                                    extra,
+                                );
+                                self.append_row(
+                                    &markup,
+                                    SidebarEntry::CopyText(dest_str),
+                                    &mut entries,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+                self.append_row(&span(FG_PUNCT, false, "}"), SidebarEntry::Static, &mut entries, false);
             }
         }
 
@@ -468,6 +627,10 @@ impl Sidebar {
                 row.add_css_class("sidebar-leaf");
                 row.set_tooltip_text(Some(url));
             }
+            SidebarEntry::CopyText(text) => {
+                row.add_css_class("sidebar-leaf");
+                row.set_tooltip_text(Some(&format!("Click to copy path:\n{text}")));
+            }
             SidebarEntry::PasswordAction(_) => row.add_css_class("sidebar-leaf"),
             SidebarEntry::Static => row.add_css_class("sidebar-static"),
         }
@@ -497,8 +660,38 @@ fn display_title<'a>(title: &'a str, url: &'a str) -> &'a str {
     if trimmed.is_empty() { url } else { trimmed }
 }
 
-fn group_bookmarks_by_host(items: &[BookmarkEntry]) -> BTreeMap<String, Vec<&BookmarkEntry>> {
-    let mut map: BTreeMap<String, Vec<&BookmarkEntry>> = BTreeMap::new();
+fn matches_query(query: &str, primary: &str, secondary: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    fuzzy_score(query, primary).is_some() || fuzzy_score(query, secondary).is_some()
+}
+
+fn filter_bookmarks<'a>(items: &'a [BookmarkEntry], query: &str) -> Vec<&'a BookmarkEntry> {
+    items
+        .iter()
+        .filter(|b| matches_query(query, &b.title, &b.url))
+        .collect()
+}
+
+fn filter_history<'a>(items: &'a [HistoryEntry], query: &str) -> Vec<&'a HistoryEntry> {
+    items
+        .iter()
+        .filter(|h| matches_query(query, &h.title, &h.url))
+        .collect()
+}
+
+fn filter_downloads<'a>(items: &'a [DownloadItem], query: &str) -> Vec<&'a DownloadItem> {
+    items
+        .iter()
+        .filter(|d| matches_query(query, &d.filename, &d.dest.to_string_lossy()))
+        .collect()
+}
+
+fn group_bookmarks_by_host<'a>(
+    items: &[&'a BookmarkEntry],
+) -> BTreeMap<String, Vec<&'a BookmarkEntry>> {
+    let mut map: BTreeMap<String, Vec<&'a BookmarkEntry>> = BTreeMap::new();
     for item in items {
         let host = host_from_url(&item.url).unwrap_or_else(|| "other".to_string());
         map.entry(host).or_default().push(item);
@@ -506,7 +699,10 @@ fn group_bookmarks_by_host(items: &[BookmarkEntry]) -> BTreeMap<String, Vec<&Boo
     map
 }
 
-fn group_history_by_recency(items: &[HistoryEntry], now: i64) -> Vec<(&'static str, Vec<&HistoryEntry>)> {
+fn group_history_by_recency<'a>(
+    items: &[&'a HistoryEntry],
+    now: i64,
+) -> Vec<(&'static str, Vec<&'a HistoryEntry>)> {
     let mut last_hour = Vec::new();
     let mut today = Vec::new();
     let mut this_week = Vec::new();
@@ -515,13 +711,13 @@ fn group_history_by_recency(items: &[HistoryEntry], now: i64) -> Vec<(&'static s
     for item in items {
         let age = now.saturating_sub(item.visited_at);
         if age < 3600 {
-            last_hour.push(item);
+            last_hour.push(*item);
         } else if age < 86_400 {
-            today.push(item);
+            today.push(*item);
         } else if age < 7 * 86_400 {
-            this_week.push(item);
+            this_week.push(*item);
         } else {
-            older.push(item);
+            older.push(*item);
         }
     }
 
@@ -531,6 +727,32 @@ fn group_history_by_recency(items: &[HistoryEntry], now: i64) -> Vec<(&'static s
         ("today", today),
         ("this_week", this_week),
         ("older", older),
+    ] {
+        if !list.is_empty() {
+            out.push((name, list));
+        }
+    }
+    out
+}
+
+fn group_downloads_by_state<'a>(
+    items: &[&'a DownloadItem],
+) -> Vec<(&'static str, Vec<&'a DownloadItem>)> {
+    let mut active = Vec::new();
+    let mut finished = Vec::new();
+    let mut failed = Vec::new();
+    for item in items {
+        match item.state {
+            DownloadState::Active(_) => active.push(*item),
+            DownloadState::Finished => finished.push(*item),
+            DownloadState::Failed(_) => failed.push(*item),
+        }
+    }
+    let mut out = Vec::new();
+    for (name, list) in [
+        ("active", active),
+        ("finished", finished),
+        ("failed", failed),
     ] {
         if !list.is_empty() {
             out.push((name, list));
@@ -551,18 +773,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn groups_bookmarks_by_host_and_history_by_recency() {
+    fn groups_and_filters_bookmarks_history_and_downloads() {
         let bms = vec![
             BookmarkEntry {
                 id: 1,
                 url: "https://example.com/a".into(),
-                title: "A".into(),
+                title: "Alpha".into(),
                 created_at: 1,
             },
             BookmarkEntry {
                 id: 2,
                 url: "https://example.com/b".into(),
-                title: "B".into(),
+                title: "Beta".into(),
                 created_at: 2,
             },
             BookmarkEntry {
@@ -572,7 +794,12 @@ mod tests {
                 created_at: 3,
             },
         ];
-        let grouped = group_bookmarks_by_host(&bms);
+        let bm_filtered = filter_bookmarks(&bms, "rust");
+        assert_eq!(bm_filtered.len(), 1);
+        assert_eq!(bm_filtered[0].title, "Rust");
+
+        let bm_refs: Vec<_> = bms.iter().collect();
+        let grouped = group_bookmarks_by_host(&bm_refs);
         assert_eq!(grouped.get("example.com").map(Vec::len), Some(2));
         assert_eq!(grouped.get("rust-lang.org").map(Vec::len), Some(1));
 
@@ -581,30 +808,58 @@ mod tests {
             HistoryEntry {
                 id: 1,
                 url: "https://a.example".into(),
-                title: "A".into(),
+                title: "Alpha".into(),
                 visited_at: now - 120,
             },
             HistoryEntry {
                 id: 2,
                 url: "https://b.example".into(),
-                title: "B".into(),
+                title: "Beta".into(),
                 visited_at: now - 5_000,
             },
             HistoryEntry {
                 id: 3,
                 url: "https://c.example".into(),
-                title: "C".into(),
+                title: "Gamma".into(),
                 visited_at: now - 90_000,
             },
             HistoryEntry {
                 id: 4,
                 url: "https://d.example".into(),
-                title: "D".into(),
+                title: "Delta".into(),
                 visited_at: now - 900_000,
             },
         ];
-        let buckets = group_history_by_recency(&hist, now);
+        let hist_refs: Vec<_> = hist.iter().collect();
+        let buckets = group_history_by_recency(&hist_refs, now);
         let names: Vec<_> = buckets.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["last_hour", "today", "this_week", "older"]);
+        assert_eq!(filter_history(&hist, "gam").len(), 1);
+
+        let dls = vec![
+            DownloadItem {
+                filename: "clip.mp4".into(),
+                dest: PathBuf::from("/tmp/clip.mp4"),
+                state: DownloadState::Active(42),
+            },
+            DownloadItem {
+                filename: "notes.pdf".into(),
+                dest: PathBuf::from("/tmp/notes.pdf"),
+                state: DownloadState::Finished,
+            },
+            DownloadItem {
+                filename: "bad.zip".into(),
+                dest: PathBuf::from("/tmp/bad.zip"),
+                state: DownloadState::Failed("network error".into()),
+            },
+        ];
+        let dl_filtered = filter_downloads(&dls, "pdf");
+        assert_eq!(dl_filtered.len(), 1);
+        assert_eq!(dl_filtered[0].filename, "notes.pdf");
+
+        let dl_refs: Vec<_> = dls.iter().collect();
+        let dl_groups = group_downloads_by_state(&dl_refs);
+        let dl_names: Vec<_> = dl_groups.iter().map(|(n, _)| *n).collect();
+        assert_eq!(dl_names, vec!["active", "finished", "failed"]);
     }
 }

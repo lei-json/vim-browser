@@ -284,6 +284,18 @@ textview.nvim-textview text {
   padding: 8px 10px;
 }
 
+.sidebar-search {
+  background-color: #000000;
+  border-bottom: 1px solid #1f1f1f;
+  padding: 4px 10px;
+}
+
+.sidebar-search-prefix {
+  color: #c48dff;
+  font-weight: bold;
+  padding: 0 4px 0 0;
+}
+
 button.sidebar-close {
   background-image: none;
   background-color: transparent;

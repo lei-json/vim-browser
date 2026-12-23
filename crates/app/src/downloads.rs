@@ -9,6 +9,20 @@ use webkit6::NetworkSession;
 
 type StatusListener = Rc<dyn Fn(&str)>;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DownloadState {
+    Active(u8),
+    Finished,
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadItem {
+    pub filename: String,
+    pub dest: PathBuf,
+    pub state: DownloadState,
+}
+
 enum DownloadStatus {
     Active(f64),
     Finished,
@@ -171,40 +185,30 @@ impl DownloadTracker {
         });
     }
 
-    pub fn format_report(&self) -> String {
-        let entries = self.entries.borrow();
-        if entries.is_empty() {
-            return format!(
-                "No downloads yet\nDownload directory: {}",
-                self.downloads_dir.display()
-            );
-        }
+    pub fn downloads_dir(&self) -> PathBuf {
+        self.downloads_dir.clone()
+    }
 
-        let mut lines = Vec::with_capacity(entries.len() + 2);
-        lines.push(format!("Download directory: {}", self.downloads_dir.display()));
-        lines.push(String::new());
-        for entry in entries.iter().rev() {
-            let line = match &entry.status {
-                DownloadStatus::Active(progress) => format!(
-                    "[{:>3}%] {} -> {}",
-                    (progress * 100.0).round() as u8,
-                    entry.filename,
-                    entry.dest.display()
-                ),
-                DownloadStatus::Finished => {
-                    format!("[done] {} -> {}", entry.filename, entry.dest.display())
+    pub fn snapshot(&self) -> Vec<DownloadItem> {
+        let entries = self.entries.borrow();
+        entries
+            .iter()
+            .rev()
+            .map(|entry| {
+                let state = match &entry.status {
+                    DownloadStatus::Active(progress) => {
+                        DownloadState::Active((progress * 100.0).round() as u8)
+                    }
+                    DownloadStatus::Finished => DownloadState::Finished,
+                    DownloadStatus::Failed(err) => DownloadState::Failed(err.clone()),
+                };
+                DownloadItem {
+                    filename: entry.filename.clone(),
+                    dest: entry.dest.clone(),
+                    state,
                 }
-                DownloadStatus::Failed(err) => {
-                    format!(
-                        "[fail] {} -> {} ({err})",
-                        entry.filename,
-                        entry.dest.display()
-                    )
-                }
-            };
-            lines.push(line);
-        }
-        lines.join("\n")
+            })
+            .collect()
     }
 
     fn notify(&self, message: &str) {
