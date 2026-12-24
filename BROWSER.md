@@ -57,6 +57,8 @@ The find bar (`/` or `<C-f>`) displays live match counts (`1 match`, `N matches`
 
 Autofill checks the main page first, then up to 32 direct, visible same-origin login frames. It skips sandboxed and srcdoc frames. Open an external login provider in its own tab.
 
+On a non-private HTTPS or loopback page, fill the username and password, then run `:pw save` before submitting. Confirm the host and account in the dialog. This creates a single-line `pass` entry at `host/username`. Use `:pw update` to replace one. Edit entries containing notes or OTP settings in pass itself. Both commands send the password on stdin and are available as `pw_save` and `pw_update`.
+
 Use `:pw otp` to fill a visible `autocomplete="one-time-code"` field on the main page or `:pw otp copy` to copy a code for 30 seconds. Both require HTTPS or loopback. Bind `pw_otp` and `pw_otp_copy` in Lua. The browser asks rbw, bw or pass-otp for a six to eight digit code. It never requests the seed.
 
 With `pass`, use `host/account.gpg` in the password store for multiple logins. Include the port for a non-default port. Type `:pw`, filter by account, then use Ctrl-N, Ctrl-P and Return. Escape cancels. Only the chosen file is decrypted. One account opens directly. A host directory takes precedence over a flat `host.gpg` entry. Other providers use their existing single-login lookup.

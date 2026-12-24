@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -93,12 +93,7 @@ fn valid_account(name: &str) -> bool {
         && !name.chars().any(char::is_control)
 }
 
-/// Fetches credentials for `host` from an external CLI password manager.
-///
-/// Runs with stdin closed and a bounded timeout. Never includes stdout (secrets)
-/// in returned error messages.
-pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> {
-    let host = request.host.as_str();
+fn check_host(host: &str) -> Result<(), String> {
     if host == "."
         || host.is_empty()
         || host.starts_with('-')
@@ -110,6 +105,76 @@ pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> 
         return Err("Invalid host for password lookup".to_string());
     }
 
+    Ok(())
+}
+
+pub fn capture_js(origin: &str) -> String {
+    let origin = js_string_literal(origin);
+    format!(
+        r#"(function() {{
+{PASSWORD_FORM_HELPERS_JS}
+  if (!matchesExpectedOrigin({origin})) return null;
+  var inputs = Array.from(docQueryAll.call(document, "input")).filter(isVisible);
+  var passwords = inputs.filter(el => el.type === "password" && el.value);
+  var pw = passwords.find(el => el.autocomplete === "new-password") || passwords[0];
+  if (!pw || hasCrossOriginFormAction(pw) || !getOwnerForm(pw)) return null;
+  var form = getOwnerForm(pw);
+  if (passwords.some(el => getOwnerForm(el) !== form ||
+      (el.autocomplete !== "current-password" && el.value !== pw.value))) return null;
+  var users = inputs.filter(el => getOwnerForm(el) === form && el.value &&
+    ["text", "email", "tel"].includes(el.type) && el.autocomplete !== "one-time-code");
+  var user = users.find(el => el.autocomplete === "username") || (users.length === 1 && users[0]);
+  if (!user || user.value.length > 255 || pw.value.length > 1024) return null;
+  return JSON.stringify([user.value, pw.value]);
+}})();"#
+    )
+}
+
+pub fn save_pass(host: &str, entry: PasswordEntry, update: bool) -> Result<(), String> {
+    check_host(host)?;
+    let user = &entry.username;
+    if !valid_account(user)
+        || user.contains("..")
+        || entry.password.is_empty()
+        || entry.password.contains(['\r', '\n', '\0'])
+        || entry.password.len() > 1024
+    {
+        return Err("Invalid account name or password".into());
+    }
+    let path = format!("{host}/{user}");
+    if pass_accounts(host)?.contains(user) != update {
+        return Err(if update {
+            "No such account to update"
+        } else {
+            "Account exists, use :pw update"
+        }
+        .into());
+    }
+    if update {
+        let old = run_command_bounded(Command::new("pass").args(["show", "--", &path]), "pass")
+            .map_err(|e| e.message)?;
+        if old.lines().count() != 1 || old.starts_with("otpauth:") {
+            return Err("Edit entries with extra fields in pass to preserve their data".into());
+        }
+    }
+    let mut cmd = Command::new("pass");
+    cmd.args(["insert", "--multiline"]);
+    if update {
+        cmd.arg("--force");
+    }
+    cmd.args(["--", &path]);
+    run_with_input(&mut cmd, "pass", Some(&format!("{}\n", entry.password)))
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+/// Fetches credentials for `host` from an external CLI password manager.
+///
+/// Runs with stdin closed and a bounded timeout. Never includes stdout (secrets)
+/// in returned error messages.
+pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> {
+    let host = request.host.as_str();
+    check_host(host)?;
     let otp = matches!(request.mode, PasswordMode::Otp | PasswordMode::OtpCopy);
     if request.provider == PasswordProvider::Pass {
         let names = pass_accounts(host)?;
@@ -553,8 +618,20 @@ fn stderr_indicates_unsupported_flag(stderr_bytes: &[u8]) -> bool {
 }
 
 fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, CommandFailure> {
+    run_with_input(cmd, tool_name, None)
+}
+
+fn run_with_input(
+    cmd: &mut Command,
+    tool_name: &str,
+    input: Option<&str>,
+) -> Result<String, CommandFailure> {
     let mut child = cmd
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -563,6 +640,19 @@ fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, Com
             unsupported_flag: false,
         })?;
 
+    if let Some(input) = input
+        && !child
+            .stdin
+            .take()
+            .is_some_and(|mut pipe| pipe.write_all(input.as_bytes()).is_ok())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(CommandFailure {
+            message: format!("{tool_name} input failed"),
+            unsupported_flag: false,
+        });
+    }
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
 

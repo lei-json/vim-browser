@@ -4163,12 +4163,83 @@ fn lookup_target(st: &BrowserState, request: &passwords::Lookup) -> Option<WebVi
     Some(tab.web_view.clone())
 }
 
+fn confirm_login_save(
+    state: &Rc<RefCell<BrowserState>>,
+    view: &WebView,
+    request: passwords::Lookup,
+) {
+    let st = state.borrow();
+    if request.provider != browser_core::PasswordProvider::Pass {
+        set_status(&st, "Saving logins requires pass");
+        return;
+    }
+    if st.window_private || st.tabs[st.active_index].private {
+        set_status(&st, "Private tabs cannot save logins");
+        return;
+    }
+    if !WebViewExt::settings(view).is_some_and(|s| s.enables_javascript()) {
+        set_status(&st, "Saving logins requires JavaScript");
+        return;
+    }
+    let weak = Rc::downgrade(state);
+    eval_isolated_js(view, &passwords::capture_js(&request.origin), move |res| {
+        let Some(state) = weak.upgrade() else {
+            return;
+        };
+        if lookup_target(&state.borrow(), &request).is_none() {
+            return;
+        }
+        let Some((username, password)) = res
+            .ok()
+            .and_then(|v| serde_json::from_str::<(String, String)>(&v.to_str()).ok())
+        else {
+            set_status(
+                &state.borrow(),
+                "Expected one visible login form with a username and password",
+            );
+            return;
+        };
+        let update = request.mode == PasswordMode::Update;
+        let verb = if update { "Update" } else { "Save" };
+        let dialog = gtk4::AlertDialog::builder()
+            .modal(true)
+            .message(format!("{verb} login in pass for {}?", request.host))
+            .detail(format!("Account: {}", sanitize_display_text(&username)))
+            .buttons(["Cancel", verb])
+            .cancel_button(0)
+            .default_button(0)
+            .build();
+        let parent = state.borrow().window.clone();
+        glib::spawn_future_local(async move {
+            if dialog.choose_future(Some(&parent)).await != Ok(1)
+                || lookup_target(&state.borrow(), &request).is_none()
+            {
+                return;
+            }
+            let entry = browser_core::PasswordEntry { username, password };
+            let result =
+                gio::spawn_blocking(move || passwords::save_pass(&request.host, entry, update))
+                    .await;
+            let msg = match &result {
+                Ok(Ok(())) => "Login saved in pass",
+                Ok(Err(err)) => err,
+                Err(_) => "Password save interrupted",
+            };
+            set_status(&state.borrow(), msg);
+        });
+    });
+}
+
 fn start_lookup(
     state: &Rc<RefCell<BrowserState>>,
     request: passwords::Lookup,
     account: Option<String>,
 ) {
-    if lookup_target(&state.borrow(), &request).is_none() {
+    let Some(view) = lookup_target(&state.borrow(), &request) else {
+        return;
+    };
+    if matches!(request.mode, PasswordMode::Save | PasswordMode::Update) {
+        confirm_login_save(state, &view, request);
         return;
     }
     set_status(
@@ -4314,7 +4385,9 @@ fn start_lookup(
                     }
                 });
             }
-            PasswordMode::Otp
+            PasswordMode::Save
+            | PasswordMode::Update
+            | PasswordMode::Otp
             | PasswordMode::OtpCopy
             | PasswordMode::Generate(_)
             | PasswordMode::List => {}

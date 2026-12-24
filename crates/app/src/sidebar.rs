@@ -454,6 +454,10 @@ impl Sidebar {
                     (":pw fill", "autofill login", PasswordMode::Fill),
                     (":pw user", "autofill username", PasswordMode::User),
                     (":pw copy", "copy (30s clear)", PasswordMode::Copy),
+                    (":pw otp", "fill one-time code", PasswordMode::Otp),
+                    (":pw otp copy", "copy one-time code", PasswordMode::OtpCopy),
+                    (":pw save", "save new login in pass", PasswordMode::Save),
+                    (":pw update", "update login in pass", PasswordMode::Update),
                     (":pw gen 16", "generate password", PasswordMode::Generate(None)),
                 ];
                 let matching: Vec<_> = actions

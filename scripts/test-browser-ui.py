@@ -25,7 +25,7 @@ class Page(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        self.wfile.write(b'<title>Fixture</title><form><input name=user><input type=password><input autocomplete=one-time-code '
+        self.wfile.write(b'<title>Fixture</title><form><input name=user value=carol><input type=password value=fixture-secret><input autocomplete=one-time-code '
                           b'oninput="if(this.value===&quot;012345&quot;)fetch(&quot;/otp-ok&quot;)"></form>')
 
     def log_message(self, *_):
@@ -73,7 +73,15 @@ def run(stack, home):
     for account in ("alice", "bob"):
         (store / host / f"{account}.gpg").touch()
     tool = home / "pass"
-    tool.write_text('#!/bin/sh\necho "$@" >> "$HOME/requests"\nif [ "$1" = otp ]; then echo 012345; else echo test-only; fi\n')
+    tool.write_text("""#!/bin/sh
+echo "$@" >> "$HOME/requests"
+case "$1" in
+    otp) echo 012345 ;;
+    insert) cat > "$HOME/saved" ;;
+    show) echo test-only ;;
+    *) exit 1 ;;
+esac
+""")
     tool.chmod(0o700)
     env.update(PASSWORD_STORE_DIR=str(store), PATH=f"{home}:{env['PATH']}")
     with (config / "init.lua").open("a") as lua:
@@ -94,12 +102,14 @@ def run(stack, home):
     wait_for(db.exists, "profile created")
     conn = stack.enter_context(closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)))
 
+    wait_for(lambda: conn.execute("SELECT 1 FROM sqlite_master WHERE name='history'").fetchone(), "schema ready")
+
     def rows(table):
         return [r[0] for r in conn.execute(f"SELECT url FROM {table}")]
 
     def keys(sequence):
         for ch in sequence:
-            key = {"\n": 65293, "\x1b": 65307}.get(ch, ord(ch))
+            key = {"\t": 65289, "\n": 65293, "\x1b": 65307}.get(ch, ord(ch))
             for event in (7, 8):
                 ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, 0))
             time.sleep(.015)
@@ -125,6 +135,28 @@ def run(stack, home):
     time.sleep(.4)
     keys("alice\n")
     wait_for(server.otp.is_set, ":pw otp filled a leading-zero code in the marked input")
+    keys(f":open {url}/save\n")
+    wait_for(lambda: url + "/save" in rows("history"), "fresh login form")
+    keys(":pw save\n")
+    time.sleep(.5)
+    keys("\x1b")
+    time.sleep(.2)
+    if (home / "saved").exists():
+        raise AssertionError("cancelled save wrote to the vault")
+    keys(":pw save\n")
+    time.sleep(.5)
+    keys("\t\n")
+    saved = home / "saved"
+    wait_for(lambda: saved.exists() and saved.read_text() == "fixture-secret\n",
+             "confirmed save sent the password through stdin")
+    if requests.read_text().splitlines()[-1] != f"insert --multiline -- {host}/carol":
+        raise AssertionError("unexpected pass arguments")
+    (store / host / "carol.gpg").touch()
+    keys(":pw update\n")
+    time.sleep(.5)
+    keys("\t\n")
+    wait_for(lambda: requests.read_text().splitlines()[-1] == f"insert --multiline --force -- {host}/carol",
+             "confirmed update only targeted the existing account")
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")

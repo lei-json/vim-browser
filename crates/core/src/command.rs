@@ -359,6 +359,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 [sub, arg] if sub == "otp" && arg == "copy" => {
                     Ok(ParsedCommand::Password(PasswordMode::OtpCopy))
                 }
+                [sub] if sub == "save" => Ok(ParsedCommand::Password(PasswordMode::Save)),
+                [sub] if sub == "update" => Ok(ParsedCommand::Password(PasswordMode::Update)),
                 [] => Ok(ParsedCommand::Password(PasswordMode::Fill)),
                 [sub] if sub.eq_ignore_ascii_case("fill") => {
                     Ok(ParsedCommand::Password(PasswordMode::Fill))
@@ -393,7 +395,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 _ => Err(CommandParseError::InvalidArg {
                     cmd: "pw",
                     detail: format!(
-                        "expected fill, user, copy, otp [copy], or gen [len] (got '{rest}')"
+                        "expected fill, user, copy, save, update, otp [copy], or gen [len] (got '{rest}')"
                     ),
                 }),
             }
