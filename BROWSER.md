@@ -75,6 +75,22 @@ Use Ctrl-B or `:bookmarks` for bookmarks, Ctrl-H or `:history` for history, Ctrl
 
 In the sidebar, use `j` and `k` to move, `/` to filter and Return to finish filtering. Press `l` or Return on a group to expand or collapse it, or on a page to open it. Press `q` to close the sidebar.
 
+With the bookmarks or history list focused, select a page and use these keys.
+
+| Key | Action |
+| --- | --- |
+| `o` | Open in the current tab |
+| `t` | Open and switch to a new tab |
+| `v` | Open a background tab and keep focus in the list |
+| `yy` | Copy the URL |
+| `dd` | Delete the bookmark or remove all history visits to this exact URL |
+| `r` | Rename a bookmark inline. Return saves and Escape cancels |
+| `u` | Undo the most recent bookmark deletion in this window |
+
+Press Escape to cancel a pending `d` or `y`. Moving to another row also cancels it. Group headings cannot be deleted. Search and rename fields accept these keys as text.
+
+Each window remembers its last 50 deleted bookmarks until it closes. Undo preserves the original title and position and leaves any newer save of that URL intact. History deletion is permanent and leaves tab navigation intact. Private tabs can open and copy pages but cannot change saved bookmarks or history. New tabs inherit the active tab’s container and privacy setting.
+
 Open the combined inline picker with `:pick` or `b.picker.open("all")`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
 
 Press `f` in `Normal` mode to render prefix-free home-row link hints (`Mode::Hint`), or `F` to open the hinted link in a new tab. Use `<BS>` to step back and `<Esc>` to cancel.

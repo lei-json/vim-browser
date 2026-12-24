@@ -1,3 +1,5 @@
+mod sidebar_pages;
+
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -40,7 +42,7 @@ use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
 use crate::sidebar::{
-    DownloadKeyAction, PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT, Sidebar, SidebarData,
+    DownloadKeyAction, PageAction, PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT, Sidebar, SidebarData,
     SidebarEntry, download_key_action,
 };
 use crate::theme;
@@ -282,6 +284,7 @@ struct BrowserState {
     ephemeral_session: Option<NetworkSession>,
     tabs: Vec<Tab>,
     closed_tabs: Vec<(String, ContainerId)>,
+    deleted_bookmarks: VecDeque<browser_core::BookmarkEntry>,
     active_index: usize,
     active_container: ContainerId,
     window_private: bool,
@@ -503,6 +506,7 @@ pub fn open_window(
         ephemeral_session: None,
         tabs: Vec::new(),
         closed_tabs: Vec::new(),
+        deleted_bookmarks: VecDeque::new(),
         active_index: 0,
         active_container: initial_container,
         window_private: private,
@@ -575,7 +579,7 @@ pub fn open_window(
                 let Ok(st) = state_rc.try_borrow() else {
                     return;
                 };
-                let is_private_view = is_private_download_view(&st);
+                let is_private_view = active_tab_is_private(&st);
                 if private != is_private_view {
                     return;
                 }
@@ -709,6 +713,8 @@ pub fn open_window(
         });
     }
 
+    sidebar_pages::wire_rename(&state);
+
     // Left Neo-tree-style sidebar close, live search filter, and row activation.
     {
         let state = Rc::clone(&state);
@@ -764,12 +770,23 @@ pub fn open_window(
                 return Propagation::Proceed;
             };
 
+            let sidebar = Rc::clone(&state.borrow().sidebar);
+            if sidebar.rename_id.get().is_some() {
+                if chord.mods.is_empty() && chord.key == Key::Escape {
+                    sidebar.focus_selection();
+                    set_status(&state.borrow(), "Rename cancelled");
+                    return Propagation::Stop;
+                }
+                return Propagation::Proceed;
+            }
+
             let (picker_open, entry_focused, cmd_focused, find_focused, sb_search_focused, mode, rt) = {
                 let st = state.borrow();
                 let picker_open = st.picker.is_visible();
-                let cmd_focused = st.command_entry.has_focus();
-                let find_focused = st.find_entry.has_focus();
-                let sb_search_focused = st.sidebar.search_entry.has_focus();
+                let focus = GtkWindowExt::focus(&st.window);
+                let cmd_focused = entry_focused_by(&st.command_entry, focus.as_ref());
+                let find_focused = entry_focused_by(&st.find_entry, focus.as_ref());
+                let sb_search_focused = entry_focused_by(&st.sidebar.search_entry, focus.as_ref());
                 let focused = cmd_focused || find_focused || sb_search_focused;
                 (
                     picker_open,
@@ -888,7 +905,8 @@ pub fn open_window(
                         if had_query {
                             // Emit `changed` only after releasing `state` borrow.
                             sidebar.search_entry.set_text("");
-                            sidebar.list_box.grab_focus();
+                            sidebar.select_first_activatable();
+                            sidebar.focus_selection();
                         } else if let Some(wv) = wv {
                             wv.grab_focus();
                         }
@@ -952,7 +970,10 @@ pub fn open_window(
                         })
                 };
                 if sidebar_focused && !sb_search_focused {
-                    let sidebar = Rc::clone(&state.borrow().sidebar);
+                    if let Some(action) = sidebar.page_action(&chord) {
+                        sidebar_pages::handle(&state, action);
+                        return Propagation::Stop;
+                    }
                     if sidebar.active_kind() == Some(SidebarKind::Downloads)
                         && let Some(action) = download_key_action(&chord)
                     {
@@ -3106,7 +3127,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                 };
                 if bookmarked {
-                    refresh_bookmark_sidebars(state);
+                    refresh_page_sidebars(state, SidebarKind::Bookmarks);
                 }
             }
             HostEffect::BookmarkAllTabs => {
@@ -3144,7 +3165,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     count
                 };
                 if count > 0 {
-                    refresh_bookmark_sidebars(state);
+                    refresh_page_sidebars(state, SidebarKind::Bookmarks);
                 }
             }
             HostEffect::OpenPicker(source) => open_picker(state, source),
@@ -4747,6 +4768,10 @@ fn is_typing_key(chord: &browser_core::KeyChord) -> bool {
     )
 }
 
+fn entry_focused_by(entry: &Entry, focus: Option<&gtk4::Widget>) -> bool {
+    focus.is_some_and(|widget| widget == entry || widget.is_ancestor(entry))
+}
+
 fn sync_entry_editability(entry: &Entry, editable: bool) {
     entry.set_editable(editable);
     if editable {
@@ -4960,7 +4985,8 @@ fn close_find_bar(state: &Rc<RefCell<BrowserState>>, clear_command_if_focused: b
     let (fc, was_links_only, wv) = {
         let mut st = state.borrow_mut();
         let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
-        let (fc, was_links_only) = if !clear_command_if_focused || st.find_entry.has_focus() {
+        let focus = GtkWindowExt::focus(&st.window);
+        let (fc, was_links_only) = if !clear_command_if_focused || entry_focused_by(&st.find_entry, focus.as_ref()) {
             let was_links = st.find_links_only;
             reset_link_find_state(&mut st);
             let fc = if was_links {
@@ -4972,7 +4998,7 @@ fn close_find_bar(state: &Rc<RefCell<BrowserState>>, clear_command_if_focused: b
         } else {
             (None, false)
         };
-        if clear_command_if_focused && st.command_entry.has_focus() {
+        if clear_command_if_focused && entry_focused_by(&st.command_entry, focus.as_ref()) {
             st.command_entry.set_text("");
         }
         st.find_bar.set_visible(false);
@@ -5241,7 +5267,7 @@ fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {
     win.present();
 }
 
-fn is_private_download_view(st: &BrowserState) -> bool {
+fn active_tab_is_private(st: &BrowserState) -> bool {
     st.window_private || st.tabs.get(st.active_index).is_some_and(|t| t.private)
 }
 
@@ -5262,7 +5288,7 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
                 sidebar.select_row_at(idx);
             }
         }
-        SidebarEntry::OpenUrl(url) => {
+        SidebarEntry::Bookmark(browser_core::BookmarkEntry { url, .. }) | SidebarEntry::History(url) => {
             let sanitized = {
                 let st = state.borrow();
                 sanitize_for_runtime(&st.runtime, &url)
@@ -5452,7 +5478,7 @@ fn open_download_folder(state: &Rc<RefCell<BrowserState>>, dir: &Path) {
 fn cancel_download(state: &Rc<RefCell<BrowserState>>, id: u64) {
     let (tracker, private_only) = {
         let st = state.borrow();
-        (Rc::clone(&st.downloads), is_private_download_view(&st))
+        (Rc::clone(&st.downloads), active_tab_is_private(&st))
     };
     if !tracker.cancel(id, private_only) {
         set_status(&state.borrow(), "Only active downloads can be cancelled");
@@ -5462,7 +5488,7 @@ fn cancel_download(state: &Rc<RefCell<BrowserState>>, id: u64) {
 fn retry_download(state: &Rc<RefCell<BrowserState>>, id: u64) {
     let outcome = {
         let mut st = state.borrow_mut();
-        let private_only = is_private_download_view(&st);
+        let private_only = active_tab_is_private(&st);
         let opts = st.runtime.options();
         let tracker = Rc::clone(&st.downloads);
         let Some((raw_url, dl_private, container)) = tracker.retry_info(id, private_only) else {
@@ -5581,13 +5607,13 @@ fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
     sidebar.list_box.grab_focus();
 }
 
-fn refresh_bookmark_sidebars(state: &Rc<RefCell<BrowserState>>) {
+fn refresh_page_sidebars(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
     let coord = Rc::clone(&state.borrow().session_coord);
     for (_, weak) in coord.windows.borrow().iter() {
         if let Some(window) = weak.upgrade()
-            && window.borrow().sidebar.active_kind() == Some(SidebarKind::Bookmarks)
+            && window.borrow().sidebar.active_kind() == Some(kind)
         {
-            render_sidebar(&window, SidebarKind::Bookmarks, false);
+            render_sidebar(&window, kind, false);
         }
     }
 }
@@ -5611,7 +5637,7 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
         let st = state.borrow();
         let active = st.tabs.get(st.active_index);
         let url = active.map(|t| t.url.clone()).unwrap_or_default();
-        let is_private = is_private_download_view(&st);
+        let is_private = active_tab_is_private(&st);
         (
             Rc::clone(&st.sidebar),
             Rc::clone(&st.history),

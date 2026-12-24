@@ -38,6 +38,8 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(buf.getvalue())
             return
+        if self.path == "/private-ready":
+            self.server.private_ready.set()
         if self.path == "/scrolled":
             self.server.scrolled.set()
         if self.path == "/cookie-check":
@@ -55,7 +57,10 @@ class Page(BaseHTTPRequestHandler):
         self.end_headers()
         if self.path == "/long":
             self.wfile.write(b'<!doctype html><div style="height:5000px"></div><script>const t=setInterval(()=>{if(scrollY>500){clearInterval(t);fetch("/scrolled")}},100)</script>')
+        if self.path == "/private":
+            self.wfile.write(b'<script>window.onload=()=>fetch("/private-ready")</script>')
         if self.path == "/book":
+            self.server.book_loaded.set()
             self.wfile.write(b"""<script>
                 const proto = HTMLInputElement.prototype;
                 const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
@@ -106,6 +111,8 @@ def run(stack, home):
     server.filled = threading.Event()
     server.play = threading.Event()
     server.otp = threading.Event()
+    server.private_ready = threading.Event()
+    server.book_loaded = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
     url = f"http://127.0.0.1:{server.server_port}"
@@ -136,6 +143,7 @@ esac
     env.update(PASSWORD_STORE_DIR=str(store), PATH=f"{home}:{env['PATH']}")
     with (config / "init.lua").open("a") as lua:
         lua.write('b.opt.password_provider = "pass"\n')
+        lua.write(f'b.keymap.set("n", "z", function() b.tab.new("{url}/private", {{private=true}}) end)\n')
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -214,14 +222,62 @@ esac
     keys("\t\n")
     wait_for(lambda: requests.read_text().splitlines()[-1] == f"insert --multiline --force -- {host}/carol",
              "confirmed update only targeted the existing account")
+
+    def bookmark():
+        return conn.execute("SELECT id, url, title, created_at FROM bookmarks").fetchone()
+
+    def tabs():
+        return conn.execute("SELECT url, is_active FROM session_tabs ORDER BY position").fetchall()
+
     control = 1 << 2
+    original = bookmark()
     keys("b", control)
-    keys("j\n")
-    wait_for(lambda: rows("history").count(url + "/book") == 2, "Ctrl-B opened the saved bookmark from the sidebar")
+    keys("ddj")
+    keys("dkjd\x1b")
+    keys("rdiscard\x1b")
+    keys("dd")
+    wait_for(lambda: bookmark() is None, "dd deleted the last bookmark")
+    keys("u")
+    wait_for(lambda: bookmark() == original, "Escape discarded the rename and undo worked on an empty list")
+    keys("rread later\n")
+    wait_for(lambda: bookmark() == (*original[:2], "read later", original[3]),
+             "r renamed a bookmark after cancelling an incomplete dd and a rename")
+    keys("dd")
+    wait_for(lambda: bookmark() is None, "dd removed only the selected bookmark")
+    keys("u")
+    wait_for(lambda: bookmark() == (*original[:2], "read later", original[3]),
+             "u restored the last bookmark with its title and timestamp")
+    keys("v")
+    wait_for(lambda: tabs() == [(url + "/save", 1), (url + "/book", 0)]
+             and rows("history").count(url + "/book") == 2, "v opened the selected URL in the background")
+    keys("t")
+    wait_for(lambda: tabs() == [(url + "/save", 0), (url + "/book", 0), (url + "/book", 1)]
+             and rows("history").count(url + "/book") == 3, "t opened the selected page in a focused tab")
+    keys(":tabclose\n:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/save", 1)], "original tab remained after closing the new tabs")
+    keys("b", control)
+    keys("b", control)
+    keys("/ddyy\x1b")
+    keys("jyyqp")
+    wait_for(lambda: rows("history").count(url + "/book") == 4, "yy copied the bookmarked URL for p")
     keys("h", control)
-    keys("/start\nj\n")
-    wait_for(lambda: rows("history").count(url + "/start") == 2, "Ctrl-H filtered history and opened the selected page")
+    keys("/start\njo")
+    wait_for(lambda: rows("history").count(url + "/start") == 2, "o opened a filtered history page in the current tab")
     keys("h", control)
+    keys("h", control)
+    keys("/book\njdd")
+    wait_for(lambda: url + "/book" not in rows("history") and url + "/start" in rows("history")
+             and rows("bookmarks") == [url + "/book"], "filtered dd removed repeated visits and kept the bookmark")
+    keys("q")
+    keys("z")
+    wait_for(server.private_ready.is_set, "private tab loaded")
+    server.book_loaded.clear()
+    keys("b", control)
+    keys("jddv")
+    wait_for(server.book_loaded.is_set, "private sidebar kept the bookmark and opened it in the background")
+    keys("q:tabclose\n:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/start", 1)] and rows("bookmarks") == [url + "/book"]
+             and url + "/book" not in rows("history"), "private background tab stayed out of history and session")
     keys(f":open {url}/sample.pdf\n")
     wait_for(lambda: url + "/sample.pdf" in rows("history"), "inline PDF completed navigation")
     if list((home / "DOWNLOAD_DIR").iterdir()):

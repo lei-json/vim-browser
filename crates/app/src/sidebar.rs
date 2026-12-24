@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use browser_core::{
     BookmarkEntry, HistoryEntry, Key, KeyChord, PasswordMode, SidebarKind, fuzzy_score,
@@ -56,10 +56,24 @@ pub fn download_key_action(chord: &KeyChord) -> Option<DownloadKeyAction> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PageAction {
+    Open,
+    NewTab,
+    Background,
+    Yank,
+    Delete,
+    Rename,
+    Undo,
+    Pending(char),
+    Cancel,
+}
+
 #[derive(Clone)]
 pub enum SidebarEntry {
     Group { key: String },
-    OpenUrl(String),
+    Bookmark(BookmarkEntry),
+    History(String),
     DownloadDir(PathBuf),
     Download {
         id: u64,
@@ -69,6 +83,16 @@ pub enum SidebarEntry {
     },
     PasswordAction(PasswordMode),
     Static,
+}
+
+impl SidebarEntry {
+    pub fn url(&self) -> Option<&str> {
+        match self {
+            Self::Bookmark(bookmark) => Some(&bookmark.url),
+            Self::History(url) => Some(url),
+            _ => None,
+        }
+    }
 }
 
 pub struct PasswordSidebarMeta {
@@ -95,6 +119,10 @@ pub struct Sidebar {
     pub close_btn: Button,
     pub search_entry: Entry,
     pub list_box: ListBox,
+    pub rename_entry: Entry,
+    pub rename_id: Cell<Option<i64>>,
+    list_focus: gtk4::EventControllerFocus,
+    pending: Cell<Option<(char, Instant)>>,
     footer_label: Label,
     active_kind: Cell<Option<SidebarKind>>,
     collapsed_groups: RefCell<HashSet<String>>,
@@ -136,7 +164,17 @@ impl Sidebar {
         search_row.append(&search_prefix);
         search_row.append(&search_entry);
 
+        let rename_entry = Entry::builder()
+            .placeholder_text("Bookmark title")
+            .max_length(browser_core::history::MAX_BOOKMARK_TITLE_LEN as i32)
+            .visible(false)
+            .build();
+        rename_entry.add_css_class("nvim-cmdline");
+
         let list_box = ListBox::new();
+        let list_focus = gtk4::EventControllerFocus::new();
+        list_box.add_controller(list_focus.clone());
+        list_box.set_focusable(true);
         list_box.add_css_class("sidebar-list");
         list_box.set_selection_mode(SelectionMode::Single);
         list_box.set_activate_on_single_click(true);
@@ -158,19 +196,74 @@ impl Sidebar {
 
         container.append(&header_row);
         container.append(&search_row);
+        container.append(&rename_entry);
         container.append(&scroll);
         container.append(&footer_label);
 
-        Rc::new(Self {
+        let sidebar = Rc::new(Self {
             container,
             header_label,
             close_btn,
             search_entry,
             list_box,
+            rename_entry,
+            rename_id: Cell::new(None),
+            list_focus,
+            pending: Cell::new(None),
             footer_label,
             active_kind: Cell::new(None),
             collapsed_groups: RefCell::new(HashSet::new()),
             entries: RefCell::new(Vec::new()),
+        });
+        let weak = Rc::downgrade(&sidebar);
+        sidebar.list_box.connect_row_selected(move |_, _| {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.pending.set(None);
+            }
+        });
+        let weak = Rc::downgrade(&sidebar);
+        sidebar.list_focus.connect_leave(move |_| {
+            if let Some(sidebar) = weak.upgrade() {
+                sidebar.pending.set(None);
+            }
+        });
+        sidebar
+    }
+
+    pub fn page_action(&self, chord: &KeyChord) -> Option<PageAction> {
+        let pending = self
+            .pending
+            .take()
+            .filter(|(_, at)| at.elapsed() < Duration::from_millis(1500));
+        if !self.list_focus.contains_focus()
+            || !chord.mods.is_empty()
+            || !matches!(
+                self.active_kind(),
+                Some(SidebarKind::Bookmarks | SidebarKind::History)
+            )
+        {
+            return None;
+        }
+        Some(match chord.key {
+            Key::Char('o') => PageAction::Open,
+            Key::Char('t') => PageAction::NewTab,
+            Key::Char('v') => PageAction::Background,
+            Key::Char('r') => PageAction::Rename,
+            Key::Char('u') => PageAction::Undo,
+            Key::Char(key @ ('d' | 'y')) => {
+                if pending.is_some_and(|(previous, _)| previous == key) {
+                    if key == 'd' {
+                        PageAction::Delete
+                    } else {
+                        PageAction::Yank
+                    }
+                } else {
+                    self.pending.set(Some((key, Instant::now())));
+                    PageAction::Pending(key)
+                }
+            }
+            Key::Escape if pending.is_some() => PageAction::Cancel,
+            _ => return None,
         })
     }
 
@@ -216,6 +309,17 @@ impl Sidebar {
         {
             self.list_box.select_row(Some(&row));
             row.grab_focus();
+        }
+    }
+
+    pub fn select_url(&self, url: &str) {
+        let index = self
+            .entries
+            .borrow()
+            .iter()
+            .position(|e| e.url() == Some(url));
+        if let Some(index) = index {
+            self.select_row_at(index);
         }
     }
 
@@ -285,17 +389,29 @@ impl Sidebar {
     }
 
     pub fn render(&self, data: SidebarData) {
-        let prev_idx = self
-            .list_box
-            .selected_row()
-            .and_then(|r| usize::try_from(r.index()).ok());
+        self.pending.set(None);
+        let had_focus = self.list_focus.contains_focus();
+        let selected = self.selected_entry();
+        let prev_url = selected.as_ref().and_then(|(_, entry)| entry.url());
+        let prev_idx = selected.as_ref().map(|(idx, _)| *idx);
         self.clear_rows();
         let mut entries = Vec::new();
         let collapsed = self.collapsed_groups.borrow();
         let raw_query = self.search_entry.text().to_string();
         let query = raw_query.trim();
 
-        self.footer_label.set_visible(false);
+        let hint = match &data {
+            SidebarData::Bookmarks(_) => {
+                "o open  t tab  v background  yy copy\ndd delete  u undo  r rename"
+            }
+            SidebarData::History(_) => {
+                "o open  t tab  v background  yy copy\ndd remove visits to this URL"
+            }
+            SidebarData::Downloads { .. } => DOWNLOADS_HINT,
+            SidebarData::Passwords(_) => "",
+        };
+        self.footer_label.set_markup(&span(FG_COMMENT, false, hint));
+        self.footer_label.set_visible(!hint.is_empty());
         match data {
             SidebarData::Bookmarks(items) => {
                 let filtered: Vec<&BookmarkEntry> = items
@@ -337,7 +453,7 @@ impl Sidebar {
                                 );
                                 self.append_row(
                                     &markup,
-                                    SidebarEntry::OpenUrl(bm.url.clone()),
+                                    SidebarEntry::Bookmark((*bm).clone()),
                                     &mut entries,
                                     true,
                                 );
@@ -397,7 +513,7 @@ impl Sidebar {
                                 };
                                 self.append_row(
                                     &markup,
-                                    SidebarEntry::OpenUrl(h.url.clone()),
+                                    SidebarEntry::History(h.url.clone()),
                                     &mut entries,
                                     true,
                                 );
@@ -492,9 +608,6 @@ impl Sidebar {
                     .collect();
                 let header = format_section_header("downloads", filtered.len(), items.len(), query);
                 self.header_label.set_markup(&span(PURPLE, true, &header));
-                self.footer_label
-                    .set_markup(&span(FG_COMMENT, false, DOWNLOADS_HINT));
-                self.footer_label.set_visible(true);
                 let dir_str = dir.to_string_lossy();
                 self.append_row(
                     &format!(
@@ -577,6 +690,9 @@ impl Sidebar {
         }
 
         drop(collapsed);
+        let prev_idx = prev_url
+            .and_then(|url| entries.iter().position(|e| e.url() == Some(url)))
+            .or_else(|| prev_idx.map(|i| i.min(entries.len().saturating_sub(1))));
         *self.entries.borrow_mut() = entries;
 
         if let Some(idx) = prev_idx
@@ -591,6 +707,17 @@ impl Sidebar {
             self.list_box.select_row(Some(&row));
         } else if !query.is_empty() {
             self.select_first_activatable();
+        }
+        if had_focus {
+            self.focus_selection();
+        }
+    }
+
+    pub fn focus_selection(&self) {
+        if let Some(row) = self.list_box.selected_row() {
+            row.grab_focus();
+        } else {
+            self.list_box.grab_focus();
         }
     }
 
@@ -648,7 +775,7 @@ impl Sidebar {
         row.set_selectable(activatable);
         match &entry {
             SidebarEntry::Group { .. } => row.add_css_class("sidebar-group"),
-            SidebarEntry::OpenUrl(url) => {
+            SidebarEntry::Bookmark(BookmarkEntry { url, .. }) | SidebarEntry::History(url) => {
                 row.add_css_class("sidebar-leaf");
                 row.set_tooltip_text(Some(url));
             }
