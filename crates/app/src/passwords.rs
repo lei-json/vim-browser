@@ -52,13 +52,16 @@ pub enum Reply {
     Otp(String),
 }
 
-fn pass_accounts(host: &str) -> Result<Vec<String>, String> {
-    let root = env::var_os("PASSWORD_STORE_DIR")
+fn pass_root() -> Result<std::path::PathBuf, String> {
+    env::var_os("PASSWORD_STORE_DIR")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| env::var_os("HOME").map(|v| Path::new(&v).join(".password-store")))
-        .ok_or("No password store directory")?;
-    let dir = root.join(host);
+        .ok_or_else(|| "No password store directory".into())
+}
+
+fn pass_accounts(host: &str) -> Result<Vec<String>, String> {
+    let dir = pass_root()?.join(host);
     match dir.symlink_metadata() {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Ok(meta) if meta.is_dir() => {}
@@ -90,11 +93,13 @@ fn valid_account(name: &str) -> bool {
         && name.trim() == name
         && !name.starts_with('.')
         && !name.contains(['/', '\\'])
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
 }
 
 fn check_host(host: &str) -> Result<(), String> {
-    if host == "."
+    if host.starts_with('.')
         || host.is_empty()
         || host.starts_with('-')
         || host.contains('/')
@@ -130,19 +135,60 @@ pub fn capture_js(origin: &str) -> String {
     )
 }
 
+fn is_otp_uri(value: &str) -> bool {
+    value
+        .trim_start()
+        .split_once(':')
+        .is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("otpauth")
+                || scheme.eq_ignore_ascii_case("otpauth-migration")
+        })
+}
+
+fn parse_pass_entry(raw: &str, account: Option<&str>) -> Option<PasswordEntry> {
+    let mut lines = raw.lines();
+    let password = lines.next()?;
+    if password.is_empty() || is_otp_uri(password) {
+        return None;
+    }
+    let username = lines.find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        let value = value.trim();
+        (["username", "user", "login"]
+            .iter()
+            .any(|k| key.trim().eq_ignore_ascii_case(k))
+            && !value.is_empty()
+            && !is_otp_uri(value))
+        .then_some(value)
+    });
+    Some(PasswordEntry {
+        username: username.or(account).unwrap_or_default().to_owned(),
+        password: password.to_owned(),
+    })
+}
+
 pub fn save_pass(host: &str, entry: PasswordEntry, update: bool) -> Result<(), String> {
     check_host(host)?;
     let user = &entry.username;
     if !valid_account(user)
-        || user.contains("..")
         || entry.password.is_empty()
+        || is_otp_uri(&entry.password)
         || entry.password.contains(['\r', '\n', '\0'])
         || entry.password.len() > 1024
     {
         return Err("Invalid account name or password".into());
     }
     let path = format!("{host}/{user}");
-    if pass_accounts(host)?.contains(user) != update {
+    let exists = pass_accounts(host)?.contains(user);
+    if !exists
+        && pass_root()?
+            .join(format!("{path}.gpg"))
+            .symlink_metadata()
+            .is_ok()
+    {
+        return Err("Invalid pass account file".into());
+    }
+    if exists != update {
         return Err(if update {
             "No such account to update"
         } else {
@@ -153,7 +199,7 @@ pub fn save_pass(host: &str, entry: PasswordEntry, update: bool) -> Result<(), S
     if update {
         let old = run_command_bounded(Command::new("pass").args(["show", "--", &path]), "pass")
             .map_err(|e| e.message)?;
-        if old.lines().count() != 1 || old.starts_with("otpauth:") {
+        if old.lines().count() != 1 || parse_pass_entry(&old, None).is_none() {
             return Err("Edit entries with extra fields in pass to preserve their data".into());
         }
     }
@@ -185,20 +231,22 @@ pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> 
             None => names.first().map(String::as_str),
         };
         let path = user.map_or_else(|| host.to_owned(), |u| format!("{host}/{u}"));
+        if user.is_none()
+            && !pass_root()?
+                .join(format!("{host}.gpg"))
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file())
+        {
+            return Err(format!("No pass entry for {host}"));
+        }
         if otp {
             return fetch_otp(request.provider, &path);
         }
-        let mut login = fetch_and_parse(
-            Command::new("pass").args(["show", "--", &path]),
-            "pass",
-            host,
-        )?;
-        if login.username.is_empty()
-            && let Some(user) = user
-        {
-            login.username = user.to_owned();
-        }
-        return Ok(Reply::Login(login));
+        let raw = run_command_bounded(Command::new("pass").args(["show", "--", &path]), "pass")
+            .map_err(|e| e.message)?;
+        return parse_pass_entry(&raw, user)
+            .map(Reply::Login)
+            .ok_or_else(|| format!("No password found for {host}"));
     }
     if otp {
         return fetch_otp(request.provider, host);
@@ -727,6 +775,28 @@ fn is_executable(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pass_passwords_are_literal_and_otp_seeds_are_never_logins() {
+        for password in ["username: private", "password:  secret  ", "  spaces  "] {
+            let entry = parse_pass_entry(&format!("{password}\n"), Some("alice")).unwrap();
+            assert_eq!(entry.username, "alice");
+            assert_eq!(entry.password, password);
+        }
+        let entry = parse_pass_entry("secret\r\nLogin: bob\r\notpauth://totp/test", None).unwrap();
+        assert_eq!(entry.username, "bob");
+        assert_eq!(entry.password, "secret");
+        for raw in [
+            "",
+            "\nuser: name",
+            " OTPAuth://totp/test",
+            "otpauth-migration://offline",
+        ] {
+            assert!(parse_pass_entry(raw, Some("alice")).is_none());
+        }
+        assert!(!valid_account("bob\u{202e}alice"));
+        assert!(check_host(".git").is_err());
+    }
 
     #[test]
     fn autofill_and_generated_password_js_include_visibility_and_action_guards() {
