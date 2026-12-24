@@ -312,105 +312,111 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
   var fillPass = {fill_password};
   var fillUser = {fill_user};
 
+  function fill(window, document, frame) {{
 {PASSWORD_FORM_HELPERS_JS}
-  if (!matchesExpectedOrigin(expectedOrigin)) {{
-    user = "";
-    pass = "";
-    return "origin_changed";
-  }}
+    if (!matchesExpectedOrigin(expectedOrigin)) {{
+      user = "";
+      pass = "";
+      return "origin_changed";
+    }}
 
-  function isUsernameCandidate(el) {{
-    if (!isVisible(el)) return false;
-    var tag = ((tagGetter && tagGetter.get) ? tagGetter.get.call(el) : "").toLowerCase();
-    if (tag !== "input") return false;
-    var rawType = getAttr.call(el, "type");
-    if (!rawType) return true;
-    var t = rawType.toLowerCase();
-    return t === "text" || t === "email" || t === "tel";
-  }}
+    function isUsernameCandidate(el) {{
+      if (!isVisible(el)) return false;
+      var tag = ((tagGetter && tagGetter.get) ? tagGetter.get.call(el) : "").toLowerCase();
+      if (tag !== "input") return false;
+      var rawType = getAttr.call(el, "type");
+      if (!rawType) return true;
+      var t = rawType.toLowerCase();
+      return t === "text" || t === "email" || t === "tel";
+    }}
 
-  function findPrecedingUser(pwInput) {{
-    var pwForm = getOwnerForm(pwInput);
-    var all = docQueryAll.call(document, "input");
-    if (pwForm) {{
-      var seenInForm = false;
-      for (var i = all.length - 1; i >= 0; i--) {{
-        var el = all[i];
-        if (el === pwInput) {{
-          seenInForm = true;
+    function findPrecedingUser(pwInput) {{
+      var pwForm = getOwnerForm(pwInput);
+      var all = docQueryAll.call(document, "input");
+      var seenPw = false;
+      for (var j = all.length - 1; j >= 0; j--) {{
+        if (all[j] === pwInput) {{
+          seenPw = true;
           continue;
         }}
-        if (seenInForm && getOwnerForm(el) === pwForm && isUsernameCandidate(el)) return el;
+        if (seenPw && getOwnerForm(all[j]) === pwForm && isUsernameCandidate(all[j])) return all[j];
       }}
+      return null;
     }}
-    var seenPw = false;
-    for (var j = all.length - 1; j >= 0; j--) {{
-      if (all[j] === pwInput) {{
-        seenPw = true;
-        continue;
-      }}
-      if (seenPw && isUsernameCandidate(all[j])) return all[j];
-    }}
-    return null;
-  }}
 
-  function findFallbackUser() {{
-    var selectors = [
-      'input[autocomplete="username"]',
-      'input[type="email"]',
-      'input[name*="user" i]',
-      'input[name*="email" i]',
-      'input[type="text"]'
-    ];
-    for (var s = 0; s < selectors.length; s++) {{
-      var nodes = docQueryAll.call(document, selectors[s]);
-      for (var i = 0; i < nodes.length; i++) {{
-        if (isUsernameCandidate(nodes[i])) return nodes[i];
+    function findFallbackUser() {{
+      var selectors = [
+        'input[autocomplete="username"]',
+        'input[type="email"]',
+        'input[name*="user" i]',
+        'input[name*="email" i]',
+        'input[type="text"]'
+      ];
+      for (var s = 0; s < selectors.length; s++) {{
+        var nodes = docQueryAll.call(document, selectors[s]);
+        for (var i = 0; i < nodes.length; i++) {{
+          if (isUsernameCandidate(nodes[i])) return nodes[i];
+        }}
       }}
+      return null;
     }}
-    return null;
-  }}
 
-  var pwInputs = docQueryAll.call(document, 'input[type="password"]');
-  var pwInput = null;
-  for (var i = 0; i < pwInputs.length; i++) {{
-    if (isVisible(pwInputs[i])) {{
-      pwInput = pwInputs[i];
-      break;
+    var pwInputs = docQueryAll.call(document, 'input[type="password"]');
+    var pwInput = null;
+    for (var i = 0; i < pwInputs.length; i++) {{
+      if (isVisible(pwInputs[i])) {{
+        pwInput = pwInputs[i];
+        break;
+      }}
     }}
-  }}
 
-  var filled = false;
-  if (fillPass) {{
-    if (pwInput) {{
-      if (hasCrossOriginFormAction(pwInput)) {{
-        user = "";
-        pass = "";
-        return "cross_origin_form";
+    var filled = false;
+    if (fillPass) {{
+      if (pwInput) {{
+        if (hasCrossOriginFormAction(pwInput)) {{
+          user = "";
+          pass = "";
+          return "cross_origin_form";
+        }}
+        var userInput = user ? findPrecedingUser(pwInput) : null;
+        if (fillUser && user && userInput && !hasCrossOriginFormAction(userInput)) {{
+          setNativeValue(userInput, user);
+        }}
+        if (!pwInput.isConnected || pwInput.ownerDocument !== document ||
+            !matchesExpectedOrigin(expectedOrigin) || !isVisible(pwInput) ||
+            pwInput.type !== "password" || hasCrossOriginFormAction(pwInput) ||
+            (frame && frame.contentDocument !== document)) return "origin_changed";
+        setNativeValue(pwInput, pass);
+        filled = true;
       }}
-      var userInput = user ? findPrecedingUser(pwInput) : null;
-      if (fillUser && user && userInput && !hasCrossOriginFormAction(userInput)) {{
-        setNativeValue(userInput, user);
+    }} else if (fillUser && user) {{
+      var target = pwInput ? findPrecedingUser(pwInput) : findFallbackUser();
+      if (target) {{
+        if (hasCrossOriginFormAction(target)) {{
+          user = "";
+          pass = "";
+          return "cross_origin_form";
+        }}
+        setNativeValue(target, user);
+        filled = true;
       }}
-      setNativeValue(pwInput, pass);
-      filled = true;
     }}
-  }} else if (fillUser && user) {{
-    var target = pwInput ? findPrecedingUser(pwInput) : findFallbackUser();
-    if (target) {{
-      if (hasCrossOriginFormAction(target)) {{
-        user = "";
-        pass = "";
-        return "cross_origin_form";
-      }}
-      setNativeValue(target, user);
-      filled = true;
-    }}
-  }}
 
-  user = "";
-  pass = "";
-  return filled ? "filled" : "no_form";
+    if (filled || frame) return filled ? "filled" : "no_form";
+    var frames = docQueryAll.call(document, "iframe");
+    for (var i = 0; i < Math.min(frames.length, 32); i++) {{
+      var child = frames[i];
+      var doc = child.contentDocument;
+      if (!doc || child.hasAttribute("sandbox") || child.hasAttribute("srcdoc") || !isVisible(child)) continue;
+      try {{
+        if (child.contentWindow.location.origin !== window.location.origin) continue;
+        var result = fill(child.contentWindow, doc, child);
+        if (result !== "no_form") return result;
+      }} catch (_) {{ return "origin_changed"; }}
+    }}
+    return "no_form";
+  }}
+  return fill(window, document, null);
 }})();"#
     )
 }
