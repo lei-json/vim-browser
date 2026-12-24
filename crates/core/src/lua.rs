@@ -10,6 +10,7 @@ use crate::command::{ParsedCommand, ZoomArg, parse_command};
 use crate::config::{ContainerId, Options, XdgPaths};
 use crate::defaults::load_firefox_defaults;
 use crate::fuzzy::PickerSource;
+use crate::highlights::{Highlight, Highlights};
 use crate::key::{KeyChord, parse_key_seq};
 use crate::keymap::{CallbackId, KeyMatch, Keymap};
 use crate::mode::{Mode, ModeMask};
@@ -39,6 +40,7 @@ struct AutocmdEntry {
 
 struct RuntimeState {
     options: Options,
+    highlights: Highlights,
     keymap: Keymap,
     commands: BTreeMap<String, CommandEntry>,
     autocmds: Vec<AutocmdEntry>,
@@ -49,6 +51,7 @@ struct RuntimeState {
 impl RuntimeState {
     fn new_with_defaults() -> Self {
         let options = Options::default();
+        let highlights = Highlights::with_defaults();
         let mut keymap = Keymap::new();
         let defaults_loaded = options.firefox_defaults;
         if defaults_loaded {
@@ -56,6 +59,7 @@ impl RuntimeState {
         }
         Self {
             options,
+            highlights,
             keymap,
             commands: BTreeMap::new(),
             autocmds: Vec::new(),
@@ -150,6 +154,10 @@ impl BrowserRuntime {
 
     pub fn options(&self) -> Options {
         self.inner.borrow().live.options.clone()
+    }
+
+    pub fn highlights(&self) -> Highlights {
+        self.inner.borrow().live.highlights.clone()
     }
 
     pub fn keymap(&self) -> Keymap {
@@ -493,6 +501,53 @@ impl BrowserRuntime {
             self.lua.create_function(move |_, ()| {
                 inner.borrow_mut().effects.push(HostEffect::ReloadConfig);
                 Ok(())
+            })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        b.set(
+            "set_hl",
+            self.lua
+                .create_function(move |_, (group, opts): (String, Table)| {
+                    let hl = parse_highlight_table(&opts)?;
+                    inner
+                        .borrow_mut()
+                        .active_state_mut()
+                        .highlights
+                        .set(&group, hl)
+                        .map_err(mlua::Error::external)?;
+                    Ok(())
+                })?,
+        )?;
+
+        let inner = Rc::clone(&self.inner);
+        b.set(
+            "get_hl",
+            self.lua.create_function(move |lua, group: String| {
+                let hl = inner.borrow().active_state().highlights.resolve(&group);
+                let tbl = lua.create_table()?;
+                if let Some(fg) = hl.fg {
+                    tbl.set("fg", fg)?;
+                }
+                if let Some(bg) = hl.bg {
+                    tbl.set("bg", bg)?;
+                }
+                if let Some(border) = hl.border {
+                    tbl.set("border", border)?;
+                }
+                if let Some(bold) = hl.bold {
+                    tbl.set("bold", bold)?;
+                }
+                if let Some(radius) = hl.radius {
+                    tbl.set("radius", radius)?;
+                }
+                if let Some(font_size) = hl.font_size {
+                    tbl.set("font_size", font_size)?;
+                }
+                if let Some(font_family) = hl.font_family {
+                    tbl.set("font_family", font_family)?;
+                }
+                Ok(tbl)
             })?,
         )?;
 
@@ -1087,6 +1142,51 @@ fn expect_optional_string(value: Value, name: &str) -> LuaResult<Option<String>>
     }
 }
 
+fn parse_highlight_table(opts: &Table) -> LuaResult<Highlight> {
+    let opt_str = |key: &str| -> LuaResult<Option<String>> {
+        match opts.get::<Value>(key)? {
+            Value::Nil => Ok(None),
+            Value::String(s) => Ok(Some(s.to_str()?.to_string())),
+            _ => Err(mlua::Error::external(format!(
+                "highlight field '{key}' must be a string"
+            ))),
+        }
+    };
+    let opt_u16 = |key: &str| -> LuaResult<Option<u16>> {
+        match opts.get::<Value>(key)? {
+            Value::Nil => Ok(None),
+            Value::Integer(n) if (0..=u16::MAX as i64).contains(&n) => Ok(Some(n as u16)),
+            Value::Number(n)
+                if n.is_finite() && n >= 0.0 && n <= u16::MAX as f64 && n.fract() == 0.0 =>
+            {
+                Ok(Some(n as u16))
+            }
+            _ => Err(mlua::Error::external(format!(
+                "highlight field '{key}' must be a non-negative integer"
+            ))),
+        }
+    };
+    let bold = match opts.get::<Value>("bold")? {
+        Value::Nil => None,
+        Value::Boolean(b) => Some(b),
+        _ => {
+            return Err(mlua::Error::external(
+                "highlight field 'bold' must be a boolean",
+            ));
+        }
+    };
+    Ok(Highlight {
+        fg: opt_str("fg")?,
+        bg: opt_str("bg")?,
+        border: opt_str("border")?,
+        bold,
+        radius: opt_u16("radius")?,
+        font_size: opt_u16("font_size")?,
+        font_family: opt_str("font_family")?,
+        link: opt_str("link")?,
+    })
+}
+
 fn expect_bool(value: Value, name: &str) -> LuaResult<bool> {
     match value {
         Value::Boolean(b) => Ok(b),
@@ -1528,6 +1628,42 @@ mod tests {
             )
         );
 
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn exposes_neovim_style_highlight_api() {
+        let paths = temp_paths("highlights");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.load_lua(
+            r##"
+            b.set_hl("HintClick", { bg = "#67d9f0", fg = "#000000", radius = 2, bold = true })
+            local resolved = b.get_hl("HintNewTab")
+            assert(resolved.bg == "#67d9f0")
+            assert(resolved.fg == "#000000")
+            assert(resolved.radius == 2)
+            assert(resolved.bold == true)
+            b.set_hl("LinkFindMatch", { bg = "#000000", fg = "#f2f2f2", border = "#67d9f0" })
+            "##,
+            "init.lua",
+        )
+        .unwrap();
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#67d9f0")
+        );
+        assert_eq!(
+            rt.highlights().resolve("LinkFindMatch").border.as_deref(),
+            Some("#67d9f0")
+        );
+        assert!(
+            rt.load_lua(r#"b.set_hl("HintClick", { bg = "not-hex" })"#, "bad.lua")
+                .is_err()
+        );
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#67d9f0")
+        );
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }
