@@ -12,6 +12,7 @@ use crate::action::{Action, HostEffect, parse_action_name};
 use crate::command::{ParsedCommand, ZoomArg, parse_command};
 use crate::config::{ContainerId, Options, XdgPaths};
 use crate::defaults::load_firefox_defaults;
+use crate::fs_sec::{current_euid, is_trusted_unix_dir_mode, is_trusted_unix_mode};
 use crate::fuzzy::PickerSource;
 use crate::highlights::{Highlight, Highlights};
 use crate::key::{KeyChord, parse_key_seq};
@@ -24,39 +25,86 @@ const STAGED_CALLBACKS_KEY: &str = "browser.staged_callbacks";
 const MAX_INIT_LUA_BYTES: u64 = 1_048_576;
 
 #[cfg(unix)]
-fn current_euid() -> Option<u32> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    let uid_line = status.lines().find(|line| line.starts_with("Uid:"))?;
-    uid_line.split_whitespace().nth(2)?.parse::<u32>().ok()
-}
-
-#[cfg(unix)]
-fn is_trusted_lua_path(path: &Path) -> Result<bool, String> {
-    use std::os::unix::fs::MetadataExt;
+fn is_trusted_lua_dir(path: &Path) -> Result<bool, String> {
     let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
     let Some(euid) = current_euid() else {
         return Ok(false);
     };
-    Ok(!((meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022 != 0)))
+    Ok(meta.is_dir() && is_trusted_unix_dir_mode(&meta, euid))
 }
 
 #[cfg(not(unix))]
-fn is_trusted_lua_path(_path: &Path) -> Result<bool, String> {
-    Ok(true)
+fn is_trusted_lua_dir(path: &Path) -> Result<bool, String> {
+    Ok(path.is_dir())
+}
+
+#[cfg(unix)]
+fn check_parent_dir_trusted(path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && !is_trusted_lua_dir(parent)?
+    {
+        return Err(format!(
+            "refusing to load {}: parent directory {} is unsafe",
+            path.display(),
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_parent_dir_trusted(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 fn read_trusted_lua_file(path: &Path) -> Result<String, String> {
-    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    let link_meta =
+        fs::symlink_metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    check_parent_dir_trusted(path)?;
+    #[cfg(unix)]
+    if link_meta.file_type().is_symlink() {
+        use std::os::unix::fs::MetadataExt;
+        let Some(euid) = current_euid() else {
+            return Err(format!("refusing to load {}: cannot verify euid", path.display()));
+        };
+        if link_meta.uid() != 0 && link_meta.uid() != euid {
+            return Err(format!(
+                "refusing to load {}: symlink owner is untrusted",
+                path.display()
+            ));
+        }
+        if let Ok(resolved) = fs::canonicalize(path) {
+            check_parent_dir_trusted(&resolved)?;
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
-    if !is_trusted_lua_path(path)? {
-        return Err(format!(
-            "refusing to load {}: unsafe owner or group/world-writable permissions",
-            path.display()
-        ));
+    #[cfg(unix)]
+    {
+        let Some(euid) = current_euid() else {
+            return Err(format!("refusing to load {}: cannot verify euid", path.display()));
+        };
+        if !is_trusted_unix_mode(&meta, euid) {
+            return Err(format!(
+                "refusing to load {}: unsafe owner or group/world-writable permissions",
+                path.display()
+            ));
+        }
     }
-    let file = fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let mut buf = Vec::new();
     file.take(MAX_INIT_LUA_BYTES + 1)
         .read_to_end(&mut buf)
@@ -74,9 +122,20 @@ fn read_trusted_lua_file(path: &Path) -> Result<String, String> {
 fn sanitize_package_path(raw: &str) -> String {
     raw.split(';')
         .filter(|entry| {
-            !entry.is_empty()
-                && entry.starts_with('/')
-                && !entry.bytes().any(|b| b < 0x20 || b == 0x7f)
+            if entry.is_empty()
+                || !entry.starts_with('/')
+                || entry.bytes().any(|b| b < 0x20 || b == 0x7f)
+            {
+                return false;
+            }
+            let Some((prefix, _)) = entry.split_once('?') else {
+                return false;
+            };
+            let dir_str = prefix.trim_end_matches('/');
+            if dir_str.is_empty() {
+                return false;
+            }
+            is_safe_lua_search_dir(Path::new(dir_str))
         })
         .collect::<Vec<_>>()
         .join(";")
@@ -90,10 +149,69 @@ fn is_safe_lua_search_dir(dir: &Path) -> bool {
     {
         return false;
     }
-    if !dir.exists() {
-        return false;
+    is_trusted_lua_dir(dir).unwrap_or(false)
+}
+
+fn install_safe_lua_loader(lua: &Lua, package: &Table) -> LuaResult<()> {
+    let loader = lua.create_function(|lua, mod_name: String| {
+        if mod_name.is_empty()
+            || mod_name.contains('\0')
+            || mod_name.contains("..")
+            || mod_name.contains('\\')
+            || mod_name.starts_with('/')
+        {
+            return Ok(Value::String(lua.create_string("\n\tinvalid module name")?));
+        }
+        let pkg: Table = lua.globals().get("package")?;
+        let search_path: String = pkg.get("path")?;
+        let rel = mod_name.replace('.', "/");
+        let mut misses = String::new();
+        for template in search_path.split(';') {
+            if template.is_empty() {
+                continue;
+            }
+            let candidate = template.replace('?', &rel);
+            let path = Path::new(&candidate);
+            if !path.is_absolute() {
+                continue;
+            }
+            match fs::symlink_metadata(path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    misses.push_str(&format!("\n\tno file '{candidate}'"));
+                }
+                Err(e) => {
+                    misses.push_str(&format!("\n\tcannot stat '{candidate}': {e}"));
+                }
+                Ok(_) => match read_trusted_lua_file(path) {
+                    Ok(src) => {
+                        let chunk = lua
+                            .load(&src)
+                            .set_name(format!("@{candidate}"))
+                            .set_mode(ChunkMode::Text)
+                            .into_function()?;
+                        return Ok(Value::Function(chunk));
+                    }
+                    Err(err) => {
+                        return Err(mlua::Error::external(err));
+                    }
+                },
+            }
+        }
+        Ok(Value::String(lua.create_string(&misses)?))
+    })?;
+    // LuaJIT 2.1 uses `package.loaders`; Lua 5.2+ uses `package.searchers`.
+    let table_name = if matches!(package.get::<Value>("loaders")?, Value::Table(_)) {
+        "loaders"
+    } else {
+        "searchers"
+    };
+    let loaders: Table = package.get(table_name)?;
+    loaders.set(2, loader)?;
+    let len = loaders.raw_len();
+    for idx in 3..=len {
+        loaders.set(idx, Value::Nil)?;
     }
-    is_trusted_lua_path(dir).unwrap_or(false)
+    Ok(())
 }
 
 fn capture_builtin_modules(package: &Table) -> LuaResult<HashSet<String>> {
@@ -211,6 +329,7 @@ impl BrowserRuntime {
         let base_package_path = sanitize_package_path(&raw_package_path);
         package.set("cpath", "")?;
         let builtin_modules = capture_builtin_modules(&package)?;
+        install_safe_lua_loader(&lua, &package)?;
 
         let live_callbacks = lua.create_table()?;
         lua.set_named_registry_value(LIVE_CALLBACKS_KEY, live_callbacks)?;
@@ -275,12 +394,18 @@ impl BrowserRuntime {
     /// Loads `paths.init_lua` if present, or resets to built-in defaults if missing.
     pub fn reload(&self) -> Result<Vec<HostEffect>, String> {
         let init_path = self.inner.borrow().paths.init_lua.clone();
-        if init_path.is_file() {
-            let src = read_trusted_lua_file(&init_path)?;
-            let chunk_name = init_path.to_string_lossy().into_owned();
-            self.load_lua(&src, &chunk_name)?;
-        } else {
-            self.load_lua("", "defaults")?;
+        match fs::symlink_metadata(&init_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.load_lua("", "defaults")?;
+            }
+            Err(err) => {
+                return Err(format!("failed to stat {}: {err}", init_path.display()));
+            }
+            Ok(_) => {
+                let src = read_trusted_lua_file(&init_path)?;
+                let chunk_name = init_path.to_string_lossy().into_owned();
+                self.load_lua(&src, &chunk_name)?;
+            }
         }
         Ok(self.drain_effects())
     }
@@ -2108,6 +2233,23 @@ mod tests {
             let oversized = "--".to_string() + &"a".repeat((MAX_INIT_LUA_BYTES + 16) as usize);
             fs::write(&real_init, oversized).unwrap();
             assert!(rt.reload().is_err());
+
+            // Broken symlink fails reload loudly instead of silently resetting to defaults.
+            fs::remove_file(&real_init).unwrap();
+            assert!(rt.reload().is_err());
+
+            // World-writable package.path dir is stripped; require() rejects bytecode modules.
+            let writable = base.join("writable-lua");
+            fs::create_dir_all(&writable).unwrap();
+            fs::set_permissions(&writable, fs::Permissions::from_mode(0o777)).unwrap();
+            assert_eq!(
+                sanitize_package_path(&format!("{}/?.lua", writable.display())),
+                ""
+            );
+            let lua_dir = paths.config_dir.join("lua");
+            fs::create_dir_all(&lua_dir).unwrap();
+            fs::write(lua_dir.join("evilmod.lua"), b"\x1bLJ\x01\x00bad").unwrap();
+            assert!(rt.load_lua("require('evilmod')", "req_bc.lua").is_err());
         }
 
         let _ = fs::remove_dir_all(&base);

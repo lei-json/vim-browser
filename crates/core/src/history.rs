@@ -1,25 +1,54 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Result, params};
 
 use crate::config::ContainerId;
+use crate::fs_sec::set_unix_mode_nofollow;
 
-fn set_unix_mode(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && !meta.file_type().is_symlink()
-        {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        }
+fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_else(|| "history.sqlite3".into());
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+#[cfg(unix)]
+fn reject_symlink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(rusqlite::Error::InvalidPath(
+            path.to_path_buf(),
+        )),
+        _ => Ok(()),
     }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
+}
+
+#[cfg(unix)]
+fn preopen_private_db(path: &Path) -> Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    reject_symlink(path)?;
+    for suffix in ["-wal", "-shm"] {
+        reject_symlink(&sidecar_path(path, suffix))?;
     }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+    if !meta.is_file() {
+        return Err(rusqlite::Error::InvalidPath(path.to_path_buf()));
+    }
+    let _ = file.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,24 +83,21 @@ impl HistoryStore {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
-            set_unix_mode(parent, 0o700);
+            let _ = set_unix_mode_nofollow(parent, 0o700);
         }
+        #[cfg(unix)]
+        preopen_private_db(path)?;
         let conn = Connection::open(path)?;
         conn.execute_batch(
             "PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )?;
         let store = Self { conn };
         store.init_schema()?;
-        set_unix_mode(path, 0o600);
+        let _ = set_unix_mode_nofollow(path, 0o600);
         for suffix in ["-wal", "-shm"] {
-            let sidecar = path.with_file_name(format!(
-                "{}{suffix}",
-                path.file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("history.sqlite3")
-            ));
+            let sidecar = sidecar_path(path, suffix);
             if sidecar.symlink_metadata().is_ok() {
-                set_unix_mode(&sidecar, 0o600);
+                let _ = set_unix_mode_nofollow(&sidecar, 0o600);
             }
         }
         Ok(store)
@@ -381,11 +407,13 @@ impl HistoryStore {
 
     pub fn clear_session(&self) -> Result<()> {
         self.conn.execute("DELETE FROM session_tabs", [])?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 
     pub fn clear_history(&self) -> Result<()> {
         self.conn.execute("DELETE FROM history", [])?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
 }
@@ -649,5 +677,38 @@ mod tests {
 
         store.add_bookmark(&huge_url, "too long").unwrap();
         assert_eq!(store.list_bookmarks().unwrap().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_db_and_truncates_wal_on_clear() {
+        let base = std::env::temp_dir().join(format!("browser-core-hist-sec-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let target = base.join("real.sqlite3");
+        fs::write(&target, b"").unwrap();
+        let link = base.join("link.sqlite3");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(HistoryStore::open(&link).is_err());
+
+        let db = base.join("history.sqlite3");
+        let wal = sidecar_path(&db, "-wal");
+        std::os::unix::fs::symlink(&target, &wal).unwrap();
+        assert!(HistoryStore::open(&db).is_err());
+        fs::remove_file(&wal).unwrap();
+
+        let store = HistoryStore::open(&db).unwrap();
+        store
+            .record_visit("https://secret-sentinel.example/path", "Secret Sentinel")
+            .unwrap();
+        store.clear_history().unwrap();
+        let wal_bytes = fs::read(&wal).unwrap_or_default();
+        assert!(
+            !wal_bytes
+                .windows(b"secret-sentinel".len())
+                .any(|w| w == b"secret-sentinel")
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

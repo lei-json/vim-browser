@@ -26,13 +26,23 @@ const TRACKING_PARAMS: &[&str] = &[
     "mkt_tok",
     "oly_anon_id",
     "oly_enc_id",
+    "pk_campaign",
+    "pk_kwd",
+    "pk_source",
+    "pk_medium",
+    "pk_content",
+    "pk_cid",
+    "pk_cpn",
+    "pk_vid",
+    "pk_abe",
+    "pk_abv",
     "rb_clickid",
     "vero_id",
     "_ga",
     "_gl",
 ];
 
-const TRACKING_PARAM_PREFIXES: &[&str] = &["utm_", "mtm_", "pk_", "_ga_"];
+const TRACKING_PARAM_PREFIXES: &[&str] = &["utm_", "mtm_", "_ga_"];
 
 pub fn resolve_input(raw: &str, search_template: &str) -> String {
     let trimmed = raw.trim();
@@ -485,9 +495,9 @@ mod tests {
         );
         assert_eq!(
             strip_tracking_params(
-                "https://example.com/p?id=1&igsh=a&ttclid=b&twclid=c&li_fat_id=d&wbraid=e&gbraid=f&srsltid=g&rdt_cid=h&epik=i&ScCid=j&_hsenc=k&_hsmi=l&ysclid=m&mtm_source=n&pk_campaign=o&_ga_XYZ=p&mtm=keep&pk=keep&_gap=keep"
+                "https://example.com/p?id=1&igsh=a&ttclid=b&twclid=c&li_fat_id=d&wbraid=e&gbraid=f&srsltid=g&rdt_cid=h&epik=i&ScCid=j&_hsenc=k&_hsmi=l&ysclid=m&mtm_source=n&pk_campaign=o&pk_kwd=q&_ga_XYZ=p&mtm=keep&pk=keep&pk_id=42&pk_key=abc&pk_token=tok&_gap=keep"
             ),
-            "https://example.com/p?id=1&mtm=keep&pk=keep&_gap=keep"
+            "https://example.com/p?id=1&mtm=keep&pk=keep&pk_id=42&pk_key=abc&pk_token=tok&_gap=keep"
         );
     }
 
