@@ -56,6 +56,7 @@ pub enum ParsedCommand {
     ToggleSpellcheck,
     ToggleMute,
     TogglePlayback,
+    TogglePin,
     DevTools,
     Password(PasswordMode),
     WhichKey,
@@ -351,6 +352,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         "mute" => Err(CommandParseError::InvalidArg { cmd: "mute", detail: "expected no arguments".into() }),
         "play" if rest.is_empty() => Ok(ParsedCommand::TogglePlayback),
         "play" => Err(CommandParseError::InvalidArg { cmd: "play", detail: "expected no arguments".into() }),
+        "pin" if rest.is_empty() => Ok(ParsedCommand::TogglePin),
+        "pin" => Err(CommandParseError::InvalidArg { cmd: "pin", detail: "expected no arguments".into() }),
         "devtools" => {
             if rest.is_empty() {
                 Ok(ParsedCommand::DevTools)

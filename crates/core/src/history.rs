@@ -74,6 +74,7 @@ pub struct SessionTab {
     pub title: String,
     pub container: ContainerId,
     pub active: bool,
+    pub pinned: bool,
 }
 
 pub struct HistoryStore {
@@ -182,6 +183,9 @@ impl HistoryStore {
                 ALTER TABLE session_tabs_new RENAME TO session_tabs;",
             )?;
             tx.commit()?;
+        }
+        if !columns.iter().any(|col| col == "pinned") {
+            self.conn.execute_batch("ALTER TABLE session_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?;
         }
         Ok(())
     }
@@ -387,8 +391,8 @@ impl HistoryStore {
         tx.execute("DELETE FROM session_tabs WHERE window_id = ?1", params![window_id])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active, pinned)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             )?;
             for (idx, tab) in tabs.iter().enumerate() {
                 stmt.execute(params![
@@ -398,6 +402,7 @@ impl HistoryStore {
                     tab.title,
                     tab.container.as_str(),
                     i64::from(tab.active),
+                    tab.pinned,
                 ])?;
             }
         }
@@ -414,9 +419,9 @@ impl HistoryStore {
 
     pub fn load_sessions(&self) -> Result<Vec<(i64, Vec<SessionTab>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT window_id, url, title, container, is_active
+            "SELECT window_id, url, title, container, is_active, pinned
              FROM session_tabs
-             ORDER BY window_id ASC, position ASC",
+             ORDER BY window_id ASC, pinned DESC, position ASC",
         )?;
         let rows = stmt.query_map([], |row| {
             let window_id: i64 = row.get(0)?;
@@ -424,17 +429,18 @@ impl HistoryStore {
             let title: String = row.get(2)?;
             let container: String = row.get(3)?;
             let active: i64 = row.get(4)?;
-            Ok((window_id, url, title, container, active != 0))
+            Ok((window_id, url, title, container, active != 0, row.get::<_, bool>(5)?))
         })?;
         let mut out: Vec<(i64, Vec<SessionTab>)> = Vec::new();
         for row in rows {
-            let (window_id, url, title, raw_container, active) = row?;
+            let (window_id, url, title, raw_container, active, pinned) = row?;
             if let Ok(container) = ContainerId::new(&raw_container) {
                 let tab = SessionTab {
                     url,
                     title,
                     container,
                     active,
+                    pinned,
                 };
                 if let Some((last_id, tabs)) = out.last_mut()
                     && *last_id == window_id
@@ -541,12 +547,14 @@ mod tests {
                 title: "A".into(),
                 container: ContainerId::default(),
                 active: false,
+                pinned: true,
             },
             SessionTab {
                 url: "https://b.example".into(),
                 title: "B".into(),
                 container: ContainerId::new("work").unwrap(),
                 active: true,
+                pinned: false,
             },
         ];
         let tabs_win2 = vec![SessionTab {
@@ -554,6 +562,7 @@ mod tests {
             title: "C".into(),
             container: ContainerId::default(),
             active: true,
+            pinned: false,
         }];
         store.save_window_session(1, &tabs_win1).unwrap();
         store.save_window_session(2, &tabs_win2).unwrap();
@@ -647,12 +656,14 @@ mod tests {
                         title: "One".into(),
                         container: ContainerId::default(),
                         active: false,
+                        pinned: false,
                     },
                     SessionTab {
                         url: "https://two.example".into(),
                         title: "Two".into(),
                         container: ContainerId::new("work").unwrap(),
                         active: true,
+                        pinned: false,
                     },
                 ],
             )]
@@ -668,6 +679,7 @@ mod tests {
             title: "Second".into(),
             container: ContainerId::default(),
             active: true,
+            pinned: false,
         }];
         store.save_window_session(2, &win2).unwrap();
         assert_eq!(store.load_sessions().unwrap().len(), 2);

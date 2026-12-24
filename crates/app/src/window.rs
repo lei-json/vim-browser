@@ -184,6 +184,7 @@ impl SessionCoordinator {
 }
 
 struct Tab {
+    pinned: bool,
     id: u64,
     container: ContainerId,
     private: bool,
@@ -1100,6 +1101,9 @@ pub fn open_window(
                 Some(tab.url)
             };
             add_tab(&state, url, Some(tab.container), private);
+            if let Some(restored) = state.borrow_mut().tabs.last_mut() {
+                restored.pinned = tab.pinned;
+            }
         }
         {
             let mut st = state.borrow_mut();
@@ -1892,6 +1896,7 @@ fn add_tab_with_options(
         let stack_name = format!("tab-{tab_id}");
         st.stack.add_named(&web_view, Some(&stack_name));
         st.tabs.push(Tab {
+            pinned: false,
             id: tab_id,
             container: cid.clone(),
             private: tab_private,
@@ -2203,6 +2208,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let filter_gen = filters.generation();
                 let stack = st.stack.clone();
                 st.tabs.push(Tab {
+                    pinned: false,
                     id: new_tab_id,
                     container: container.clone(),
                     private,
@@ -2569,6 +2575,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let mut st = state.borrow_mut();
                     if st.active_index > 0 {
                         let i = st.active_index;
+                        if st.tabs[i].pinned != st.tabs[i - 1].pinned { continue; }
                         st.tabs.swap(i, i - 1);
                         st.active_index = i - 1;
                         rebuild_tab_strip(state, &st);
@@ -2581,6 +2588,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let mut st = state.borrow_mut();
                     if st.active_index + 1 < st.tabs.len() {
                         let i = st.active_index;
+                        if st.tabs[i].pinned != st.tabs[i + 1].pinned { continue; }
                         st.tabs.swap(i, i + 1);
                         st.active_index = i + 1;
                         rebuild_tab_strip(state, &st);
@@ -2805,6 +2813,19 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         set_status(&state.borrow(), msg);
                     });
                 }
+            }
+            HostEffect::TogglePin => {
+                let mut st = state.borrow_mut();
+                let active = st.active_index;
+                if active >= st.tabs.len() { continue; }
+                let mut tab = st.tabs.remove(active);
+                tab.pinned = !tab.pinned;
+                let index = st.tabs.partition_point(|t| t.pinned);
+                st.tabs.insert(index, tab);
+                st.active_index = index;
+                rebuild_tab_strip(state, &st);
+                drop(st);
+                persist_session(state);
             }
             HostEffect::ToggleDevTools => {
                 enum DevToolsOp {
@@ -3237,6 +3258,10 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         let Some(idx) = st.tabs.iter().position(|t| t.id == tab_id) else {
             return;
         };
+        if st.tabs[idx].pinned {
+            set_status(&st, "Tab pinned. Use :pin to unpin before closing");
+            return;
+        }
         let removed = st.tabs.remove(idx);
         if !removed.private && !removed.url.is_empty() {
             st.closed_tabs.push((removed.url, removed.container));
@@ -3296,6 +3321,7 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
 
     for (idx, tab) in st.tabs.iter().enumerate() {
         let label = format_tab_label(idx, &tab.title, &tab.url, &tab.container, tab.private);
+        let label = if tab.pinned { format!("[pin] {label}") } else { label };
         let label = if tab.web_view.is_muted() {
             format!("[muted] {label}")
         } else if tab.web_view.is_playing_audio() {
@@ -3890,6 +3916,7 @@ fn persist_session(state: &Rc<RefCell<BrowserState>>) {
                 title: tab.title.clone(),
                 container: tab.container.clone(),
                 active: idx == st.active_index,
+                pinned: tab.pinned,
             })
             .collect();
         (Rc::clone(&st.history), st.window_id, tabs)

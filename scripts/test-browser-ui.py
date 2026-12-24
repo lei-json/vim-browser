@@ -192,6 +192,15 @@ esac
     wait_for(lambda: url + "/sample.pdf" in rows("history"), "inline PDF completed navigation")
     if list((home / "DOWNLOAD_DIR").iterdir()):
         raise AssertionError("inline PDF was downloaded")
+    keys(f":tabnew {url}/pinned\n")
+    wait_for(lambda: url + "/pinned" in rows("history"), "second tab loaded")
+    keys(":pin\n:tabclose\n")
+    def pinned():
+        return conn.execute("SELECT url, pinned, is_active FROM session_tabs ORDER BY position").fetchall()
+    wait_for(lambda: pinned() == [(url + "/pinned", 1, 1), (url + "/sample.pdf", 0, 0)],
+             "pinned tab stayed active at the front")
+    keys(":pin\n:tabclose\n")
+    wait_for(lambda: pinned() == [(url + "/sample.pdf", 0, 1)], "unpinned tab closed")
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")
