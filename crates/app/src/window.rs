@@ -7,9 +7,9 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
 use browser_core::{
-    BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore, HostEffect, Key,
-    KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
-    PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
+    BrowserRuntime, ClearTarget, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
+    HostEffect, Key, KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem,
+    PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
     origin_from_url, parse_origin, resolve_input, sanitize_navigation_url, set_unix_mode_nofollow,
     suggest_save_filename, unique_download_path,
 };
@@ -1123,47 +1123,78 @@ fn configure_webview_settings(
     }
 }
 
-fn clear_website_data_async(app: &Application, sessions: Vec<NetworkSession>, quit_after: bool) {
+type ClearDoneCallback = Box<dyn FnOnce(usize, usize, usize)>;
+
+fn clear_website_data_async(
+    app: &Application,
+    sessions: Vec<NetworkSession>,
+    data_types: webkit6::WebsiteDataTypes,
+    quit_after: bool,
+    on_done: Option<ClearDoneCallback>,
+) {
     let managers: Vec<_> = sessions
         .into_iter()
         .filter_map(|s| s.website_data_manager())
         .collect();
     if managers.is_empty() {
+        if let Some(cb) = on_done {
+            cb(0, 0, 0);
+        }
         if quit_after {
             app.quit();
         }
         return;
     }
     let total = managers.len();
-    let (tx, rx) = mpsc::channel::<()>();
+    let (tx, rx) = mpsc::channel::<bool>();
     for dm in managers {
         let tx = tx.clone();
         dm.clear(
-            webkit6::WebsiteDataTypes::ALL,
+            data_types,
             glib::TimeSpan::from_seconds(0),
             None::<&gio::Cancellable>,
             move |res| {
-                if let Err(err) = res {
-                    eprintln!("[privacy warning] failed to clear website data: {err}");
-                }
-                let _ = tx.send(());
+                let ok = match res {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!("[privacy warning] failed to clear website data: {err}");
+                        false
+                    }
+                };
+                let _ = tx.send(ok);
             },
         );
     }
     drop(tx);
     let mut hold = Some(app.hold());
     let app = app.clone();
-    let mut done = 0usize;
-    let started = std::time::Instant::now();
+    let mut cleared = 0usize;
+    let mut failed = 0usize;
+    let mut on_done = on_done;
+    let started = Instant::now();
     glib::timeout_add_local(Duration::from_millis(20), move || {
-        while rx.try_recv().is_ok() {
-            done += 1;
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(true) => cleared += 1,
+                Ok(false) => failed += 1,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
-        if done >= total || started.elapsed() >= Duration::from_secs(10) {
-            if done < total {
+        let completed = cleared + failed;
+        if completed >= total || disconnected || started.elapsed() >= Duration::from_secs(10) {
+            if completed < total {
+                let reason = if disconnected { "channel closed" } else { "timed out" };
                 eprintln!(
-                    "[privacy warning] clear_data_on_exit timed out ({done}/{total} sessions cleared)"
+                    "[privacy warning] website data clear {reason} ({completed}/{total} sessions finished, {cleared} cleared, {failed} failed)"
                 );
+            }
+            if let Some(cb) = on_done.take() {
+                cb(cleared, failed, total);
             }
             hold.take();
             if quit_after {
@@ -1219,23 +1250,61 @@ fn clear_browsing_data_on_exit(
     session_coord: &SessionCoordinator,
     quit_after: bool,
 ) {
-    let _ = history.clear_history();
-    let _ = history.clear_session();
-    let _ = history.clear_site_data_records();
-    sync_shield_disabled_file(history, &paths.shield_disabled_file);
-    let (opened, sessions) = session_coord.all_session_entries();
-    clear_unopened_container_dirs(paths, &opened);
-    clear_website_data_async(app, sessions, quit_after);
+    let (sessions, _db_errors, _failed_dirs) =
+        clear_all_persistent_sync(history, paths, session_coord);
+    clear_website_data_async(
+        app,
+        sessions,
+        webkit6::WebsiteDataTypes::ALL,
+        quit_after,
+        None,
+    );
 }
 
+fn clear_all_persistent_sync(
+    history: &HistoryStore,
+    paths: &browser_core::XdgPaths,
+    session_coord: &SessionCoordinator,
+) -> (Vec<NetworkSession>, Vec<&'static str>, usize) {
+    let mut db_errors = Vec::new();
+    if let Err(err) = history.clear_history() {
+        eprintln!("[privacy warning] failed to clear history: {err}");
+        db_errors.push("history");
+    }
+    if let Err(err) = history.clear_session() {
+        eprintln!("[privacy warning] failed to clear session: {err}");
+        db_errors.push("session");
+    }
+    if let Err(err) = history.clear_site_data_records() {
+        eprintln!("[privacy warning] failed to clear site data records: {err}");
+        db_errors.push("site data");
+    }
+    sync_shield_disabled_file(history, &paths.shield_disabled_file);
+    let (opened, sessions) = session_coord.all_session_entries();
+    let failed_dirs = clear_unopened_container_dirs(paths, &opened, true, true);
+    (sessions, db_errors, failed_dirs)
+}
+
+/// Removes unopened container directories for each enabled root (`data_dir`, `cache_dir`)
+/// and returns the count of unique unopened container IDs that failed to delete.
+/// When both flags are false, deletes nothing and returns the count of unopened container IDs
+/// remaining under `data_dir/containers`.
 fn clear_unopened_container_dirs(
     paths: &browser_core::XdgPaths,
     opened: &HashSet<ContainerId>,
-) {
-    for root in [
-        paths.data_dir.join("containers"),
-        paths.cache_dir.join("containers"),
-    ] {
+    clear_data: bool,
+    clear_cache: bool,
+) -> usize {
+    let mut skipped = HashSet::new();
+    let count_only = !clear_data && !clear_cache;
+    let roots = [
+        (paths.data_dir.join("containers"), clear_data, true),
+        (paths.cache_dir.join("containers"), clear_cache, false),
+    ];
+    for (root, should_remove, is_data_root) in roots {
+        if !should_remove && !(count_only && is_data_root) {
+            continue;
+        }
         if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
             continue;
         }
@@ -1255,9 +1324,260 @@ fn clear_unopened_container_dirs(
             let Ok(cid) = ContainerId::new(&name) else {
                 continue;
             };
-            if !opened.contains(&cid) {
-                let _ = fs::remove_dir_all(entry.path());
+            if opened.contains(&cid) {
+                continue;
             }
+            if should_remove {
+                if let Err(err) = fs::remove_dir_all(entry.path()) {
+                    eprintln!(
+                        "[privacy warning] failed to remove unopened container dir {}: {err}",
+                        entry.path().display()
+                    );
+                    skipped.insert(cid);
+                }
+            } else {
+                skipped.insert(cid);
+            }
+        }
+    }
+    skipped.len()
+}
+
+fn unopened_containers_note(count: usize, noun_suffix: &str) -> String {
+    let label = if count == 1 { "container" } else { "containers" };
+    format!("{count} unopened {label} {noun_suffix}")
+}
+
+fn format_clear_status(
+    what: &str,
+    cleared: usize,
+    failed: usize,
+    total: usize,
+    notes: &[String],
+    has_failure: bool,
+) -> String {
+    let mut details = Vec::new();
+    let session_incomplete = failed > 0 || cleared < total;
+    if total == 0 {
+        details.push("no active sessions".to_string());
+    } else if session_incomplete {
+        let timed_out = total.saturating_sub(cleared + failed);
+        details.push(format!("{cleared}/{total} sessions cleared"));
+        if failed > 0 {
+            details.push(format!("{failed} failed"));
+        }
+        if timed_out > 0 {
+            details.push(format!("{timed_out} timed out"));
+        }
+    }
+    details.extend(notes.iter().cloned());
+    let prefix = if has_failure || session_incomplete {
+        format!("Clear {what} incomplete")
+    } else {
+        format!("Cleared {what}")
+    };
+    if details.is_empty() {
+        prefix
+    } else {
+        format!("{prefix} ({})", details.join("; "))
+    }
+}
+
+fn make_clear_status_callback(
+    state: &Rc<RefCell<BrowserState>>,
+    what: &'static str,
+    notes: Vec<String>,
+    has_failure: bool,
+) -> ClearDoneCallback {
+    let weak = Rc::downgrade(state);
+    Box::new(move |cleared, failed, total| {
+        if let Some(state) = weak.upgrade()
+            && let Ok(st) = state.try_borrow()
+        {
+            let msg = format_clear_status(what, cleared, failed, total, &notes, has_failure);
+            set_status(&st, &msg);
+        }
+    })
+}
+
+fn disable_live_js_permissions(state: &Rc<RefCell<BrowserState>>, private_only: bool) {
+    let webviews: Vec<WebView> = {
+        let st = state.borrow();
+        if st.runtime.options().js_enabled {
+            return;
+        }
+        st.tabs
+            .iter()
+            .filter(|tab| tab.private == private_only)
+            .map(|tab| tab.web_view.clone())
+            .collect()
+    };
+    for wv in webviews {
+        if let Some(settings) = WebViewExt::settings(&wv) {
+            set_js_enabled_on_settings(&settings, false);
+        }
+    }
+}
+
+fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
+    let (app, window_private, ephemeral_session) = {
+        let st = state.borrow();
+        (
+            st.app.clone(),
+            st.window_private,
+            st.ephemeral_session.clone(),
+        )
+    };
+
+    if window_private {
+        match target {
+            ClearTarget::History => {
+                set_status(&state.borrow(), "Private window has no persistent history");
+            }
+            ClearTarget::Session => {
+                set_status(&state.borrow(), "Private window has no persistent session");
+            }
+            ClearTarget::Cookies | ClearTarget::Cache | ClearTarget::All => {
+                let (data_types, what) = match target {
+                    ClearTarget::Cookies => (webkit6::WebsiteDataTypes::COOKIES, "private cookies"),
+                    ClearTarget::Cache => (
+                        webkit6::WebsiteDataTypes::DISK_CACHE
+                            | webkit6::WebsiteDataTypes::MEMORY_CACHE,
+                        "private cache",
+                    ),
+                    ClearTarget::All => {
+                        {
+                            let mut st = state.borrow_mut();
+                            st.private_permissions.clear();
+                            st.last_blocked_permission = None;
+                        }
+                        disable_live_js_permissions(state, true);
+                        (webkit6::WebsiteDataTypes::ALL, "private browsing data")
+                    }
+                    ClearTarget::History | ClearTarget::Session => unreachable!(),
+                };
+                let Some(ephemeral) = ephemeral_session else {
+                    let msg = if target == ClearTarget::All {
+                        "Cleared private permissions (no active private session)"
+                    } else {
+                        "No active private session to clear"
+                    };
+                    set_status(&state.borrow(), msg);
+                    return;
+                };
+                set_status(&state.borrow(), &format!("Clearing {what}..."));
+                clear_website_data_async(
+                    &app,
+                    vec![ephemeral],
+                    data_types,
+                    false,
+                    Some(make_clear_status_callback(state, what, Vec::new(), false)),
+                );
+            }
+        }
+        return;
+    }
+
+    let (history, paths, session_coord) = {
+        let st = state.borrow();
+        (
+            Rc::clone(&st.history),
+            st.runtime.paths(),
+            Rc::clone(&st.session_coord),
+        )
+    };
+    let has_private_tabs = ephemeral_session.is_some();
+    match target {
+        ClearTarget::History => match history.clear_history() {
+            Ok(()) => {
+                set_status(&state.borrow(), "Cleared browsing history");
+                refresh_sidebar_if_open(state);
+            }
+            Err(err) => {
+                set_status(&state.borrow(), &format!("History clear failed: {err}"));
+            }
+        },
+        ClearTarget::Session => match history.clear_session() {
+            Ok(()) => set_status(&state.borrow(), "Cleared saved session"),
+            Err(err) => set_status(&state.borrow(), &format!("Session clear failed: {err}")),
+        },
+        ClearTarget::Cookies => {
+            let (opened, sessions) = session_coord.all_session_entries();
+            let unopened = clear_unopened_container_dirs(&paths, &opened, false, false);
+            let mut notes = Vec::new();
+            if unopened > 0 {
+                notes.push(unopened_containers_note(unopened, "untouched"));
+            }
+            if has_private_tabs {
+                notes.push("private tabs untouched".to_string());
+            }
+            set_status(&state.borrow(), "Clearing cookies...");
+            clear_website_data_async(
+                &app,
+                sessions,
+                webkit6::WebsiteDataTypes::COOKIES,
+                false,
+                Some(make_clear_status_callback(state, "cookies", notes, false)),
+            );
+        }
+        ClearTarget::Cache => {
+            let (opened, sessions) = session_coord.all_session_entries();
+            let failed_dirs = clear_unopened_container_dirs(&paths, &opened, false, true);
+            let mut notes = Vec::new();
+            let has_failure = failed_dirs > 0;
+            if has_failure {
+                let label = if failed_dirs == 1 {
+                    "container cache"
+                } else {
+                    "container caches"
+                };
+                notes.push(format!("{failed_dirs} unopened {label} failed to clear"));
+            }
+            if has_private_tabs {
+                notes.push("private tabs untouched".to_string());
+            }
+            set_status(&state.borrow(), "Clearing cache...");
+            clear_website_data_async(
+                &app,
+                sessions,
+                webkit6::WebsiteDataTypes::DISK_CACHE | webkit6::WebsiteDataTypes::MEMORY_CACHE,
+                false,
+                Some(make_clear_status_callback(state, "cache", notes, has_failure)),
+            );
+        }
+        ClearTarget::All => {
+            if !has_private_tabs {
+                state.borrow_mut().last_blocked_permission = None;
+            }
+            let (sessions, db_errors, failed_dirs) =
+                clear_all_persistent_sync(&history, &paths, &session_coord);
+            sync_all_shields(state);
+            disable_live_js_permissions(state, false);
+            refresh_sidebar_if_open(state);
+            let mut notes = Vec::new();
+            let has_failure = !db_errors.is_empty() || failed_dirs > 0;
+            if !db_errors.is_empty() {
+                notes.push(format!("DB clear failed: {}", db_errors.join(", ")));
+            }
+            if failed_dirs > 0 {
+                notes.push(unopened_containers_note(failed_dirs, "failed to clear"));
+            }
+            if has_private_tabs {
+                notes.push("private tabs untouched".to_string());
+            }
+            set_status(&state.borrow(), "Clearing browsing data...");
+            clear_website_data_async(
+                &app,
+                sessions,
+                webkit6::WebsiteDataTypes::ALL,
+                false,
+                Some(make_clear_status_callback(
+                    state,
+                    "browsing data",
+                    notes,
+                    has_failure,
+                )),
+            );
         }
     }
 }
@@ -2427,13 +2747,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::ToggleShield(arg) => toggle_shield(state, arg),
             HostEffect::UpdateFilters => update_filters_async(state),
             HostEffect::StartHints(mode) => start_hints(state, mode),
-            HostEffect::ClearSession => {
-                let history = Rc::clone(&state.borrow().history);
-                match history.clear_session() {
-                    Ok(()) => set_status(&state.borrow(), "Cleared saved session"),
-                    Err(err) => set_status(&state.borrow(), &format!("Session clear failed: {err}")),
-                }
-            }
+            HostEffect::ClearData(target) => handle_clear_data(state, target),
             HostEffect::SavePage => save_active_page(state),
             HostEffect::PrintPage => {
                 let target = {
@@ -5107,5 +5421,127 @@ mod tests {
             false,
             "https://private.example/page"
         ));
+    }
+
+    #[test]
+    fn clear_unopened_container_dirs_respects_data_and_cache_flags() {
+        let base = std::env::temp_dir().join(format!(
+            "vim-browser-clear-containers-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let paths = browser_core::XdgPaths::from_base_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+
+        let opened_id = ContainerId::new("opened").unwrap();
+        let closed_id = ContainerId::new("closed").unwrap();
+        let cache_only_id = ContainerId::new("cacheonly").unwrap();
+        let opened_dirs = paths.container_dirs(&opened_id);
+        let closed_dirs = paths.container_dirs(&closed_id);
+        let cache_only_dirs = paths.container_dirs(&cache_only_id);
+        let invalid_dir = paths.data_dir.join("containers").join("BAD NAME");
+        let symlink_target = base.join("outside");
+        let symlink_path = paths.data_dir.join("containers").join("linked");
+
+        for dir in [
+            &opened_dirs.data_dir,
+            &opened_dirs.cache_dir,
+            &closed_dirs.data_dir,
+            &closed_dirs.cache_dir,
+            &cache_only_dirs.cache_dir,
+            &invalid_dir,
+            &symlink_target,
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&symlink_target, &symlink_path).unwrap();
+
+        let opened = HashSet::from([opened_id]);
+
+        // Cookies mode: deletes nothing, counts only valid unopened dirs in data_dir.
+        assert_eq!(clear_unopened_container_dirs(&paths, &opened, false, false), 1);
+        assert!(closed_dirs.data_dir.exists());
+        assert!(closed_dirs.cache_dir.exists());
+        assert!(cache_only_dirs.cache_dir.exists());
+        assert!(opened_dirs.data_dir.exists());
+        assert!(invalid_dir.exists());
+        assert!(symlink_target.exists());
+
+        // Cache mode: deletes only unopened cache dirs; leaves data dirs and opened cache intact.
+        assert_eq!(clear_unopened_container_dirs(&paths, &opened, false, true), 0);
+        assert!(closed_dirs.data_dir.exists());
+        assert!(!closed_dirs.cache_dir.exists());
+        assert!(!cache_only_dirs.cache_dir.exists());
+        assert!(opened_dirs.cache_dir.exists());
+        assert!(invalid_dir.exists());
+        assert!(symlink_target.exists());
+
+        // Recreate closed cache dir to verify All mode removes both unopened data and cache dirs.
+        fs::create_dir_all(&closed_dirs.cache_dir).unwrap();
+        assert_eq!(clear_unopened_container_dirs(&paths, &opened, true, true), 0);
+        assert!(!closed_dirs.data_dir.exists());
+        assert!(!closed_dirs.cache_dir.exists());
+        assert!(opened_dirs.data_dir.exists());
+        assert!(opened_dirs.cache_dir.exists());
+        assert!(invalid_dir.exists());
+        assert!(symlink_target.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn formats_clear_status_honestly() {
+        assert_eq!(
+            format_clear_status("cookies", 2, 0, 2, &[], false),
+            "Cleared cookies"
+        );
+        assert_eq!(
+            format_clear_status(
+                "cookies",
+                1,
+                0,
+                1,
+                &[
+                    unopened_containers_note(1, "untouched"),
+                    "private tabs untouched".to_string(),
+                ],
+                false,
+            ),
+            "Cleared cookies (1 unopened container untouched; private tabs untouched)"
+        );
+        assert_eq!(
+            format_clear_status(
+                "cookies",
+                0,
+                0,
+                0,
+                &[unopened_containers_note(2, "untouched")],
+                false,
+            ),
+            "Cleared cookies (no active sessions; 2 unopened containers untouched)"
+        );
+        assert_eq!(
+            format_clear_status("cookies", 1, 1, 2, &[], false),
+            "Clear cookies incomplete (1/2 sessions cleared; 1 failed)"
+        );
+        assert_eq!(
+            format_clear_status("cache", 0, 0, 1, &[], false),
+            "Clear cache incomplete (0/1 sessions cleared; 1 timed out)"
+        );
+        assert_eq!(
+            format_clear_status(
+                "browsing data",
+                1,
+                0,
+                1,
+                &["DB clear failed: history".to_string()],
+                true,
+            ),
+            "Clear browsing data incomplete (DB clear failed: history)"
+        );
     }
 }

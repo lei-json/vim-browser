@@ -632,7 +632,7 @@ impl BrowserRuntime {
             ParsedCommand::Shield(arg) => self.push_effect(HostEffect::ToggleShield(arg)),
             ParsedCommand::ShieldUpdate => self.push_effect(HostEffect::UpdateFilters),
             ParsedCommand::Pick => self.push_effect(HostEffect::OpenPicker(PickerSource::All)),
-            ParsedCommand::SessionClear => self.push_effect(HostEffect::ClearSession),
+            ParsedCommand::ClearData(target) => self.push_effect(HostEffect::ClearData(target)),
             ParsedCommand::Sidebar(kind) => self.push_effect(HostEffect::ToggleSidebar(kind)),
             ParsedCommand::Hint(mode) => self.push_effect(HostEffect::StartHints(mode)),
             ParsedCommand::Perm(action) => self.push_effect(HostEffect::PermissionCommand(action)),
@@ -1803,8 +1803,51 @@ mod tests {
         );
         assert_eq!(
             rt.run_command(":session clear"),
-            (Ok(()), vec![HostEffect::ClearSession])
+            (Ok(()), vec![HostEffect::ClearData(crate::action::ClearTarget::Session)])
         );
+        assert_eq!(
+            rt.run_command(":session-clear"),
+            (Ok(()), vec![HostEffect::ClearData(crate::action::ClearTarget::Session)])
+        );
+        assert_eq!(
+            rt.run_command(":history clear"),
+            (Ok(()), vec![HostEffect::ClearData(crate::action::ClearTarget::History)])
+        );
+        assert_eq!(
+            rt.run_command(":cookies clear"),
+            (Ok(()), vec![HostEffect::ClearData(crate::action::ClearTarget::Cookies)])
+        );
+        assert_eq!(
+            rt.run_command(":cache clear"),
+            (Ok(()), vec![HostEffect::ClearData(crate::action::ClearTarget::Cache)])
+        );
+        assert_eq!(
+            rt.run_command(":clear all"),
+            (Ok(()), vec![HostEffect::ClearData(crate::action::ClearTarget::All)])
+        );
+        assert!(rt.run_command(":clear").0.is_err());
+        assert!(rt.run_command(":cookies").0.is_err());
+        assert!(rt.run_command(":cache").0.is_err());
+        assert!(rt.run_command(":history bogus").0.is_err());
+        for (idx, (action_name, target)) in [
+            ("clear_history", crate::action::ClearTarget::History),
+            ("clear_cookies", crate::action::ClearTarget::Cookies),
+            ("clear_cache", crate::action::ClearTarget::Cache),
+            ("clear_session", crate::action::ClearTarget::Session),
+            ("clear_all", crate::action::ClearTarget::All),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = format!("<C-F{}>", idx + 1);
+            let cmd = format!(":map n {key} {action_name}");
+            assert_eq!(rt.run_command(&cmd).0, Ok(()));
+            let seq = parse_key_seq(&key, "\\").unwrap();
+            assert_eq!(
+                rt.handle_key(Mode::Normal, seq.0[0].clone()),
+                (KeyHandleResult::Matched, vec![HostEffect::ClearData(target)])
+            );
+        }
         assert_eq!(
             rt.run_command(":downloads"),
             (Ok(()), vec![HostEffect::ToggleSidebar(SidebarKind::Downloads)])

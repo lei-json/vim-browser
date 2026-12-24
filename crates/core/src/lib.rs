@@ -17,7 +17,8 @@ pub mod permissions;
 pub mod url;
 
 pub use action::{
-    Action, HintMode, HostEffect, PermAction, ShieldArg, SidebarKind, parse_action_name,
+    Action, ClearTarget, HintMode, HostEffect, PermAction, ShieldArg, SidebarKind,
+    parse_action_name,
 };
 pub use command::{CommandParseError, ParsedCommand, ZoomArg, parse_command};
 pub use config::{ContainerDirs, ContainerError, ContainerId, CookiePolicy, Options, XdgPaths};

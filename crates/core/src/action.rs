@@ -41,6 +41,44 @@ impl fmt::Display for SidebarKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ClearTarget {
+    History,
+    Cookies,
+    Cache,
+    Session,
+    All,
+}
+
+impl ClearTarget {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ClearTarget::History => "history",
+            ClearTarget::Cookies => "cookies",
+            ClearTarget::Cache => "cache",
+            ClearTarget::Session => "session",
+            ClearTarget::All => "all",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "history" => Some(ClearTarget::History),
+            "cookies" => Some(ClearTarget::Cookies),
+            "cache" => Some(ClearTarget::Cache),
+            "session" => Some(ClearTarget::Session),
+            "all" => Some(ClearTarget::All),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ClearTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HintMode {
     Click,
     NewTab,
@@ -91,7 +129,7 @@ pub enum Action {
     ToggleShield(ShieldArg),
     UpdateFilters,
     StartHints(HintMode),
-    ClearSession,
+    ClearData(ClearTarget),
     SavePage,
     PrintPage,
     Password(PasswordMode),
@@ -172,7 +210,7 @@ impl Action {
             Action::StartHints(HintMode::NewTab) => "hints_new_tab".to_string(),
             Action::StartHints(HintMode::YankText) => "yank_hint".to_string(),
             Action::StartHints(HintMode::YankLink) => "yank_link_hint".to_string(),
-            Action::ClearSession => "clear_session".to_string(),
+            Action::ClearData(target) => format!("clear_{}", target.as_str()),
             Action::SavePage => "save_page".to_string(),
             Action::PrintPage => "print_page".to_string(),
             Action::Password(PasswordMode::Fill) => "pw_fill".to_string(),
@@ -249,7 +287,7 @@ impl Action {
             Action::ToggleShield(arg) => HostEffect::ToggleShield(*arg),
             Action::UpdateFilters => HostEffect::UpdateFilters,
             Action::StartHints(mode) => HostEffect::StartHints(*mode),
-            Action::ClearSession => HostEffect::ClearSession,
+            Action::ClearData(target) => HostEffect::ClearData(*target),
             Action::SavePage => HostEffect::SavePage,
             Action::PrintPage => HostEffect::PrintPage,
             Action::Password(mode) => HostEffect::Password(*mode),
@@ -325,7 +363,11 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
             Some(Action::StartHints(HintMode::YankText))
         }
         "yank_link_hint" | "hints_yank_link" => Some(Action::StartHints(HintMode::YankLink)),
-        "clear_session" => Some(Action::ClearSession),
+        "clear_history" => Some(Action::ClearData(ClearTarget::History)),
+        "clear_cookies" => Some(Action::ClearData(ClearTarget::Cookies)),
+        "clear_cache" => Some(Action::ClearData(ClearTarget::Cache)),
+        "clear_session" => Some(Action::ClearData(ClearTarget::Session)),
+        "clear_all" => Some(Action::ClearData(ClearTarget::All)),
         "save_page" => Some(Action::SavePage),
         "print_page" | "print" => Some(Action::PrintPage),
         "pw_fill" => Some(Action::Password(PasswordMode::Fill)),
@@ -418,7 +460,7 @@ pub enum HostEffect {
     ToggleShield(ShieldArg),
     UpdateFilters,
     StartHints(HintMode),
-    ClearSession,
+    ClearData(ClearTarget),
     SavePage,
     PrintPage,
     Password(PasswordMode),
@@ -529,7 +571,41 @@ mod tests {
             parse_action_name("mode_hint"),
             Some(Action::SetMode(Mode::Hint))
         );
-        assert_eq!(parse_action_name("clear_session"), Some(Action::ClearSession));
+        assert_eq!(
+            parse_action_name("clear_history"),
+            Some(Action::ClearData(ClearTarget::History))
+        );
+        assert_eq!(
+            parse_action_name("clear_cookies"),
+            Some(Action::ClearData(ClearTarget::Cookies))
+        );
+        assert_eq!(
+            parse_action_name("clear_cache"),
+            Some(Action::ClearData(ClearTarget::Cache))
+        );
+        assert_eq!(
+            parse_action_name("clear_session"),
+            Some(Action::ClearData(ClearTarget::Session))
+        );
+        assert_eq!(
+            parse_action_name("clear_all"),
+            Some(Action::ClearData(ClearTarget::All))
+        );
+        assert_eq!(
+            parse_action_name("clear-all"),
+            Some(Action::ClearData(ClearTarget::All))
+        );
+        assert_eq!(Action::ClearData(ClearTarget::History).label(), "clear_history");
+        assert_eq!(Action::ClearData(ClearTarget::Cookies).label(), "clear_cookies");
+        assert_eq!(Action::ClearData(ClearTarget::Cache).label(), "clear_cache");
+        assert_eq!(Action::ClearData(ClearTarget::Session).label(), "clear_session");
+        assert_eq!(Action::ClearData(ClearTarget::All).label(), "clear_all");
+        assert_eq!(
+            Action::ClearData(ClearTarget::Cache).to_host_effect(),
+            Some(HostEffect::ClearData(ClearTarget::Cache))
+        );
+        assert_eq!(ClearTarget::parse("History"), Some(ClearTarget::History));
+        assert_eq!(ClearTarget::parse("cookie"), None);
         assert_eq!(parse_action_name("yank_url"), Some(Action::YankUrl));
         assert_eq!(parse_action_name("yy"), Some(Action::YankUrl));
         assert_eq!(

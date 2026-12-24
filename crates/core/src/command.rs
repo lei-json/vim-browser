@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::action::{HintMode, PermAction, ShieldArg, SidebarKind};
+use crate::action::{ClearTarget, HintMode, PermAction, ShieldArg, SidebarKind};
 use crate::config::ContainerId;
 use crate::mode::Mode;
 use crate::passwords::PasswordMode;
@@ -43,7 +43,7 @@ pub enum ParsedCommand {
     Shield(ShieldArg),
     ShieldUpdate,
     Pick,
-    SessionClear,
+    ClearData(ClearTarget),
     Sidebar(SidebarKind),
     Hint(HintMode),
     Perm(PermAction),
@@ -194,11 +194,64 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             }),
         },
         "pick" | "picker" => Ok(ParsedCommand::Pick),
-        "history" => Ok(ParsedCommand::Sidebar(SidebarKind::History)),
+        "history" => {
+            if rest.is_empty() {
+                Ok(ParsedCommand::Sidebar(SidebarKind::History))
+            } else if rest.eq_ignore_ascii_case("clear") {
+                Ok(ParsedCommand::ClearData(ClearTarget::History))
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "history",
+                    detail: format!("expected 'clear' (got '{rest}')"),
+                })
+            }
+        }
+        "cookies" => {
+            if rest.eq_ignore_ascii_case("clear") {
+                Ok(ParsedCommand::ClearData(ClearTarget::Cookies))
+            } else if rest.is_empty() {
+                Err(CommandParseError::MissingArg("cookies <clear>"))
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "cookies",
+                    detail: format!("expected 'clear' (got '{rest}')"),
+                })
+            }
+        }
+        "cache" => {
+            if rest.eq_ignore_ascii_case("clear") {
+                Ok(ParsedCommand::ClearData(ClearTarget::Cache))
+            } else if rest.is_empty() {
+                Err(CommandParseError::MissingArg("cache <clear>"))
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "cache",
+                    detail: format!("expected 'clear' (got '{rest}')"),
+                })
+            }
+        }
+        "clear" => {
+            if rest.is_empty() {
+                Err(CommandParseError::MissingArg(
+                    "clear <history|cookies|cache|session|all>",
+                ))
+            } else {
+                let target =
+                    ClearTarget::parse(rest).ok_or_else(|| CommandParseError::InvalidArg {
+                        cmd: "clear",
+                        detail: format!(
+                            "expected history, cookies, cache, session, or all (got '{rest}')"
+                        ),
+                    })?;
+                Ok(ParsedCommand::ClearData(target))
+            }
+        }
         "bookmarks" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
         "session" => {
             if rest.eq_ignore_ascii_case("clear") {
-                Ok(ParsedCommand::SessionClear)
+                Ok(ParsedCommand::ClearData(ClearTarget::Session))
+            } else if rest.is_empty() {
+                Err(CommandParseError::MissingArg("session <clear>"))
             } else {
                 Err(CommandParseError::InvalidArg {
                     cmd: "session",
@@ -206,7 +259,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "session-clear" => Ok(ParsedCommand::SessionClear),
+        "session-clear" => Ok(ParsedCommand::ClearData(ClearTarget::Session)),
         "yank-hint" | "yh" => Ok(ParsedCommand::Hint(HintMode::YankText)),
         "yank-link" | "yl" => Ok(ParsedCommand::Hint(HintMode::YankLink)),
         "downloads" => Ok(ParsedCommand::Sidebar(SidebarKind::Downloads)),
@@ -440,16 +493,52 @@ mod tests {
             ParsedCommand::Sidebar(SidebarKind::History)
         );
         assert_eq!(
+            parse_command(":history clear").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::History)
+        );
+        assert_eq!(
+            parse_command(":history   CLEAR").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::History)
+        );
+        assert_eq!(
+            parse_command(":cookies clear").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::Cookies)
+        );
+        assert_eq!(
+            parse_command(":cache clear").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::Cache)
+        );
+        assert_eq!(
+            parse_command(":clear history").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::History)
+        );
+        assert_eq!(
+            parse_command(":clear cookies").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::Cookies)
+        );
+        assert_eq!(
+            parse_command(":clear cache").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::Cache)
+        );
+        assert_eq!(
+            parse_command(":clear session").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::Session)
+        );
+        assert_eq!(
+            parse_command(":clear all").unwrap(),
+            ParsedCommand::ClearData(ClearTarget::All)
+        );
+        assert_eq!(
             parse_command(":bookmarks").unwrap(),
             ParsedCommand::Sidebar(SidebarKind::Bookmarks)
         );
         assert_eq!(
             parse_command(":session clear").unwrap(),
-            ParsedCommand::SessionClear
+            ParsedCommand::ClearData(ClearTarget::Session)
         );
         assert_eq!(
             parse_command(":session-clear").unwrap(),
-            ParsedCommand::SessionClear
+            ParsedCommand::ClearData(ClearTarget::Session)
         );
         assert_eq!(
             parse_command(":downloads").unwrap(),
@@ -573,7 +662,24 @@ mod tests {
         assert!(parse_command(":container ../escape").is_err());
         assert!(parse_command(":js maybe").is_err());
         assert!(parse_command(":shield maybe").is_err());
+        assert!(parse_command(":session").is_err());
         assert!(parse_command(":session save").is_err());
+        assert!(parse_command(":history extra").is_err());
+        assert!(parse_command(":history clear extra").is_err());
+        assert!(parse_command(":cookies").is_err());
+        assert!(parse_command(":cookies list").is_err());
+        assert!(parse_command(":cookies clear extra").is_err());
+        assert!(parse_command(":cache").is_err());
+        assert!(parse_command(":cache list").is_err());
+        assert!(parse_command(":cache clear extra").is_err());
+        assert_eq!(
+            parse_command(":clear"),
+            Err(CommandParseError::MissingArg(
+                "clear <history|cookies|cache|session|all>"
+            ))
+        );
+        assert!(parse_command(":clear bogus").is_err());
+        assert!(parse_command(":clear history extra").is_err());
         assert!(parse_command(":reader extra").is_err());
         assert_eq!(
             parse_command(":devtools extra"),
