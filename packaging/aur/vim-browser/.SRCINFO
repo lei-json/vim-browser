@@ -1,6 +1,6 @@
 pkgbase = vim-browser
 	pkgdesc = Minimal Wayland/GTK4/WebKitGTK browser with LuaJIT config and native adblocking
-	pkgver = 0.1.2
+	pkgver = 0.1.3
 	pkgrel = 1
 	url = https://github.com/lei-json/vim-browser
 	arch = x86_64
@@ -20,7 +20,7 @@ pkgbase = vim-browser
 	optdepends = libsecret: secret-tool password manager adapter
 	optdepends = python: for scripts/update-filters.py
 	options = !debug
-	source = vim-browser-0.1.2.tar.gz::https://github.com/lei-json/vim-browser/archive/refs/tags/v0.1.2.tar.gz
-	sha256sums = 87df5c4fb80a627fbe490610b94668456cbefae1e77e025c79784e46cff7f728
+	source = vim-browser-0.1.3.tar.gz::https://github.com/lei-json/vim-browser/archive/refs/tags/v0.1.3.tar.gz
+	sha256sums = 27bace2d23625d2d4e79da864cef2696d0e93f2c475f3985dbf3bbe010f87248
 
 pkgname = vim-browser
