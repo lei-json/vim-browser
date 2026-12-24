@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use browser_core::{set_unix_mode_nofollow, unique_download_path};
+use browser_core::{ContainerId, origin_from_url, set_unix_mode_nofollow, unique_download_path};
 use webkit6::NetworkSession;
 
 type StatusListener = Rc<dyn Fn(bool, &str)>;
@@ -13,19 +13,23 @@ type StatusListener = Rc<dyn Fn(bool, &str)>;
 pub enum DownloadState {
     Active(u8),
     Finished,
+    Cancelled,
     Failed(String),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DownloadItem {
+    pub id: u64,
     pub filename: String,
     pub dest: PathBuf,
     pub state: DownloadState,
+    pub can_retry: bool,
 }
 
 enum DownloadStatus {
     Active(f64),
     Finished,
+    Cancelled,
     Failed(String),
 }
 
@@ -33,9 +37,22 @@ struct DownloadEntry {
     id: u64,
     filename: String,
     dest: PathBuf,
+    url: Option<String>,
+    handle: Option<webkit6::Download>,
+    cancelled: bool,
     status: DownloadStatus,
     last_pct: u8,
     private: bool,
+    container: Option<ContainerId>,
+}
+
+impl DownloadEntry {
+    fn is_retryable(&self) -> bool {
+        matches!(
+            self.status,
+            DownloadStatus::Failed(_) | DownloadStatus::Cancelled
+        ) && self.url.is_some()
+    }
 }
 
 /// Tracks active and completed WebKit downloads across all network sessions.
@@ -77,18 +94,32 @@ impl DownloadTracker {
             .retain(|(entry_id, _)| *entry_id != id);
     }
 
-    pub fn hook_session(self: &Rc<Self>, session: &NetworkSession, private: bool) {
+    pub fn hook_session(
+        self: &Rc<Self>,
+        session: &NetworkSession,
+        private: bool,
+        container: Option<ContainerId>,
+    ) {
         let tracker = Rc::clone(self);
+        let container = if private { None } else { container };
         session.connect_download_started(move |_, download| {
             let id = tracker.next_id.get();
             tracker.next_id.set(id + 1);
+            let url = download
+                .request()
+                .and_then(|req| req.uri())
+                .and_then(|uri| is_safe_http_retry_url(uri.as_str()));
             tracker.entries.borrow_mut().push(DownloadEntry {
                 id,
                 filename: "download".to_string(),
                 dest: tracker.downloads_dir.clone(),
+                url,
+                handle: Some(download.clone()),
+                cancelled: false,
                 status: DownloadStatus::Active(0.0),
                 last_pct: 0,
                 private,
+                container: container.clone(),
             });
 
             {
@@ -158,6 +189,7 @@ impl DownloadTracker {
                     let info = {
                         let mut entries = tracker.entries.borrow_mut();
                         entries.iter_mut().find(|e| e.id == id).map(|entry| {
+                            entry.handle.take();
                             entry.status = DownloadStatus::Finished;
                             entry.last_pct = 100;
                             (entry.filename.clone(), entry.dest.clone())
@@ -186,41 +218,105 @@ impl DownloadTracker {
                     let info = {
                         let mut entries = tracker.entries.borrow_mut();
                         entries.iter_mut().find(|e| e.id == id).map(|entry| {
-                            entry.status = DownloadStatus::Failed(msg.clone());
-                            (entry.filename.clone(), entry.dest.clone())
+                            entry.handle.take();
+                            let cancelled = entry.cancelled;
+                            entry.status = if cancelled {
+                                DownloadStatus::Cancelled
+                            } else {
+                                DownloadStatus::Failed(msg.clone())
+                            };
+                            (cancelled, entry.filename.clone(), entry.dest.clone())
                         })
                     };
-                    if let Some((filename, dest)) = info {
+                    if let Some((cancelled, filename, dest)) = info {
                         strip_execute_bits(&dest);
-                        tracker.notify(private, &format!("Download failed ({filename}): {msg}"));
+                        if cancelled {
+                            let partial_note =
+                                if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+                                    format!(
+                                        "Cancelled {filename} (partial file kept at {})",
+                                        dest.display()
+                                    )
+                                } else {
+                                    format!("Cancelled {filename}")
+                                };
+                            tracker.notify(private, &partial_note);
+                        } else {
+                            tracker.notify(
+                                private,
+                                &format!("Download failed ({filename}): {msg}"),
+                            );
+                        }
                     }
                 });
             }
         });
     }
 
+    pub fn cancel(&self, id: u64, private_only: bool) -> bool {
+        let handle = {
+            let mut entries = self.entries.borrow_mut();
+            let Some(entry) = entries
+                .iter_mut()
+                .find(|e| e.id == id && e.private == private_only)
+            else {
+                return false;
+            };
+            if !matches!(entry.status, DownloadStatus::Active(_)) {
+                return false;
+            }
+            let Some(dl) = entry.handle.take() else {
+                return false;
+            };
+            entry.cancelled = true;
+            entry.status = DownloadStatus::Cancelled;
+            dl
+        };
+        handle.cancel();
+        true
+    }
+
+    pub fn retry_info(
+        &self,
+        id: u64,
+        private_only: bool,
+    ) -> Option<(String, bool, Option<ContainerId>)> {
+        let entries = self.entries.borrow();
+        let entry = entries
+            .iter()
+            .find(|e| e.id == id && e.private == private_only)?;
+        if !entry.is_retryable() {
+            return None;
+        }
+        let url = entry.url.as_ref()?.clone();
+        Some((url, entry.private, entry.container.clone()))
+    }
+
     pub fn downloads_dir(&self) -> PathBuf {
         self.downloads_dir.clone()
     }
 
-    pub fn snapshot(&self, include_private: bool) -> Vec<DownloadItem> {
+    pub fn snapshot(&self, private_only: bool) -> Vec<DownloadItem> {
         let entries = self.entries.borrow();
         entries
             .iter()
             .rev()
-            .filter(|entry| include_private || !entry.private)
+            .filter(|entry| entry.private == private_only)
             .map(|entry| {
                 let state = match &entry.status {
                     DownloadStatus::Active(progress) => {
                         DownloadState::Active((progress * 100.0).round() as u8)
                     }
                     DownloadStatus::Finished => DownloadState::Finished,
+                    DownloadStatus::Cancelled => DownloadState::Cancelled,
                     DownloadStatus::Failed(err) => DownloadState::Failed(err.clone()),
                 };
                 DownloadItem {
+                    id: entry.id,
                     filename: entry.filename.clone(),
                     dest: entry.dest.clone(),
                     state,
+                    can_retry: entry.is_retryable(),
                 }
             })
             .collect()
@@ -268,8 +364,23 @@ fn strip_execute_bits(path: &std::path::Path) {
     }
 }
 
-fn is_potentially_dangerous_filename(filename: &str) -> bool {
-    let lower = filename.to_ascii_lowercase();
+/// Validates that a download retry URL is a well-formed `http://` or `https://` URL
+/// without ASCII control characters.
+pub fn is_safe_http_retry_url(raw: &str) -> Option<String> {
+    if raw.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || origin_from_url(trimmed).is_none() {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+pub fn is_potentially_dangerous_filename(filename: &str) -> bool {
+    let lower = filename
+        .trim_end_matches(|c: char| c == '.' || c.is_ascii_whitespace())
+        .to_ascii_lowercase();
     if lower.contains(".so.") {
         return true;
     }
@@ -361,6 +472,8 @@ mod tests {
         assert!(is_potentially_dangerous_filename("icon.svgz"));
         assert!(is_potentially_dangerous_filename("page.htm"));
         assert!(is_potentially_dangerous_filename("page.xhtml"));
+        assert!(is_potentially_dangerous_filename("evil.sh."));
+        assert!(is_potentially_dangerous_filename("evil.desktop. "));
         assert!(!is_potentially_dangerous_filename("notes.pdf"));
         assert!(!is_potentially_dangerous_filename("photo.png"));
     }
@@ -388,5 +501,127 @@ mod tests {
         assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validates_http_retry_urls_and_rejects_unsafe_schemes() {
+        assert_eq!(
+            is_safe_http_retry_url(" https://example.com/file.tar.gz?a=1#frag "),
+            Some("https://example.com/file.tar.gz?a=1#frag".to_string())
+        );
+        assert_eq!(
+            is_safe_http_retry_url("http://localhost:8080/archive.zip"),
+            Some("http://localhost:8080/archive.zip".to_string())
+        );
+        assert_eq!(is_safe_http_retry_url("file:///etc/passwd"), None);
+        assert_eq!(is_safe_http_retry_url("data:text/plain,hello"), None);
+        assert_eq!(is_safe_http_retry_url("javascript:alert(1)"), None);
+        assert_eq!(is_safe_http_retry_url("ftp://example.com/file"), None);
+        assert_eq!(is_safe_http_retry_url("blob:https://example.com/abc"), None);
+        assert_eq!(is_safe_http_retry_url("https://example.com/a\nb"), None);
+        assert_eq!(is_safe_http_retry_url("   "), None);
+    }
+
+    #[test]
+    fn snapshot_and_retry_info_enforce_state_scheme_and_privacy() {
+        let tracker = DownloadTracker::new(PathBuf::from("/tmp/dl"));
+        let work = ContainerId::new("work").unwrap();
+        {
+            let mut entries = tracker.entries.borrow_mut();
+            entries.push(DownloadEntry {
+                id: 1,
+                filename: "active.iso".into(),
+                dest: PathBuf::from("/tmp/dl/active.iso"),
+                url: Some("https://example.com/active.iso".into()),
+                handle: None,
+                cancelled: false,
+                status: DownloadStatus::Active(0.5),
+                last_pct: 50,
+                private: false,
+                container: Some(work.clone()),
+            });
+            entries.push(DownloadEntry {
+                id: 2,
+                filename: "cancelled.zip".into(),
+                dest: PathBuf::from("/tmp/dl/cancelled.zip"),
+                url: Some("https://example.com/cancelled.zip".into()),
+                handle: None,
+                cancelled: true,
+                status: DownloadStatus::Cancelled,
+                last_pct: 20,
+                private: false,
+                container: Some(work.clone()),
+            });
+            entries.push(DownloadEntry {
+                id: 3,
+                filename: "failed-local.bin".into(),
+                dest: PathBuf::from("/tmp/dl/failed-local.bin"),
+                url: None,
+                handle: None,
+                cancelled: false,
+                status: DownloadStatus::Failed("io error".into()),
+                last_pct: 0,
+                private: false,
+                container: None,
+            });
+            entries.push(DownloadEntry {
+                id: 4,
+                filename: "private-failed.pdf".into(),
+                dest: PathBuf::from("/tmp/dl/private-failed.pdf"),
+                url: Some("https://example.com/private.pdf".into()),
+                handle: None,
+                cancelled: false,
+                status: DownloadStatus::Failed("network error".into()),
+                last_pct: 10,
+                private: true,
+                container: None,
+            });
+            entries.push(DownloadEntry {
+                id: 5,
+                filename: "done.pdf".into(),
+                dest: PathBuf::from("/tmp/dl/done.pdf"),
+                url: Some("https://example.com/done.pdf".into()),
+                handle: None,
+                cancelled: false,
+                status: DownloadStatus::Finished,
+                last_pct: 100,
+                private: false,
+                container: Some(work.clone()),
+            });
+        }
+
+        // Public snapshot hides private entry #4 and orders newest first.
+        let public = tracker.snapshot(false);
+        assert_eq!(public.iter().map(|d| d.id).collect::<Vec<_>>(), vec![5, 3, 2, 1]);
+        assert!(!public[0].can_retry); // Finished
+        assert!(!public[1].can_retry); // Failed without safe URL
+        assert!(public[2].can_retry); // Cancelled with safe URL
+        assert_eq!(public[2].state, DownloadState::Cancelled);
+        assert!(!public[3].can_retry); // Active
+
+        // Private entry #4 is invisible to retry_info(4, false) and visible with true.
+        assert_eq!(tracker.retry_info(4, false), None);
+        assert_eq!(
+            tracker.retry_info(4, true),
+            Some(("https://example.com/private.pdf".into(), true, None))
+        );
+        // Private views never expose or retry non-private downloads.
+        assert_eq!(tracker.retry_info(2, true), None);
+        assert!(tracker.snapshot(true).iter().all(|item| item.id == 4));
+
+        // Cancelled entry returns its original container.
+        assert_eq!(
+            tracker.retry_info(2, false),
+            Some(("https://example.com/cancelled.zip".into(), false, Some(work)))
+        );
+        // Active, finished, and URL-less failed entries cannot retry.
+        assert_eq!(tracker.retry_info(1, false), None);
+        assert_eq!(tracker.retry_info(3, false), None);
+        assert_eq!(tracker.retry_info(5, false), None);
+
+        // cancel() returns false when no live handle exists or privacy does not match.
+        assert!(!tracker.cancel(1, false));
+        assert!(!tracker.cancel(2, false));
+        assert!(!tracker.cancel(4, true));
     }
 }

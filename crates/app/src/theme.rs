@@ -320,6 +320,12 @@ textview.nvim-textview text {
   padding: 0 4px 0 0;
 }
 
+.sidebar-footer {
+  background-color: #0a0a0a;
+  border-top: 1px solid #1f1f1f;
+  padding: 4px 10px;
+}
+
 button.sidebar-close {
   background-image: none;
   background-color: transparent;

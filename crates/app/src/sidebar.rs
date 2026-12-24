@@ -5,7 +5,8 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use browser_core::{
-    BookmarkEntry, HistoryEntry, PasswordMode, SidebarKind, fuzzy_score, host_from_url,
+    BookmarkEntry, HistoryEntry, Key, KeyChord, PasswordMode, SidebarKind, fuzzy_score,
+    host_from_url,
 };
 use gtk4::glib::markup_escape_text;
 use gtk4::pango::EllipsizeMode;
@@ -29,11 +30,43 @@ const FG_BRIGHT: &str = "#f2f2f2";
 const FG_COMMENT: &str = "#545454";
 const FG_PUNCT: &str = "#888888";
 
+const DOWNLOADS_HINT: &str = "o open  O folder  c cancel  r retry  y copy";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadKeyAction {
+    OpenOrRetry,
+    OpenFolder,
+    Cancel,
+    Retry,
+    CopyPath,
+}
+
+/// Maps Vim-style Downloads sidebar keys when focus is on the list rows.
+pub fn download_key_action(chord: &KeyChord) -> Option<DownloadKeyAction> {
+    if chord.mods.ctrl || chord.mods.alt || chord.mods.super_key {
+        return None;
+    }
+    match (chord.mods.shift, &chord.key) {
+        (false, Key::Char('o')) => Some(DownloadKeyAction::OpenOrRetry),
+        (true, Key::Char('o')) => Some(DownloadKeyAction::OpenFolder),
+        (false, Key::Char('c') | Key::Char('x')) => Some(DownloadKeyAction::Cancel),
+        (false, Key::Char('r')) => Some(DownloadKeyAction::Retry),
+        (false, Key::Char('y')) => Some(DownloadKeyAction::CopyPath),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub enum SidebarEntry {
     Group { key: String },
     OpenUrl(String),
-    CopyText(String),
+    DownloadDir(PathBuf),
+    Download {
+        id: u64,
+        dest: PathBuf,
+        state: DownloadState,
+        can_retry: bool,
+    },
     PasswordAction(PasswordMode),
     Static,
 }
@@ -62,6 +95,7 @@ pub struct Sidebar {
     pub close_btn: Button,
     pub search_entry: Entry,
     pub list_box: ListBox,
+    footer_label: Label,
     active_kind: Cell<Option<SidebarKind>>,
     collapsed_groups: RefCell<HashSet<String>>,
     entries: RefCell<Vec<SidebarEntry>>,
@@ -115,9 +149,17 @@ impl Sidebar {
             .build();
         scroll.add_css_class("nvim-scroll");
 
+        let footer_label = Label::new(None);
+        footer_label.add_css_class("sidebar-footer");
+        footer_label.set_halign(Align::Start);
+        footer_label.set_hexpand(true);
+        footer_label.set_ellipsize(EllipsizeMode::End);
+        footer_label.set_visible(false);
+
         container.append(&header_row);
         container.append(&search_row);
         container.append(&scroll);
+        container.append(&footer_label);
 
         Rc::new(Self {
             container,
@@ -125,6 +167,7 @@ impl Sidebar {
             close_btn,
             search_entry,
             list_box,
+            footer_label,
             active_kind: Cell::new(None),
             collapsed_groups: RefCell::new(HashSet::new()),
             entries: RefCell::new(Vec::new()),
@@ -142,6 +185,7 @@ impl Sidebar {
     pub fn close(&self) {
         self.active_kind.set(None);
         self.container.set_visible(false);
+        self.footer_label.set_visible(false);
         self.search_entry.set_text("");
         self.clear_rows();
         self.entries.borrow_mut().clear();
@@ -251,6 +295,7 @@ impl Sidebar {
         let raw_query = self.search_entry.text().to_string();
         let query = raw_query.trim();
 
+        self.footer_label.set_visible(false);
         match data {
             SidebarData::Bookmarks(items) => {
                 let filtered: Vec<&BookmarkEntry> = items
@@ -443,6 +488,9 @@ impl Sidebar {
                     .collect();
                 let header = format_section_header("downloads", filtered.len(), items.len(), query);
                 self.header_label.set_markup(&span(PURPLE, true, &header));
+                self.footer_label
+                    .set_markup(&span(FG_COMMENT, false, DOWNLOADS_HINT));
+                self.footer_label.set_visible(true);
                 let dir_str = dir.to_string_lossy();
                 self.append_row(
                     &format!(
@@ -450,7 +498,7 @@ impl Sidebar {
                         span(CYAN, false, "dir"),
                         span(FG_PUNCT, false, &dir_str),
                     ),
-                    SidebarEntry::CopyText(dir_str.into_owned()),
+                    SidebarEntry::DownloadDir(dir.clone()),
                     &mut entries,
                     true,
                 );
@@ -469,7 +517,8 @@ impl Sidebar {
                         let bucket_color = match bucket {
                             "active" => AMBER,
                             "finished" => GREEN,
-                            _ => PINK,
+                            "failed" => PINK,
+                            _ => FG_PUNCT,
                         };
                         self.append_group_row(
                             &mut entries,
@@ -489,9 +538,9 @@ impl Sidebar {
                                         span(AMBER, true, &format!("[{pct:>3}%]"))
                                     }
                                     DownloadState::Finished => span(GREEN, true, "[done]"),
+                                    DownloadState::Cancelled => span(FG_PUNCT, true, "[canc]"),
                                     DownloadState::Failed(_) => span(PINK, true, "[fail]"),
                                 };
-                                let dest_str = item.dest.to_string_lossy().into_owned();
                                 let extra = match &item.state {
                                     DownloadState::Failed(err) => {
                                         format!("  {}", span(PINK, false, err))
@@ -507,7 +556,12 @@ impl Sidebar {
                                 );
                                 self.append_row(
                                     &markup,
-                                    SidebarEntry::CopyText(dest_str),
+                                    SidebarEntry::Download {
+                                        id: item.id,
+                                        dest: item.dest.clone(),
+                                        state: item.state.clone(),
+                                        can_retry: item.can_retry,
+                                    },
                                     &mut entries,
                                     true,
                                 );
@@ -594,9 +648,29 @@ impl Sidebar {
                 row.add_css_class("sidebar-leaf");
                 row.set_tooltip_text(Some(url));
             }
-            SidebarEntry::CopyText(text) => {
+            SidebarEntry::DownloadDir(dir) => {
                 row.add_css_class("sidebar-leaf");
-                row.set_tooltip_text(Some(&format!("Click or Enter to copy path:\n{text}")));
+                row.set_tooltip_text(Some(&format!(
+                    "o/Enter/O open folder  y copy\n{}",
+                    dir.display()
+                )));
+            }
+            SidebarEntry::Download {
+                dest,
+                state,
+                can_retry,
+                ..
+            } => {
+                row.add_css_class("sidebar-leaf");
+                let hint = match state {
+                    DownloadState::Active(_) => "c/x cancel  O folder  y copy",
+                    DownloadState::Finished => "o/Enter open  O folder  y copy",
+                    DownloadState::Failed(_) | DownloadState::Cancelled if *can_retry => {
+                        "o/r retry  O folder  y copy"
+                    }
+                    DownloadState::Failed(_) | DownloadState::Cancelled => "O folder  y copy",
+                };
+                row.set_tooltip_text(Some(&format!("{hint}\n{}", dest.display())));
             }
             SidebarEntry::PasswordAction(_) => row.add_css_class("sidebar-leaf"),
             SidebarEntry::Static => row.add_css_class("sidebar-static"),
@@ -695,11 +769,13 @@ fn group_downloads_by_state<'a>(
     let mut active = Vec::new();
     let mut finished = Vec::new();
     let mut failed = Vec::new();
+    let mut cancelled = Vec::new();
     for item in items {
         match item.state {
             DownloadState::Active(_) => active.push(*item),
             DownloadState::Finished => finished.push(*item),
             DownloadState::Failed(_) => failed.push(*item),
+            DownloadState::Cancelled => cancelled.push(*item),
         }
     }
     let mut out = Vec::new();
@@ -707,6 +783,7 @@ fn group_downloads_by_state<'a>(
         ("active", active),
         ("finished", finished),
         ("failed", failed),
+        ("cancelled", cancelled),
     ] {
         if !list.is_empty() {
             out.push((name, list));
@@ -800,19 +877,32 @@ mod tests {
 
         let dls = [
             DownloadItem {
+                id: 1,
                 filename: "clip.mp4".into(),
                 dest: PathBuf::from("/tmp/clip.mp4"),
                 state: DownloadState::Active(42),
+                can_retry: false,
             },
             DownloadItem {
+                id: 2,
                 filename: "notes.pdf".into(),
                 dest: PathBuf::from("/tmp/notes.pdf"),
                 state: DownloadState::Finished,
+                can_retry: false,
             },
             DownloadItem {
+                id: 3,
                 filename: "bad.zip".into(),
                 dest: PathBuf::from("/tmp/bad.zip"),
                 state: DownloadState::Failed("network error".into()),
+                can_retry: true,
+            },
+            DownloadItem {
+                id: 4,
+                filename: "stopped.iso".into(),
+                dest: PathBuf::from("/tmp/stopped.iso"),
+                state: DownloadState::Cancelled,
+                can_retry: true,
             },
         ];
         let dl_filtered: Vec<_> = dls
@@ -825,6 +915,49 @@ mod tests {
         let dl_refs: Vec<_> = dls.iter().collect();
         let dl_groups = group_downloads_by_state(&dl_refs);
         let dl_names: Vec<_> = dl_groups.iter().map(|(n, _)| *n).collect();
-        assert_eq!(dl_names, vec!["active", "finished", "failed"]);
+        assert_eq!(dl_names, vec!["active", "finished", "failed", "cancelled"]);
+    }
+
+    #[test]
+    fn maps_vim_download_sidebar_keys() {
+        use browser_core::Modifiers;
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('o'))),
+            Some(DownloadKeyAction::OpenOrRetry)
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('O'))),
+            Some(DownloadKeyAction::OpenFolder)
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('c'))),
+            Some(DownloadKeyAction::Cancel)
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('x'))),
+            Some(DownloadKeyAction::Cancel)
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('r'))),
+            Some(DownloadKeyAction::Retry)
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('y'))),
+            Some(DownloadKeyAction::CopyPath)
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::new(
+                Modifiers {
+                    ctrl: true,
+                    ..Modifiers::none()
+                },
+                Key::Char('r'),
+            )),
+            None
+        );
+        assert_eq!(
+            download_key_action(&KeyChord::plain(Key::Char('j'))),
+            None
+        );
     }
 }

@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
+use std::path::Path;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -17,7 +18,7 @@ use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
 use gtk4::{
     Align, Application, ApplicationWindow, Box as GtkBox, Button, Entry, EventControllerKey,
-    Label, Orientation, PropagationPhase, ScrolledWindow, Stack, TextView, gio,
+    FileLauncher, Label, Orientation, PropagationPhase, ScrolledWindow, Stack, TextView, gio,
 };
 use webkit6::prelude::*;
 use webkit6::{
@@ -29,7 +30,9 @@ use webkit6::{
 };
 
 use crate::blocking::{FilterManager, sync_adblock_config_file, sync_shield_disabled_file};
-use crate::downloads::DownloadTracker;
+use crate::downloads::{
+    DownloadState, DownloadTracker, is_potentially_dangerous_filename, is_safe_http_retry_url,
+};
 use crate::hints;
 use crate::keys::gdk_to_key_chord;
 use crate::link_find;
@@ -37,7 +40,8 @@ use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
 use crate::sidebar::{
-    PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT, Sidebar, SidebarData, SidebarEntry,
+    DownloadKeyAction, PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT, Sidebar, SidebarData,
+    SidebarEntry, download_key_action,
 };
 use crate::theme;
 use crate::which_key::WhichKey;
@@ -469,9 +473,8 @@ pub fn open_window(
                 let Ok(st) = state_rc.try_borrow() else {
                     return;
                 };
-                let is_private_view = st.window_private
-                    || st.tabs.get(st.active_index).is_some_and(|t| t.private);
-                if private && !is_private_view {
+                let is_private_view = is_private_download_view(&st);
+                if private != is_private_view {
                     return;
                 }
                 set_status(&st, msg);
@@ -846,8 +849,14 @@ pub fn open_window(
                                 || w.is_ancestor(&st.sidebar.container)
                         })
                 };
-                if sidebar_focused {
+                if sidebar_focused && !sb_search_focused {
                     let sidebar = Rc::clone(&state.borrow().sidebar);
+                    if sidebar.active_kind() == Some(SidebarKind::Downloads)
+                        && let Some(action) = download_key_action(&chord)
+                    {
+                        handle_download_key_action(&state, action);
+                        return Propagation::Stop;
+                    }
                     if chord.mods.is_empty() {
                         match chord.key {
                             Key::Char('/') => {
@@ -1780,6 +1789,7 @@ fn add_tab_with_options(
         shield_enabled,
         target_url,
         tab_private,
+        cid,
     ) = {
         let mut st = state.borrow_mut();
         if let Some(opener_id) = popup_opener {
@@ -1834,7 +1844,7 @@ fn add_tab_with_options(
         st.stack.add_named(&web_view, Some(&stack_name));
         st.tabs.push(Tab {
             id: tab_id,
-            container: cid,
+            container: cid.clone(),
             private: tab_private,
             web_view: web_view.clone(),
             ucm: ucm.clone(),
@@ -1870,11 +1880,12 @@ fn add_tab_with_options(
             shield_enabled,
             target_url,
             tab_private,
+            cid,
         )
     };
 
     if is_new_session {
-        downloads.hook_session(&session, tab_private);
+        downloads.hook_session(&session, tab_private, (!tab_private).then_some(cid));
     }
     filters.apply_to_ucm(&ucm, shield_enabled);
     wire_tab_signals(state, tab_id, &web_view);
@@ -4777,6 +4788,10 @@ fn show_text_window(parent: &ApplicationWindow, title: &str, text: &str) {
     win.present();
 }
 
+fn is_private_download_view(st: &BrowserState) -> bool {
+    st.window_private || st.tabs.get(st.active_index).is_some_and(|t| t.private)
+}
+
 fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
     let (entry, active_kind) = {
         let st = state.borrow();
@@ -4801,16 +4816,258 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
             };
             navigate_active_tab_checked(state, &sanitized, true);
         }
-        SidebarEntry::CopyText(text) => {
-            let win = state.borrow().window.clone();
-            set_clipboard_text(&win.clipboard(), &text);
-            set_status(&state.borrow(), &format!("Copied {text}"));
-        }
+        SidebarEntry::DownloadDir(dir) => open_download_folder(state, &dir),
+        SidebarEntry::Download {
+            id,
+            dest,
+            state: dl_state,
+            can_retry,
+        } => open_or_retry_download(state, id, &dest, &dl_state, can_retry),
         SidebarEntry::PasswordAction(mode) => {
             handle_password_command(state, mode);
         }
         SidebarEntry::Static => {}
     }
+}
+
+fn handle_download_key_action(state: &Rc<RefCell<BrowserState>>, action: DownloadKeyAction) {
+    let selected = state.borrow().sidebar.selected_entry();
+    let Some((idx, entry)) = selected else {
+        return;
+    };
+    match action {
+        DownloadKeyAction::OpenOrRetry => activate_sidebar_row(state, idx),
+        DownloadKeyAction::OpenFolder => match entry {
+            SidebarEntry::DownloadDir(dir) => open_download_folder(state, &dir),
+            SidebarEntry::Download { dest, .. } => {
+                let fallback = state.borrow().downloads.downloads_dir();
+                let target = if fs::symlink_metadata(&dest)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    dest
+                } else {
+                    dest.parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or(fallback)
+                };
+                open_download_folder(state, &target);
+            }
+            _ => {}
+        },
+        DownloadKeyAction::Cancel => {
+            if let SidebarEntry::Download { id, .. } = entry {
+                cancel_download(state, id);
+            }
+        }
+        DownloadKeyAction::Retry => {
+            if let SidebarEntry::Download { id, .. } = entry {
+                retry_download(state, id);
+            }
+        }
+        DownloadKeyAction::CopyPath => match entry {
+            SidebarEntry::DownloadDir(path) | SidebarEntry::Download { dest: path, .. } => {
+                copy_download_path(state, &path);
+            }
+            _ => {}
+        },
+    }
+}
+
+fn open_or_retry_download(
+    state: &Rc<RefCell<BrowserState>>,
+    id: u64,
+    dest: &Path,
+    dl_state: &DownloadState,
+    can_retry: bool,
+) {
+    match dl_state {
+        DownloadState::Finished => open_download_file(state, dest),
+        DownloadState::Active(_) => {
+            set_status(&state.borrow(), "Download in progress (press c to cancel)");
+        }
+        DownloadState::Failed(_) | DownloadState::Cancelled => {
+            if can_retry {
+                retry_download(state, id);
+            } else {
+                set_status(
+                    &state.borrow(),
+                    "Cannot retry this download (no safe http(s) URL)",
+                );
+            }
+        }
+    }
+}
+
+fn open_download_file(state: &Rc<RefCell<BrowserState>>, path: &Path) {
+    let Some(file_name) = path.file_name() else {
+        set_status(&state.borrow(), "Refusing to open invalid download path");
+        return;
+    };
+    let file_name_lossy = file_name.to_string_lossy();
+    if is_potentially_dangerous_filename(&file_name_lossy) {
+        set_status(
+            &state.borrow(),
+            &format!(
+                "Refusing to open executable/script ({}): use O to reveal folder",
+                sanitize_display_text(&file_name_lossy)
+            ),
+        );
+        return;
+    }
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) => {
+            set_status(
+                &state.borrow(),
+                &format!(
+                    "Cannot open download ({}): {err}",
+                    sanitize_display_text(&file_name_lossy)
+                ),
+            );
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        set_status(
+            &state.borrow(),
+            "Refusing to open symlink or non-regular file: use O to reveal folder",
+        );
+        return;
+    }
+    let win = {
+        let st = state.borrow();
+        set_status(
+            &st,
+            &format!("Opening {}", sanitize_display_text(&file_name_lossy)),
+        );
+        st.window.clone()
+    };
+    let launcher = FileLauncher::new(Some(&gio::File::for_path(path)));
+    let weak_state = Rc::downgrade(state);
+    launcher.launch(Some(&win), gio::Cancellable::NONE, move |res| {
+        if let Err(err) = res
+            && let Some(state_rc) = weak_state.upgrade()
+            && let Ok(st) = state_rc.try_borrow()
+        {
+            set_status(
+                &st,
+                &format!("Failed to open file: {}", sanitize_display_text(err.message())),
+            );
+        }
+    });
+}
+
+fn open_download_folder(state: &Rc<RefCell<BrowserState>>, dir: &Path) {
+    let dir_display = sanitize_display_text(&dir.to_string_lossy());
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(err) => {
+            set_status(
+                &state.borrow(),
+                &format!("Cannot open folder ({dir_display}): {err}"),
+            );
+            return;
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        set_status(
+            &state.borrow(),
+            "Refusing to open symlink or non-directory folder path",
+        );
+        return;
+    }
+    let win = {
+        let st = state.borrow();
+        set_status(&st, &format!("Opening folder {dir_display}"));
+        st.window.clone()
+    };
+    let launcher = FileLauncher::new(Some(&gio::File::for_path(dir)));
+    let weak_state = Rc::downgrade(state);
+    launcher.launch(Some(&win), gio::Cancellable::NONE, move |res| {
+        if let Err(err) = res
+            && let Some(state_rc) = weak_state.upgrade()
+            && let Ok(st) = state_rc.try_borrow()
+        {
+            set_status(
+                &st,
+                &format!("Failed to open folder: {}", sanitize_display_text(err.message())),
+            );
+        }
+    });
+}
+
+fn cancel_download(state: &Rc<RefCell<BrowserState>>, id: u64) {
+    let (tracker, private_only) = {
+        let st = state.borrow();
+        (Rc::clone(&st.downloads), is_private_download_view(&st))
+    };
+    if !tracker.cancel(id, private_only) {
+        set_status(&state.borrow(), "Only active downloads can be cancelled");
+    }
+}
+
+fn retry_download(state: &Rc<RefCell<BrowserState>>, id: u64) {
+    let outcome = {
+        let mut st = state.borrow_mut();
+        let private_only = is_private_download_view(&st);
+        let opts = st.runtime.options();
+        let tracker = Rc::clone(&st.downloads);
+        let Some((raw_url, dl_private, container)) = tracker.retry_info(id, private_only) else {
+            set_status(&st, "Cannot retry this download");
+            return;
+        };
+        let Some(checked_url) = is_safe_http_retry_url(&raw_url) else {
+            set_status(&st, "Refusing to retry unsafe download URL");
+            return;
+        };
+        let sanitized = sanitize_navigation_url(&checked_url, opts.strip_tracking, opts.https_only);
+        if is_safe_http_retry_url(&sanitized).is_none() {
+            set_status(&st, "Refusing to retry blocked download URL");
+            return;
+        }
+        if dl_private {
+            let Some(ephemeral) = st.ephemeral_session.clone() else {
+                set_status(
+                    &st,
+                    "Cannot retry private download: no active ephemeral session",
+                );
+                return;
+            };
+            (tracker, ephemeral, false, None, sanitized)
+        } else {
+            let target_container = container.unwrap_or(opts.default_container);
+            let (session, is_new_session) = session_for(&mut st, &target_container, false);
+            (
+                tracker,
+                session,
+                is_new_session,
+                Some(target_container),
+                sanitized,
+            )
+        }
+    };
+    let (tracker, session, is_new_session, target_container, sanitized) = outcome;
+    if is_new_session {
+        tracker.hook_session(&session, false, target_container);
+    }
+    if session.download_uri(&sanitized).is_some() {
+        set_status(
+            &state.borrow(),
+            &format!("Retrying download: {}", sanitize_display_text(&sanitized)),
+        );
+    } else {
+        set_status(&state.borrow(), "Failed to start retry download");
+    }
+}
+
+fn copy_download_path(state: &Rc<RefCell<BrowserState>>, path: &Path) {
+    let text = path.to_string_lossy().into_owned();
+    let win = state.borrow().window.clone();
+    set_clipboard_text(&win.clipboard(), &text);
+    set_status(
+        &state.borrow(),
+        &format!("Copied {}", sanitize_display_text(&text)),
+    );
 }
 
 fn set_chrome_fullscreen(state: &Rc<RefCell<BrowserState>>, fullscreen: bool) {
@@ -4890,7 +5147,7 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
         let st = state.borrow();
         let active = st.tabs.get(st.active_index);
         let url = active.map(|t| t.url.clone()).unwrap_or_default();
-        let is_private = st.window_private || active.is_some_and(|t| t.private);
+        let is_private = is_private_download_view(&st);
         (
             Rc::clone(&st.sidebar),
             Rc::clone(&st.history),
