@@ -96,3 +96,5 @@ Set `b.opt.cookie_block_hosts = { "tracker.example" }` and restart to suppress o
 Inline PDFs use WebKit's PDF.js viewer when available. Use the browser's zoom keys or the viewer's page controls. Responses marked as attachments follow the download path.
 
 `:pin` or the `toggle_pin` action moves the current tab into the pinned group on the left. Pinned tabs resist closing and stay in their group when reordered. Use `:pin` again to unpin. Only normal tabs persist with session restore.
+
+Session restore saves up to 50 HTTP(S) navigation URLs in each direction and the current page's vertical scroll position. After restart, `H` and `L` can reload these URLs. The browser does not save POST bodies, field values, or WebKit's serialized session. Same-document app state and scroll positions inside nested panels are outside this restore format. `:history clear` also removes saved navigation.

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Drive vim-browser with real GTK key events in a disposable profile."""
+import json
 import io
 import os
 import signal
@@ -37,6 +38,8 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(buf.getvalue())
             return
+        if self.path == "/scrolled":
+            self.server.scrolled.set()
         if self.path == "/cookie-check":
             self.server.cookies.append(self.headers.get("Cookie"))
         if self.path == "/page-setter":
@@ -50,6 +53,8 @@ class Page(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/long":
+            self.wfile.write(b'<!doctype html><div style="height:5000px"></div><script>const t=setInterval(()=>{if(scrollY>500){clearInterval(t);fetch("/scrolled")}},100)</script>')
         if self.path == "/book":
             self.wfile.write(b"""<script>
                 const proto = HTMLInputElement.prototype;
@@ -96,6 +101,7 @@ def stop(process):
 def run(stack, home):
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
     server.cookies = []
+    server.scrolled = threading.Event()
     server.intercepted = threading.Event()
     server.filled = threading.Event()
     server.play = threading.Event()
@@ -155,7 +161,7 @@ esac
         for ch in sequence:
             key = {"\t": 65289, "\n": 65293, "\x1b": 65307}.get(ch, ord(ch))
             for event in (7, 8):
-                ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, 0))
+                ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, int(ch.isupper())))
             time.sleep(.015)
 
     wait_for(lambda: url + "/start" in rows("history"), "startup page loaded")
@@ -221,11 +227,32 @@ esac
              "pinned tab stayed active at the front")
     keys(":pin\n:tabclose\n")
     wait_for(lambda: pinned() == [(url + "/sample.pdf", 0, 1)], "unpinned tab closed")
+    keys(f":open {url}/long\n")
+    wait_for(lambda: url + "/long" in rows("history"), "long page loaded")
+    keys("G")
+    wait_for(server.scrolled.is_set, "Vim G reached the bottom")
+    time.sleep(.3)
+    keys(":pin\n:q\n")
+    if app.wait(timeout=8) != 0:
+        raise AssertionError("first browser exited abnormally")
+    server.scrolled.clear()
+    app = subprocess.Popen(["dbus-run-session", "--", ROOT / "target/debug/vim-browser"], env=env, start_new_session=True)
+    stack.callback(stop, app)
+    wait_for(server.scrolled.is_set, "scroll restored after restart")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1)], "pin survived restart")
+    keys(":back\n")
+    wait_for(lambda: pinned() == [(url + "/sample.pdf", 1, 1)], "restored back navigation")
+    keys(":forward\n")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1)], "restored forward navigation")
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")
     if app.wait(timeout=8) != 0:
         raise AssertionError("browser exited abnormally")
+    for (navigation,) in conn.execute("SELECT navigation FROM session_tabs"):
+        if navigation and any(json.loads(navigation)[:2]):
+            raise AssertionError("cleared navigation reappeared at shutdown")
+    print("PASS history clear also removed saved navigation")
 
 
 if __name__ == "__main__":

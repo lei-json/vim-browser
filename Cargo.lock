@@ -101,6 +101,7 @@ dependencies = [
  "libc",
  "mlua",
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

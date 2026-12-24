@@ -75,6 +75,9 @@ pub struct SessionTab {
     pub container: ContainerId,
     pub active: bool,
     pub pinned: bool,
+    pub back: Vec<String>,
+    pub forward: Vec<String>,
+    pub scroll_y: i32,
 }
 
 pub struct HistoryStore {
@@ -186,6 +189,9 @@ impl HistoryStore {
         }
         if !columns.iter().any(|col| col == "pinned") {
             self.conn.execute_batch("ALTER TABLE session_tabs ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;")?;
+        }
+        if !columns.iter().any(|col| col == "navigation") {
+            self.conn.execute_batch("ALTER TABLE session_tabs ADD COLUMN navigation TEXT;")?;
         }
         Ok(())
     }
@@ -391,8 +397,8 @@ impl HistoryStore {
         tx.execute("DELETE FROM session_tabs WHERE window_id = ?1", params![window_id])?;
         {
             let mut stmt = tx.prepare(
-                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active, pinned)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active, pinned, navigation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             )?;
             for (idx, tab) in tabs.iter().enumerate() {
                 stmt.execute(params![
@@ -403,6 +409,7 @@ impl HistoryStore {
                     tab.container.as_str(),
                     i64::from(tab.active),
                     tab.pinned,
+                    serde_json::to_string(&(&tab.back, &tab.forward, tab.scroll_y)).ok(),
                 ])?;
             }
         }
@@ -419,7 +426,8 @@ impl HistoryStore {
 
     pub fn load_sessions(&self) -> Result<Vec<(i64, Vec<SessionTab>)>> {
         let mut stmt = self.conn.prepare(
-            "SELECT window_id, url, title, container, is_active, pinned
+            "SELECT window_id, url, title, container, is_active, pinned,
+                    CASE WHEN length(navigation) <= 1048576 THEN navigation END
              FROM session_tabs
              ORDER BY window_id ASC, pinned DESC, position ASC",
         )?;
@@ -429,11 +437,14 @@ impl HistoryStore {
             let title: String = row.get(2)?;
             let container: String = row.get(3)?;
             let active: i64 = row.get(4)?;
-            Ok((window_id, url, title, container, active != 0, row.get::<_, bool>(5)?))
+            let navigation = row.get::<_, Option<String>>(6).ok().flatten()
+                .and_then(|raw| serde_json::from_str::<(Vec<String>, Vec<String>, i32)>(&raw).ok())
+                .unwrap_or_default();
+            Ok((window_id, url, title, container, active != 0, row.get::<_, bool>(5)?, navigation))
         })?;
         let mut out: Vec<(i64, Vec<SessionTab>)> = Vec::new();
         for row in rows {
-            let (window_id, url, title, raw_container, active, pinned) = row?;
+            let (window_id, url, title, raw_container, active, pinned, (back, forward, scroll_y)) = row?;
             if let Ok(container) = ContainerId::new(&raw_container) {
                 let tab = SessionTab {
                     url,
@@ -441,6 +452,9 @@ impl HistoryStore {
                     container,
                     active,
                     pinned,
+                    back,
+                    forward,
+                    scroll_y,
                 };
                 if let Some((last_id, tabs)) = out.last_mut()
                     && *last_id == window_id
@@ -461,7 +475,10 @@ impl HistoryStore {
     }
 
     pub fn clear_history(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM history", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM history", [])?;
+        tx.execute("UPDATE session_tabs SET navigation = NULL", [])?;
+        tx.commit()?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
@@ -548,6 +565,9 @@ mod tests {
                 container: ContainerId::default(),
                 active: false,
                 pinned: true,
+                back: Vec::new(),
+                forward: Vec::new(),
+                scroll_y: 0,
             },
             SessionTab {
                 url: "https://b.example".into(),
@@ -555,6 +575,9 @@ mod tests {
                 container: ContainerId::new("work").unwrap(),
                 active: true,
                 pinned: false,
+                back: Vec::new(),
+                forward: Vec::new(),
+                scroll_y: 0,
             },
         ];
         let tabs_win2 = vec![SessionTab {
@@ -563,6 +586,9 @@ mod tests {
             container: ContainerId::default(),
             active: true,
             pinned: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            scroll_y: 0,
         }];
         store.save_window_session(1, &tabs_win1).unwrap();
         store.save_window_session(2, &tabs_win2).unwrap();
@@ -657,6 +683,9 @@ mod tests {
                         container: ContainerId::default(),
                         active: false,
                         pinned: false,
+                        back: Vec::new(),
+                        forward: Vec::new(),
+                        scroll_y: 0,
                     },
                     SessionTab {
                         url: "https://two.example".into(),
@@ -664,6 +693,9 @@ mod tests {
                         container: ContainerId::new("work").unwrap(),
                         active: true,
                         pinned: false,
+                        back: Vec::new(),
+                        forward: Vec::new(),
+                        scroll_y: 0,
                     },
                 ],
             )]
@@ -680,6 +712,9 @@ mod tests {
             container: ContainerId::default(),
             active: true,
             pinned: false,
+            back: Vec::new(),
+            forward: Vec::new(),
+            scroll_y: 0,
         }];
         store.save_window_session(2, &win2).unwrap();
         assert_eq!(store.load_sessions().unwrap().len(), 2);

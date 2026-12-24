@@ -183,7 +183,59 @@ impl SessionCoordinator {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Direction { Back, Forward }
+
+#[derive(Default)]
+struct Navigation {
+    current: String,
+    back: Vec<String>,
+    forward: Vec<String>,
+    pending: Option<Direction>,
+    restored: bool,
+    scroll_y: i32,
+    restore_y: Option<i32>,
+}
+
+fn session_url(url: &str) -> bool {
+    url.len() <= 4096 && !url.chars().any(char::is_control)
+        && url.split_once("://").is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https")
+                && !rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')
+                && parse_origin(url).is_some()
+        })
+}
+
+impl Navigation {
+    fn commit(&mut self, uri: &str) {
+        let direction = self.pending.take();
+        if uri == self.current { return; }
+        let previous = std::mem::replace(&mut self.current, uri.to_owned());
+        self.scroll_y = 0;
+        self.restore_y = None;
+        let stack = match direction {
+            Some(Direction::Forward) => {
+                self.forward.pop();
+                &mut self.back
+            }
+            Some(Direction::Back) => {
+                self.back.pop();
+                &mut self.forward
+            }
+            None => {
+                self.forward.clear();
+                &mut self.back
+            }
+        };
+        if session_url(&previous) {
+            if stack.len() >= 50 { stack.remove(0); }
+            stack.push(previous);
+        }
+    }
+}
+
 struct Tab {
+    navigation: Navigation,
     pinned: bool,
     id: u64,
     container: ContainerId,
@@ -1103,6 +1155,19 @@ pub fn open_window(
             add_tab(&state, url, Some(tab.container), private);
             if let Some(restored) = state.borrow_mut().tabs.last_mut() {
                 restored.pinned = tab.pinned;
+                if session_url(&restored.url) {
+                    let clean = |entries: Vec<String>| entries.into_iter()
+                        .filter(|url| session_url(url)).take(50).collect();
+                    restored.navigation = Navigation {
+                        current: restored.url.clone(),
+                        restored: !tab.back.is_empty() || !tab.forward.is_empty(),
+                        back: clean(tab.back),
+                        forward: clean(tab.forward),
+                        scroll_y: tab.scroll_y,
+                        restore_y: (tab.scroll_y > 0).then_some(tab.scroll_y),
+                        pending: None,
+                    };
+                }
             }
         }
         {
@@ -1668,6 +1733,17 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
             Rc::clone(&st.session_coord),
         )
     };
+    if matches!(target, ClearTarget::History | ClearTarget::Session | ClearTarget::All) {
+        for (_, window) in session_coord.windows.borrow().iter() {
+            if let Some(window) = window.upgrade() {
+                let mut st = window.borrow_mut();
+                st.closed_tabs.clear();
+                for tab in &mut st.tabs {
+                    tab.navigation = Navigation::default();
+                }
+            }
+        }
+    }
     let has_private_tabs = ephemeral_session.is_some();
     match target {
         ClearTarget::History => match history.clear_history() {
@@ -1896,6 +1972,7 @@ fn add_tab_with_options(
         let stack_name = format!("tab-{tab_id}");
         st.stack.add_named(&web_view, Some(&stack_name));
         st.tabs.push(Tab {
+            navigation: Navigation::default(),
             pinned: false,
             id: tab_id,
             container: cid.clone(),
@@ -1954,6 +2031,42 @@ fn add_tab_with_options(
 }
 
 fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &WebView) {
+    if let Some(ucm) = web_view.user_content_manager()
+        && ucm.register_script_message_handler("scrollPosition", Some(ISOLATED_JS_WORLD))
+    {
+        let weak = Rc::downgrade(state);
+        ucm.connect_script_message_received(Some("scrollPosition"), move |_, value| {
+            let Some(state) = weak.upgrade() else { return; };
+            let Ok(mut st) = state.try_borrow_mut() else { return; };
+            if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id && !t.private) {
+                tab.navigation.scroll_y = value.to_int32().max(0);
+            }
+        });
+        ucm.add_script(&webkit6::UserScript::for_world(
+            r#"(() => {
+              let timer;
+              window.addEventListener("scroll", () => {
+                if (!timer) timer = setTimeout(() => {
+                  timer = null;
+                  window.webkit.messageHandlers.scrollPosition.postMessage(Math.round(window.scrollY));
+                }, 100);
+              }, {passive:true});
+            })();"#,
+            webkit6::UserContentInjectedFrames::TopFrame, webkit6::UserScriptInjectionTime::Start,
+            ISOLATED_JS_WORLD, &[], &[],
+        ));
+    }
+    let weak = Rc::downgrade(state);
+    web_view.connect_load_failed(move |_, _, _, _| {
+        if let Some(state) = weak.upgrade()
+            && let Ok(mut st) = state.try_borrow_mut()
+            && let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id)
+        {
+            tab.navigation.pending = None;
+            tab.navigation.restore_y = None;
+        }
+        false
+    });
     let weak = Rc::downgrade(state);
     web_view.connect_is_playing_audio_notify(move |_| {
         if let Some(state) = weak.upgrade() && let Ok(st) = state.try_borrow() {
@@ -2109,6 +2222,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             }
             if event == LoadEvent::Committed {
                 let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+                if let Some(tab) = state.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
+                    tab.navigation.commit(&uri);
+                }
                 apply_zoom_for_tab(&state, tab_id, &uri);
                 return;
             }
@@ -2117,6 +2233,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             }
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
+            let scroll = state.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id)
+                .and_then(|t| t.navigation.restore_y.take());
+            if let Some(y) = scroll {
+                eval_isolated_js(wv, &format!("window.scrollTo(0, {y})"), |_| {});
+            }
             let (rt, history, private) = {
                 let Ok(mut st) = state.try_borrow_mut() else {
                     return;
@@ -2208,6 +2329,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let filter_gen = filters.generation();
                 let stack = st.stack.clone();
                 st.tabs.push(Tab {
+                    navigation: Navigation::default(),
                     pinned: false,
                     id: new_tab_id,
                     container: container.clone(),
@@ -2625,16 +2747,8 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     clear_browsing_data_on_exit(&app, &history, &paths, &session_coord, true);
                 }
             }
-            HostEffect::Back => {
-                if let Some(wv) = active_webview(state) {
-                    wv.go_back();
-                }
-            }
-            HostEffect::Forward => {
-                if let Some(wv) = active_webview(state) {
-                    wv.go_forward();
-                }
-            }
+            HostEffect::Back => travel(state, Direction::Back),
+            HostEffect::Forward => travel(state, Direction::Forward),
             HostEffect::Reload => {
                 if let Some(wv) = active_webview(state) {
                     wv.reload();
@@ -3095,13 +3209,13 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::ZoomReset => save_and_apply_zoom(state, 1.0),
             HostEffect::ZoomSet(level) => save_and_apply_zoom(state, level),
             HostEffect::ScrollLine(delta) => {
-                run_js(
+                run_scroll(
                     state,
                     &reader::scroll_by_js(&format!("{}", delta.saturating_mul(64))),
                 );
             }
             HostEffect::ScrollPage(delta) => {
-                run_js(
+                run_scroll(
                     state,
                     &reader::scroll_by_js(&format!(
                         "Math.round(window.innerHeight * 0.85 * {delta})"
@@ -3109,10 +3223,10 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 );
             }
             HostEffect::ScrollTop => {
-                run_js(state, &reader::scroll_to_js(false));
+                run_scroll(state, &reader::scroll_to_js(false));
             }
             HostEffect::ScrollBottom => {
-                run_js(state, &reader::scroll_to_js(true));
+                run_scroll(state, &reader::scroll_to_js(true));
             }
             HostEffect::SetMode(mode) => {
                 let mut st = state.borrow_mut();
@@ -3900,6 +4014,40 @@ fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> 
     wv
 }
 
+fn travel(state: &Rc<RefCell<BrowserState>>, direction: Direction) {
+    let forward = matches!(direction, Direction::Forward);
+    let (view, target) = {
+        let mut st = state.borrow_mut();
+        let index = st.active_index;
+        let runtime = Rc::clone(&st.runtime);
+        let Some(tab) = st.tabs.get_mut(index) else { return; };
+        let nav = &mut tab.navigation;
+        let next = if forward { nav.forward.last() } else { nav.back.last() };
+        let target = if nav.restored {
+            let Some(url) = next else { return; };
+            let url = sanitize_for_runtime(&runtime, url);
+            if !session_url(&url) { return; }
+            Some(url)
+        } else {
+            None
+        };
+        if next.is_some() { nav.pending = Some(direction); }
+        (tab.web_view.clone(), target)
+    };
+    let native = view.back_forward_list().and_then(|list| {
+        if forward { list.forward_item() } else { list.back_item() }
+    });
+    if let Some(url) = target
+        && native.as_ref().and_then(|item| item.uri()).as_deref() != Some(&url)
+    {
+        view.load_uri(&url);
+    } else if forward {
+        view.go_forward();
+    } else {
+        view.go_back();
+    }
+}
+
 fn persist_session(state: &Rc<RefCell<BrowserState>>) {
     let (history, window_id, tabs) = {
         let st = state.borrow();
@@ -3917,6 +4065,9 @@ fn persist_session(state: &Rc<RefCell<BrowserState>>) {
                 container: tab.container.clone(),
                 active: idx == st.active_index,
                 pinned: tab.pinned,
+                back: tab.navigation.back.clone(),
+                forward: tab.navigation.forward.clone(),
+                scroll_y: tab.navigation.scroll_y,
             })
             .collect();
         (Rc::clone(&st.history), st.window_id, tabs)
@@ -4718,9 +4869,10 @@ where
     );
 }
 
-fn run_js(state: &Rc<RefCell<BrowserState>>, script: &str) {
+fn run_scroll(state: &Rc<RefCell<BrowserState>>, script: &str) {
     if let Some(wv) = active_webview(state) {
-        eval_isolated_js(&wv, script, |_| {});
+        let script = format!("{script} window.webkit.messageHandlers.scrollPosition.postMessage(Math.round(window.scrollY));");
+        eval_isolated_js(&wv, &script, |_| {});
     }
 }
 
@@ -5752,6 +5904,26 @@ fn is_secure_for_autofill(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_navigation_branches_and_limits_persisted_urls() {
+        let mut nav = Navigation::default();
+        nav.commit("https://a.example/");
+        nav.commit("https://b.example/");
+        nav.pending = Some(Direction::Back);
+        nav.commit("https://a.example/");
+        assert_eq!(nav.forward, ["https://b.example/"]);
+        nav.commit("https://c.example/");
+        assert!(nav.forward.is_empty());
+        assert_eq!(nav.back, ["https://a.example/"]);
+        for i in 0..80 {
+            nav.commit(&format!("https://example.com/{i}"));
+        }
+        assert_eq!(nav.back.len(), 50);
+        for url in ["file:///private", "data:text/html,x", "https://user:pass@host/"] {
+            assert!(!session_url(url));
+        }
+    }
 
     #[test]
     fn enforces_http_scheme_for_hints_and_https_for_autofill() {
