@@ -21,9 +21,9 @@ use gtk4::{
 };
 use webkit6::prelude::*;
 use webkit6::{
-    ClipboardPermissionRequest, DeviceInfoPermissionRequest, FindOptions,
+    ClipboardPermissionRequest, CookieAcceptPolicy, DeviceInfoPermissionRequest, FindOptions,
     GeolocationPermissionRequest, LoadEvent, NavigationPolicyDecision, NavigationType,
-    NetworkSession, NotificationPermissionRequest, PermissionRequest,
+    NetworkSession, NotificationPermissionRequest, PermissionRequest, PermissionState,
     PointerLockPermissionRequest, PolicyDecisionType, PrintOperation, UserContentManager,
     UserMediaPermissionRequest, WebView,
 };
@@ -193,6 +193,7 @@ struct BrowserState {
     hints_in_flight: bool,
     last_block_enabled: bool,
     last_strip_referer: bool,
+    last_js_enabled: bool,
     restoring_session: bool,
     last_blocked_permission: Option<(String, PermissionKind)>,
     private_permissions: HashSet<(String, String)>,
@@ -360,6 +361,7 @@ pub fn open_window(
     let init_opts = runtime.options();
     let last_block_enabled = init_opts.block_enabled;
     let last_strip_referer = init_opts.strip_cross_origin_referer;
+    let last_js_enabled = init_opts.js_enabled;
     let state = Rc::new(RefCell::new(BrowserState {
         app: app.clone(),
         window: window.clone(),
@@ -409,6 +411,7 @@ pub fn open_window(
         hints_in_flight: false,
         last_block_enabled,
         last_strip_referer,
+        last_js_enabled,
         restoring_session: false,
         last_blocked_permission: None,
         private_permissions: HashSet::new(),
@@ -1053,11 +1056,29 @@ pub fn open_window(
     window.present();
 }
 
-fn configure_network_session(session: &NetworkSession) {
-    session.set_itp_enabled(true);
+const ENABLED_WEBKIT_FEATURES: &[&str] = &["GlobalPrivacyControlEnabled"];
+const DISABLED_WEBKIT_FEATURES: &[&str] = &[
+    "SpeculationRulesPrefetchEnabled",
+    "PrivateClickMeasurementEnabled",
+    "SKAttributionEnabled",
+];
+
+fn set_js_enabled_on_settings(settings: &webkit6::Settings, enabled: bool) {
+    settings.set_enable_javascript(enabled);
+    settings.set_enable_javascript_markup(enabled);
+}
+
+fn configure_network_session(session: &NetworkSession, opts: &browser_core::Options) {
+    session.set_persistent_credential_storage_enabled(false);
     session.set_tls_errors_policy(webkit6::TLSErrorsPolicy::Fail);
+    let (itp, policy) = match opts.cookie_policy {
+        browser_core::CookiePolicy::Itp => (true, CookieAcceptPolicy::NoThirdParty),
+        browser_core::CookiePolicy::BlockThirdParty => (false, CookieAcceptPolicy::NoThirdParty),
+        browser_core::CookiePolicy::BlockAll => (false, CookieAcceptPolicy::Never),
+    };
+    session.set_itp_enabled(itp);
     if let Some(cookies) = session.cookie_manager() {
-        cookies.set_accept_policy(webkit6::CookieAcceptPolicy::NoThirdParty);
+        cookies.set_accept_policy(policy);
     }
 }
 
@@ -1067,7 +1088,7 @@ fn configure_webview_settings(
     js_enabled: bool,
 ) {
     if let Some(settings) = WebViewExt::settings(web_view) {
-        settings.set_enable_javascript(js_enabled);
+        set_js_enabled_on_settings(&settings, js_enabled);
         settings.set_media_playback_requires_user_gesture(!opts.autoplay);
         settings.set_enable_webrtc(opts.webrtc_enabled);
         settings.set_enable_media_stream(opts.media_stream_enabled);
@@ -1080,6 +1101,21 @@ fn configure_webview_settings(
         settings.set_enable_developer_extras(false);
         settings.set_allow_file_access_from_file_urls(false);
         settings.set_allow_universal_access_from_file_urls(false);
+        if let Some(features) = webkit6::Settings::all_features() {
+            for i in 0..features.length() {
+                let Some(feature) = features.get(i) else {
+                    continue;
+                };
+                let Some(id) = feature.identifier() else {
+                    continue;
+                };
+                if ENABLED_WEBKIT_FEATURES.contains(&id.as_str()) {
+                    settings.set_feature_enabled(&feature, true);
+                } else if DISABLED_WEBKIT_FEATURES.contains(&id.as_str()) {
+                    settings.set_feature_enabled(&feature, false);
+                }
+            }
+        }
     }
 }
 
@@ -1209,12 +1245,13 @@ fn session_for(
     container: &ContainerId,
     private: bool,
 ) -> (NetworkSession, bool) {
+    let opts = st.runtime.options();
     if private {
         if let Some(existing) = st.ephemeral_session.as_ref() {
             return (existing.clone(), false);
         }
         let session = NetworkSession::new_ephemeral();
-        configure_network_session(&session);
+        configure_network_session(&session, &opts);
         st.ephemeral_session = Some(session.clone());
         return (session, true);
     }
@@ -1238,7 +1275,7 @@ fn session_for(
     let data = dirs.data_dir.to_string_lossy().into_owned();
     let cache = dirs.cache_dir.to_string_lossy().into_owned();
     let session = NetworkSession::new(Some(&data), Some(&cache));
-    configure_network_session(&session);
+    configure_network_session(&session, &opts);
     st.session_coord
         .register_session(container.clone(), session.clone());
     st.sessions.insert(container.clone(), session.clone());
@@ -1401,7 +1438,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                         is_private,
                         &uri,
                     );
-                    settings.set_enable_javascript(js_allowed);
+                    set_js_enabled_on_settings(&settings, js_allowed);
                 }
                 let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
                 let filter_gen = st.filters.generation();
@@ -1714,6 +1751,45 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     set_status(&st, &format!("Blocked {kind}"));
                 }
             }
+            true
+        });
+    }
+    {
+        let state = Rc::clone(state);
+        web_view.connect_query_permission_state(move |wv, query| {
+            let kind = query.name().and_then(|n| classify_permission_query_name(&n));
+            let origin = match query.security_origin() {
+                Some(sec_origin) => origin_from_url(&sec_origin.to_str()),
+                None => wv.uri().and_then(|u| origin_from_url(&u)),
+            };
+            let allowed = if let (Some(kind), Some(origin)) = (kind, origin.as_deref()) {
+                match state.try_borrow() {
+                    Ok(st) => {
+                        let is_private = st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .is_some_and(|t| t.private)
+                            || st.window_private;
+                        if is_private {
+                            st.private_permissions
+                                .contains(&(origin.to_string(), kind.as_str().to_string()))
+                        } else {
+                            st.history
+                                .is_permission_allowed(origin, kind.as_str())
+                                .unwrap_or(false)
+                        }
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            query.finish(if allowed {
+                PermissionState::Granted
+            } else {
+                PermissionState::Denied
+            });
             true
         });
     }
@@ -2396,12 +2472,13 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 open_command_bar(state, &prefill, None);
             }
             HostEffect::ReloadConfig => {
-                let (rt, prev_block, prev_strip) = {
+                let (rt, prev_block, prev_strip, prev_js) = {
                     let st = state.borrow();
                     (
                         Rc::clone(&st.runtime),
                         st.last_block_enabled,
                         st.last_strip_referer,
+                        st.last_js_enabled,
                     )
                 };
                 match rt.reload() {
@@ -2411,10 +2488,41 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         theme::apply_highlights(&hls);
                         let next_block = opts.block_enabled;
                         let next_strip = opts.strip_cross_origin_referer;
+                        let next_js = opts.js_enabled;
                         {
                             let mut st = state.borrow_mut();
                             st.last_block_enabled = next_block;
                             st.last_strip_referer = next_strip;
+                            st.last_js_enabled = next_js;
+                            for session in st.sessions.values() {
+                                configure_network_session(session, &opts);
+                            }
+                            if let Some(ephemeral) = st.ephemeral_session.as_ref() {
+                                configure_network_session(ephemeral, &opts);
+                            }
+                            let is_window_private = st.window_private;
+                            let tabs_to_update: Vec<_> = st
+                                .tabs
+                                .iter()
+                                .map(|tab| {
+                                    let js_enabled = if next_js != prev_js {
+                                        js_enabled_for_url(
+                                            &opts,
+                                            &st.history,
+                                            &st.private_permissions,
+                                            tab.private || is_window_private,
+                                            &tab.url,
+                                        )
+                                    } else {
+                                        WebViewExt::settings(&tab.web_view)
+                                            .is_none_or(|s| s.enables_javascript())
+                                    };
+                                    (tab.web_view.clone(), js_enabled)
+                                })
+                                .collect();
+                            for (wv, js_enabled) in tabs_to_update {
+                                configure_webview_settings(&wv, &opts, js_enabled);
+                            }
                             set_status(&st, "Reloaded config");
                         }
                         if next_block != prev_block || next_strip != prev_strip {
@@ -2457,7 +2565,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 if let Some(tab) = target
                     && let Some(settings) = WebViewExt::settings(&tab.web_view)
                 {
-                    settings.set_enable_javascript(enabled);
+                    set_js_enabled_on_settings(&settings, enabled);
                     set_status(
                         &st,
                         &format!("JavaScript {} for tab {}", if enabled { "enabled" } else { "disabled" }, tab.id),
@@ -3934,6 +4042,17 @@ fn classify_permission_request(req: &PermissionRequest) -> Option<PermissionKind
     }
 }
 
+fn classify_permission_query_name(name: &str) -> Option<PermissionKind> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "geolocation" => Some(PermissionKind::Geolocation),
+        "notifications" => Some(PermissionKind::Notifications),
+        "microphone" | "camera" | "display-capture" => Some(PermissionKind::Media),
+        "clipboard-read" | "clipboard-write" => Some(PermissionKind::Clipboard),
+        "pointer-lock" => Some(PermissionKind::PointerLock),
+        _ => None,
+    }
+}
+
 fn permission_request_origin(wv: &WebView, _req: &PermissionRequest) -> Option<String> {
     wv.uri().and_then(|uri| origin_from_url(&uri))
 }
@@ -4028,7 +4147,7 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
                     && let Some(wv) = active_webview(state)
                     && let Some(settings) = WebViewExt::settings(&wv)
                 {
-                    settings.set_enable_javascript(allowed);
+                    set_js_enabled_on_settings(&settings, allowed);
                 }
                 set_status(
                     &state.borrow(),
@@ -4045,7 +4164,7 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
                         && let Some(wv) = active_webview(state)
                         && let Some(settings) = WebViewExt::settings(&wv)
                     {
-                        settings.set_enable_javascript(true);
+                        set_js_enabled_on_settings(&settings, true);
                     }
                     set_status(
                         &state.borrow(),
@@ -4057,7 +4176,7 @@ fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermActi
                         && let Some(wv) = active_webview(state)
                         && let Some(settings) = WebViewExt::settings(&wv)
                     {
-                        settings.set_enable_javascript(false);
+                        set_js_enabled_on_settings(&settings, false);
                     }
                     set_status(&state.borrow(), &format!("Denied {kind} for {host}"));
                 }

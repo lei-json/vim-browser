@@ -9,7 +9,20 @@ const TRACKING_PARAMS: &[&str] = &[
     "mc_cid",
     "mc_eid",
     "yclid",
+    "ysclid",
     "igshid",
+    "igsh",
+    "ttclid",
+    "twclid",
+    "li_fat_id",
+    "wbraid",
+    "gbraid",
+    "srsltid",
+    "rdt_cid",
+    "epik",
+    "ScCid",
+    "_hsenc",
+    "_hsmi",
     "mkt_tok",
     "oly_anon_id",
     "oly_enc_id",
@@ -18,6 +31,8 @@ const TRACKING_PARAMS: &[&str] = &[
     "_ga",
     "_gl",
 ];
+
+const TRACKING_PARAM_PREFIXES: &[&str] = &["utm_", "mtm_", "pk_", "_ga_"];
 
 pub fn resolve_input(raw: &str, search_template: &str) -> String {
     let trimmed = raw.trim();
@@ -193,11 +208,12 @@ fn is_http_scheme(url: &str) -> bool {
 
 fn is_tracking_param(key: &str) -> bool {
     let decoded = percent_decode_ascii(key);
-    if decoded
-        .as_bytes()
-        .get(..4)
-        .is_some_and(|p| p.eq_ignore_ascii_case(b"utm_"))
-    {
+    if TRACKING_PARAM_PREFIXES.iter().any(|prefix| {
+        decoded
+            .as_bytes()
+            .get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix.as_bytes()))
+    }) {
         return true;
     }
     TRACKING_PARAMS
@@ -466,6 +482,12 @@ mod tests {
         assert_eq!(
             strip_tracking_params("https://example.com/p?id=1;utm_campaign=x;k=2"),
             "https://example.com/p?id=1;k=2"
+        );
+        assert_eq!(
+            strip_tracking_params(
+                "https://example.com/p?id=1&igsh=a&ttclid=b&twclid=c&li_fat_id=d&wbraid=e&gbraid=f&srsltid=g&rdt_cid=h&epik=i&ScCid=j&_hsenc=k&_hsmi=l&ysclid=m&mtm_source=n&pk_campaign=o&_ga_XYZ=p&mtm=keep&pk=keep&_gap=keep"
+            ),
+            "https://example.com/p?id=1&mtm=keep&pk=keep&_gap=keep"
         );
     }
 

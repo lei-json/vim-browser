@@ -20,22 +20,35 @@ use crate::engine::{
 const CROSS_ORIGIN_PERM_GUARD_JS: &str = r#"(function(){
   function denyPromise(){return Promise.reject(new DOMException("Blocked in cross-origin frame","NotAllowedError"));}
   function lock(target,prop,desc){try{if(target){Object.defineProperty(target,prop,desc);}}catch(_){}}
+  var nav=typeof navigator!=="undefined"?navigator:null;
   var geoErr=function(_,err){if(typeof err==="function"){err({code:1,message:"Blocked"});}};
   var geoWatch=function(_,err){if(typeof err==="function"){err({code:1,message:"Blocked"});}return 0;};
-  var geoTarget=typeof Geolocation!=="undefined"&&Geolocation.prototype?Geolocation.prototype:navigator.geolocation;
+  var geoTarget=typeof Geolocation!=="undefined"&&Geolocation.prototype?Geolocation.prototype:(nav&&nav.geolocation);
   lock(geoTarget,"getCurrentPosition",{value:geoErr,configurable:false,writable:false});
   lock(geoTarget,"watchPosition",{value:geoWatch,configurable:false,writable:false});
-  var mediaTarget=typeof MediaDevices!=="undefined"&&MediaDevices.prototype?MediaDevices.prototype:navigator.mediaDevices;
+  var mediaTarget=typeof MediaDevices!=="undefined"&&MediaDevices.prototype?MediaDevices.prototype:(nav&&nav.mediaDevices);
   lock(mediaTarget,"getUserMedia",{value:denyPromise,configurable:false,writable:false});
   lock(mediaTarget,"getDisplayMedia",{value:denyPromise,configurable:false,writable:false});
   lock(mediaTarget,"enumerateDevices",{value:function(){return Promise.resolve([]);},configurable:false,writable:false});
+  var navProto=typeof Navigator!=="undefined"&&Navigator.prototype?Navigator.prototype:nav;
+  lock(navProto,"getGamepads",{value:function(){return [];},configurable:false,writable:false});
+  lock(navProto,"requestMIDIAccess",{value:denyPromise,configurable:false,writable:false});
   if(typeof Notification!=="undefined"){
-    lock(Notification,"requestPermission",{value:function(){return Promise.resolve("denied");},configurable:false,writable:false});
+    var denyNotify=function(){return Promise.resolve("denied");};
+    var blockedNotify=function(){throw new DOMException("Blocked in cross-origin frame","NotAllowedError");};
+    lock(blockedNotify,"requestPermission",{value:denyNotify,configurable:false,writable:false});
+    lock(blockedNotify,"permission",{get:function(){return "denied";},configurable:false});
+    lock(Notification,"requestPermission",{value:denyNotify,configurable:false,writable:false});
     lock(Notification,"permission",{get:function(){return "denied";},configurable:false});
+    if(typeof globalThis!=="undefined"){
+      lock(globalThis,"Notification",{value:blockedNotify,configurable:false,writable:false});
+    }
   }
-  var clipTarget=typeof Clipboard!=="undefined"&&Clipboard.prototype?Clipboard.prototype:navigator.clipboard;
+  var clipTarget=typeof Clipboard!=="undefined"&&Clipboard.prototype?Clipboard.prototype:(nav&&nav.clipboard);
   lock(clipTarget,"read",{value:denyPromise,configurable:false,writable:false});
   lock(clipTarget,"readText",{value:denyPromise,configurable:false,writable:false});
+  lock(clipTarget,"write",{value:denyPromise,configurable:false,writable:false});
+  lock(clipTarget,"writeText",{value:denyPromise,configurable:false,writable:false});
   if(typeof Element!=="undefined"){
     lock(Element.prototype,"requestPointerLock",{value:function(){},configurable:false,writable:false});
   }
@@ -156,6 +169,15 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let page_uri = page.uri().map(|u| u.to_string()).unwrap_or_default();
                     let frame_uri = frame.uri().map(|u| u.to_string()).unwrap_or_default();
+                    let needs_perm_guard = !frame.is_main_frame()
+                        && (!is_http_or_https(&frame_uri)
+                            || !is_http_or_https(&page_uri)
+                            || is_cross_origin(&page_uri, &frame_uri));
+                    if needs_perm_guard
+                        && let Some(ctx) = frame.js_context_for_script_world(world)
+                    {
+                        let _ = ctx.evaluate(CROSS_ORIGIN_PERM_GUARD_JS);
+                    }
                     let uri = if !frame_uri.is_empty() {
                         frame_uri.clone()
                     } else {
@@ -163,14 +185,6 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                     };
                     if !is_http_or_https(&uri) {
                         return;
-                    }
-                    if !frame.is_main_frame()
-                        && is_http_or_https(&page_uri)
-                        && is_http_or_https(&frame_uri)
-                        && is_cross_origin(&page_uri, &frame_uri)
-                        && let Some(ctx) = frame.js_context_for_script_world(world)
-                    {
-                        let _ = ctx.evaluate(CROSS_ORIGIN_PERM_GUARD_JS);
                     }
                     let payload = {
                         let Ok(mut guard) = engine.try_borrow_mut() else {

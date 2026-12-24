@@ -19,7 +19,7 @@ pub use action::{
     Action, HintMode, HostEffect, PermAction, ShieldArg, SidebarKind, parse_action_name,
 };
 pub use command::{CommandParseError, ParsedCommand, ZoomArg, parse_command};
-pub use config::{ContainerDirs, ContainerError, ContainerId, Options, XdgPaths};
+pub use config::{ContainerDirs, ContainerError, ContainerId, CookiePolicy, Options, XdgPaths};
 pub use defaults::load_firefox_defaults;
 pub use downloads::{sanitize_filename, unique_download_path};
 pub use filters::{STARTER_FILTERS_JSON, UrlOrigin, host_from_url, origin_from_url, parse_origin};

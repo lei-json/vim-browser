@@ -751,6 +751,7 @@ impl BrowserRuntime {
                     "block_enabled" => Value::Boolean(o.block_enabled),
                     "strip_tracking" => Value::Boolean(o.strip_tracking),
                     "https_only" => Value::Boolean(o.https_only),
+                    "cookie_policy" => Value::String(lua.create_string(o.cookie_policy.as_str())?),
                     "webrtc_enabled" => Value::Boolean(o.webrtc_enabled),
                     "media_stream_enabled" => Value::Boolean(o.media_stream_enabled),
                     "webgl_enabled" => Value::Boolean(o.webgl_enabled),
@@ -835,6 +836,16 @@ impl BrowserRuntime {
                     }
                     "https_only" => {
                         state.options.https_only = expect_bool(val, "https_only")?;
+                    }
+                    "cookie_policy" => {
+                        let raw = expect_string(val, "cookie_policy")?;
+                        state.options.cookie_policy = crate::CookiePolicy::parse(&raw).ok_or_else(
+                            || {
+                                mlua::Error::external(format!(
+                                    "invalid cookie_policy '{raw}' (expected itp, block_third_party, or block_all)"
+                                ))
+                            },
+                        )?;
                     }
                     "webrtc_enabled" => {
                         state.options.webrtc_enabled = expect_bool(val, "webrtc_enabled")?;
@@ -1766,6 +1777,24 @@ mod tests {
         assert_eq!(rt.options().password_provider, "keepassxc");
         assert_eq!(rt.options().password_db.as_deref(), Some("/tmp/vault.kdbx"));
         assert_eq!(rt.options().password_command, None);
+
+        assert_eq!(rt.options().cookie_policy, crate::CookiePolicy::Itp);
+        rt.load_lua(
+            r#"
+            assert(b.opt.cookie_policy == "itp")
+            b.opt.cookie_policy = "block_third_party"
+            assert(b.opt.cookie_policy == "block_third_party")
+            b.opt.cookie_policy = "block-all"
+            assert(b.opt.cookie_policy == "block_all")
+            "#,
+            "cookie.lua",
+        )
+        .unwrap();
+        assert_eq!(rt.options().cookie_policy, crate::CookiePolicy::BlockAll);
+        assert!(
+            rt.load_lua(r#"b.opt.cookie_policy = "allow_all""#, "bad_cookie.lua")
+                .is_err()
+        );
 
         assert_eq!(
             rt.run_command(":pw"),

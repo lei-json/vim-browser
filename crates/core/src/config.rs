@@ -73,6 +73,40 @@ impl fmt::Display for ContainerId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CookiePolicy {
+    #[default]
+    Itp,
+    BlockThirdParty,
+    BlockAll,
+}
+
+impl CookiePolicy {
+    pub fn parse(raw: &str) -> Option<Self> {
+        let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+        match normalized.as_str() {
+            "itp" => Some(Self::Itp),
+            "block_third_party" => Some(Self::BlockThirdParty),
+            "block_all" => Some(Self::BlockAll),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Itp => "itp",
+            Self::BlockThirdParty => "block_third_party",
+            Self::BlockAll => "block_all",
+        }
+    }
+}
+
+impl fmt::Display for CookiePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
     pub home_url: String,
@@ -85,6 +119,7 @@ pub struct Options {
     pub block_enabled: bool,
     pub strip_tracking: bool,
     pub https_only: bool,
+    pub cookie_policy: CookiePolicy,
     pub webrtc_enabled: bool,
     pub media_stream_enabled: bool,
     pub webgl_enabled: bool,
@@ -111,6 +146,7 @@ impl Default for Options {
             block_enabled: true,
             strip_tracking: true,
             https_only: true,
+            cookie_policy: CookiePolicy::default(),
             webrtc_enabled: false,
             media_stream_enabled: false,
             webgl_enabled: true,
@@ -297,5 +333,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parses_cookie_policy_and_roundtrips() {
+        assert_eq!(CookiePolicy::default(), CookiePolicy::Itp);
+        for (raw, expected) in [
+            ("itp", CookiePolicy::Itp),
+            ("ITP", CookiePolicy::Itp),
+            ("block_third_party", CookiePolicy::BlockThirdParty),
+            ("block-third-party", CookiePolicy::BlockThirdParty),
+            ("block_all", CookiePolicy::BlockAll),
+            ("block-all", CookiePolicy::BlockAll),
+        ] {
+            assert_eq!(CookiePolicy::parse(raw), Some(expected), "raw={raw}");
+        }
+        assert_eq!(CookiePolicy::Itp.as_str(), "itp");
+        assert_eq!(CookiePolicy::BlockThirdParty.as_str(), "block_third_party");
+        assert_eq!(CookiePolicy::BlockAll.as_str(), "block_all");
+        assert_eq!(CookiePolicy::parse("allow_all"), None);
     }
 }
