@@ -50,6 +50,7 @@ pub enum ParsedCommand {
     Bookmark,
     Source,
     Reader,
+    DevTools,
     Password(PasswordMode),
     WhichKey,
     Custom {
@@ -283,6 +284,16 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
+        "devtools" => {
+            if rest.is_empty() {
+                Ok(ParsedCommand::DevTools)
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "devtools",
+                    detail: format!("unexpected argument '{rest}'"),
+                })
+            }
+        }
         "pw" | "passwords" => {
             let parts = split_args(rest);
             match parts.as_slice() {
@@ -498,6 +509,7 @@ mod tests {
         );
         assert_eq!(parse_command(":reload-config").unwrap(), ParsedCommand::Source);
         assert_eq!(parse_command(":reader").unwrap(), ParsedCommand::Reader);
+        assert_eq!(parse_command(":devtools").unwrap(), ParsedCommand::DevTools);
         assert_eq!(
             parse_command(":pw").unwrap(),
             ParsedCommand::Password(PasswordMode::Fill)
@@ -563,6 +575,13 @@ mod tests {
         assert!(parse_command(":shield maybe").is_err());
         assert!(parse_command(":session save").is_err());
         assert!(parse_command(":reader extra").is_err());
+        assert_eq!(
+            parse_command(":devtools extra"),
+            Err(CommandParseError::InvalidArg {
+                cmd: "devtools",
+                detail: "unexpected argument 'extra'".into(),
+            })
+        );
         assert!(parse_command(":pw foo").is_err());
         assert!(parse_command(":pw gen 0").is_err());
         assert!(parse_command(":pw gen abc").is_err());

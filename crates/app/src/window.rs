@@ -201,7 +201,7 @@ struct BrowserState {
     popup_tabs: HashSet<u64>,
     popup_counts: HashMap<u64, u32>,
     global_popups: u32,
-    inspector_open: HashMap<u64, bool>,
+    inspector_open: HashMap<u64, glib::SignalHandlerId>,
     chrome_fullscreen: bool,
     html5_fullscreen: bool,
     sidebar_was_open: bool,
@@ -1089,6 +1089,7 @@ fn configure_webview_settings(
     web_view: &WebView,
     opts: &browser_core::Options,
     js_enabled: bool,
+    developer_extras: bool,
 ) {
     if let Some(settings) = WebViewExt::settings(web_view) {
         set_js_enabled_on_settings(&settings, js_enabled);
@@ -1101,7 +1102,7 @@ fn configure_webview_settings(
         settings.set_javascript_can_open_windows_automatically(false);
         settings.set_javascript_can_access_clipboard(false);
         settings.set_enable_write_console_messages_to_stdout(false);
-        settings.set_enable_developer_extras(false);
+        settings.set_enable_developer_extras(developer_extras);
         settings.set_allow_file_access_from_file_urls(false);
         settings.set_allow_universal_access_from_file_urls(false);
         if let Some(features) = webkit6::Settings::all_features() {
@@ -1379,7 +1380,7 @@ fn add_tab_with_options(
             tab_private,
             &target_url,
         );
-        configure_webview_settings(&web_view, &opts, js_enabled);
+        configure_webview_settings(&web_view, &opts, js_enabled, false);
         let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
         let filters = Rc::clone(&st.filters);
         let filter_gen = filters.generation();
@@ -1688,7 +1689,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 clear_link_find_if_active(&state);
             }
             let (new_tab_id, opts, filters, shield_enabled, js_enabled, stack) = registered;
-            configure_webview_settings(&new_wv, &opts, js_enabled);
+            configure_webview_settings(&new_wv, &opts, js_enabled, false);
             filters.apply_to_ucm(&ucm, shield_enabled);
             wire_tab_signals(&state, new_tab_id, &new_wv);
             let stack_name = format!("tab-{new_tab_id}");
@@ -2213,37 +2214,76 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::ToggleDevTools => {
-                let pending = {
+                enum DevToolsOp {
+                    Open(webkit6::WebInspector),
+                    Close {
+                        inspector: Option<webkit6::WebInspector>,
+                        settings: Option<webkit6::Settings>,
+                        handler_id: glib::SignalHandlerId,
+                    },
+                }
+                let op = {
                     let mut st = state.borrow_mut();
                     let target = st
                         .tabs
                         .get(st.active_index)
-                        .and_then(|tab| Some((tab.id, tab.web_view.inspector()?)));
-                    target.map(|(tab_id, inspector)| {
-                        let is_open = match st.inspector_open.get(&tab_id).copied() {
-                            Some(open) => open,
-                            None => {
-                                let state_ref = Rc::clone(state);
-                                inspector.connect_closed(move |_| {
-                                    if let Ok(mut st) = state_ref.try_borrow_mut()
-                                        && st.tabs.iter().any(|t| t.id == tab_id)
-                                    {
-                                        st.inspector_open.insert(tab_id, false);
-                                    }
-                                });
-                                false
-                            }
+                        .map(|tab| (tab.id, tab.web_view.clone()));
+                    target.and_then(|(tab_id, web_view)| {
+                        let settings = WebViewExt::settings(&web_view);
+                        if let Some(handler_id) = st.inspector_open.remove(&tab_id) {
+                            return Some(DevToolsOp::Close {
+                                inspector: web_view.inspector(),
+                                settings,
+                                handler_id,
+                            });
+                        }
+                        let Some(settings) = settings else {
+                            set_status(&st, "DevTools unavailable");
+                            return None;
                         };
-                        st.inspector_open.insert(tab_id, !is_open);
-                        (inspector, is_open)
+                        settings.set_enable_developer_extras(true);
+                        let Some(inspector) = web_view.inspector() else {
+                            settings.set_enable_developer_extras(false);
+                            set_status(&st, "DevTools unavailable");
+                            return None;
+                        };
+                        let state_ref = Rc::clone(state);
+                        let handler_id = inspector.connect_closed(move |insp| {
+                            let removed = if let Ok(mut st) = state_ref.try_borrow_mut() {
+                                let handler_id = st.inspector_open.remove(&tab_id);
+                                if let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id)
+                                    && let Some(settings) = WebViewExt::settings(&tab.web_view)
+                                {
+                                    settings.set_enable_developer_extras(false);
+                                }
+                                handler_id
+                            } else {
+                                None
+                            };
+                            if let Some(handler_id) = removed {
+                                insp.disconnect(handler_id);
+                            }
+                        });
+                        st.inspector_open.insert(tab_id, handler_id);
+                        Some(DevToolsOp::Open(inspector))
                     })
                 };
-                if let Some((inspector, is_open)) = pending {
-                    if is_open {
-                        inspector.close();
-                    } else {
-                        inspector.show();
+                match op {
+                    Some(DevToolsOp::Close {
+                        inspector,
+                        settings,
+                        handler_id,
+                    }) => {
+                        if let Some(inspector) = inspector {
+                            inspector.disconnect(handler_id);
+                            inspector.close();
+                        }
+                        if let Some(settings) = settings {
+                            settings.set_enable_developer_extras(false);
+                        }
                     }
+                    Some(DevToolsOp::Open(inspector)) => inspector.show(),
+                    None => {}
                 }
             }
             HostEffect::ViewSource => {
@@ -2527,11 +2567,12 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                                         WebViewExt::settings(&tab.web_view)
                                             .is_none_or(|s| s.enables_javascript())
                                     };
-                                    (tab.web_view.clone(), js_enabled)
+                                    let developer_extras = st.inspector_open.contains_key(&tab.id);
+                                    (tab.web_view.clone(), js_enabled, developer_extras)
                                 })
                                 .collect();
-                            for (wv, js_enabled) in tabs_to_update {
-                                configure_webview_settings(&wv, &opts, js_enabled);
+                            for (wv, js_enabled, developer_extras) in tabs_to_update {
+                                configure_webview_settings(&wv, &opts, js_enabled, developer_extras);
                             }
                             set_status(&st, "Reloaded config");
                         }
@@ -2618,7 +2659,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         if !removed.private && !removed.url.is_empty() {
             st.closed_tabs.push((removed.url, removed.container));
         }
-        st.inspector_open.remove(&removed.id);
+        let removed_inspector_handler = st.inspector_open.remove(&removed.id);
         st.redirect_rewrites.remove(&removed.id);
         st.popup_counts.remove(&removed.id);
         if st.popup_tabs.remove(&removed.id) {
@@ -2642,9 +2683,18 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
             sync_active_tab_ui(&st);
             None
         };
-        (stack, removed.web_view, close_window)
+        (stack, removed.web_view, removed_inspector_handler, close_window)
     };
-    let (stack, removed_wv, close_window) = outcome;
+    let (stack, removed_wv, removed_inspector_handler, close_window) = outcome;
+    if let Some(handler_id) = removed_inspector_handler {
+        if let Some(inspector) = removed_wv.inspector() {
+            inspector.disconnect(handler_id);
+            inspector.close();
+        }
+        if let Some(settings) = WebViewExt::settings(&removed_wv) {
+            settings.set_enable_developer_extras(false);
+        }
+    }
     stack.remove(&removed_wv);
     if let Some(win) = close_window {
         persist_session(state);

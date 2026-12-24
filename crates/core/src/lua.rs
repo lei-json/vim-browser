@@ -639,6 +639,7 @@ impl BrowserRuntime {
             ParsedCommand::Bookmark => self.push_effect(HostEffect::BookmarkPage),
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
             ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
+            ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
             ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
             ParsedCommand::WhichKey => self.push_effect(HostEffect::ToggleWhichKey),
             ParsedCommand::Custom { name, args } => {
@@ -1831,6 +1832,11 @@ mod tests {
             (Ok(()), vec![HostEffect::ToggleReader])
         );
         assert!(rt.run_command(":reader extra").0.is_err());
+        assert_eq!(
+            rt.run_command(":devtools"),
+            (Ok(()), vec![HostEffect::ToggleDevTools])
+        );
+        assert!(rt.run_command(":devtools extra").0.is_err());
         assert!(rt.run_command(":perm bogus").0.is_err());
 
         let leader = parse_key_seq("<Space>", " ").unwrap().0.pop().unwrap();
