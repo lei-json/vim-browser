@@ -1,7 +1,10 @@
 use std::cell::RefCell;
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use browser_core::{PickerItem, PickerKind, PickerMatch, rank_picker_items, resolve_input};
+use browser_core::{
+    PickerItem, PickerKind, PickerMatch, rank_picker_items, resolve_input_with_bangs,
+};
 use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Entry, Label, ListBox, ListBoxRow, Orientation, SelectionMode};
@@ -128,7 +131,12 @@ impl Picker {
         }
     }
 
-    pub fn selected_target(&self, raw_query: &str, search_url_template: &str) -> Option<PickerTarget> {
+    pub fn selected_target(
+        &self,
+        raw_query: &str,
+        search_url_template: &str,
+        search_bangs: &BTreeMap<String, String>,
+    ) -> Option<PickerTarget> {
         let row_idx = self.list_box.selected_row().map(|r| r.index() as usize);
         if let Some(idx) = row_idx {
             let ranked = self.ranked.borrow();
@@ -148,9 +156,10 @@ impl Picker {
         }
 
         if !raw_query.trim().is_empty() {
-            Some(PickerTarget::Url(resolve_input(
+            Some(PickerTarget::Url(resolve_input_with_bangs(
                 raw_query,
                 search_url_template,
+                search_bangs,
             )))
         } else {
             None

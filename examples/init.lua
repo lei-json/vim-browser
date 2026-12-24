@@ -12,6 +12,13 @@
 -- b.opt.restore_session = true
 -- b.opt.firefox_defaults = false  -- disable built-in Firefox defaults and define only your own
 
+-- Extend or trim search bangs (!ddg, !g, !gh, !w, !yt, !crates, !mdn by default).
+-- b.opt.search_bangs returns a copy; assign it back to apply changes atomically.
+-- local bangs = b.opt.search_bangs
+-- bangs.r = "https://www.reddit.com/search/?q={query}"
+-- bangs.g = nil
+-- b.opt.search_bangs = bangs
+
 -- External CLI password manager integration (never touches ~/.mozilla/firefox/).
 -- Supported providers: "auto", "rbw", "bw", "pass", "keepassxc", "secret-tool", "custom".
 -- b.opt.password_provider = "auto"

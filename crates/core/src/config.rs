@@ -1,8 +1,11 @@
+use std::collections::BTreeMap;
 use std::env;
 use std::error::Error;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+use crate::url::default_search_bangs;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ContainerId(String);
@@ -128,6 +131,7 @@ pub struct Options {
     pub clear_data_on_exit: bool,
     pub restore_session: bool,
     pub search_url_template: String,
+    pub search_bangs: BTreeMap<String, String>,
     pub password_provider: String,
     pub password_db: Option<String>,
     pub password_command: Option<String>,
@@ -155,6 +159,7 @@ impl Default for Options {
             clear_data_on_exit: false,
             restore_session: true,
             search_url_template: "https://duckduckgo.com/?q={query}".to_string(),
+            search_bangs: default_search_bangs(),
             password_provider: "auto".to_string(),
             password_db: None,
             password_command: None,

@@ -39,6 +39,7 @@ pub use passwords::{
 };
 pub use permissions::PermissionKind;
 pub use url::{
-    parse_ipv4_liberal, resolve_input, sanitize_navigation_url, strip_tracking_params,
+    default_search_bangs, is_safe_search_template, is_valid_bang_key, parse_ipv4_liberal,
+    resolve_input, resolve_input_with_bangs, sanitize_navigation_url, strip_tracking_params,
     upgrade_to_https,
 };

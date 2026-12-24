@@ -1,4 +1,7 @@
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use crate::filters::parse_origin;
 
 const TRACKING_PARAMS: &[&str] = &[
     "fbclid",
@@ -44,6 +47,109 @@ const TRACKING_PARAMS: &[&str] = &[
 
 const TRACKING_PARAM_PREFIXES: &[&str] = &["utm_", "mtm_", "_ga_"];
 
+pub fn default_search_bangs() -> BTreeMap<String, String> {
+    [
+        ("ddg", "https://duckduckgo.com/?q={query}"),
+        ("g", "https://www.google.com/search?q={query}"),
+        ("gh", "https://github.com/search?q={query}"),
+        (
+            "w",
+            "https://en.wikipedia.org/wiki/Special:Search?search={query}",
+        ),
+        ("yt", "https://www.youtube.com/results?search_query={query}"),
+        ("crates", "https://crates.io/search?q={query}"),
+        ("mdn", "https://developer.mozilla.org/en-US/search?q={query}"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
+}
+
+pub fn is_valid_bang_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 32
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+pub const MAX_SEARCH_BANGS: usize = 256;
+pub const MAX_SEARCH_TEMPLATE_LEN: usize = 2048;
+
+pub fn is_safe_search_template(template: &str) -> bool {
+    let trimmed = template.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > MAX_SEARCH_TEMPLATE_LEN
+        || !is_http_scheme(trimmed)
+        || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || trimmed.chars().any(char::is_whitespace)
+        || parse_origin(trimmed).is_none()
+    {
+        return false;
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']);
+    let authority = authority_end.map_or(rest, |idx| &rest[..idx]);
+    if authority.contains('@') {
+        return false;
+    }
+    // Require a path/query separator after authority so suffix appends cannot mutate host/port.
+    authority_end.is_some()
+}
+
+fn expand_search_template(template: &str, query: &str) -> String {
+    let encoded = percent_encode(query);
+    if template.contains("{query}") {
+        template.replace("{query}", &encoded)
+    } else if template.contains("%s") {
+        template.replace("%s", &encoded)
+    } else {
+        format!("{template}{encoded}")
+    }
+}
+
+fn origin_root(url: &str) -> Option<String> {
+    let origin = parse_origin(url)?;
+    let is_default_port = matches!(
+        (origin.scheme.as_str(), origin.port),
+        ("http", 80) | ("https", 443)
+    );
+    if is_default_port {
+        Some(format!("{}://{}/", origin.scheme, origin.host))
+    } else {
+        Some(format!("{}://{}:{}/", origin.scheme, origin.host, origin.port))
+    }
+}
+
+pub fn resolve_input_with_bangs(
+    raw: &str,
+    search_template: &str,
+    bangs: &BTreeMap<String, String>,
+) -> String {
+    let trimmed = raw.trim();
+    if let Some(after_bang) = trimmed.strip_prefix('!') {
+        let (raw_tag, query) = match after_bang.split_once(char::is_whitespace) {
+            Some((tag, rest)) => (tag, rest.trim()),
+            None => (after_bang, ""),
+        };
+        let tag = raw_tag.to_ascii_lowercase();
+        if is_valid_bang_key(&tag)
+            && let Some(template) = bangs.get(&tag)
+            && is_safe_search_template(template)
+        {
+            let safe_tpl = template.trim();
+            if query.is_empty() {
+                return origin_root(safe_tpl)
+                    .unwrap_or_else(|| expand_search_template(safe_tpl, ""));
+            }
+            return expand_search_template(safe_tpl, query);
+        }
+    }
+    resolve_input(trimmed, search_template)
+}
+
 pub fn resolve_input(raw: &str, search_template: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -63,14 +169,7 @@ pub fn resolve_input(raw: &str, search_template: &str) -> String {
         }
     }
 
-    let encoded = percent_encode(trimmed);
-    if search_template.contains("{query}") {
-        search_template.replace("{query}", &encoded)
-    } else if search_template.contains("%s") {
-        search_template.replace("%s", &encoded)
-    } else {
-        format!("{search_template}{encoded}")
-    }
+    expand_search_template(search_template, trimmed)
 }
 
 /// Strips known tracking query parameters from `http://` and `https://` URLs
@@ -603,6 +702,108 @@ mod tests {
             strip_tracking_params("  https://example.com/p?utm_source=x&id=1  "),
             "https://example.com/p?id=1"
         );
+    }
+
+    #[test]
+    fn resolves_search_bangs_and_rejects_unsafe_templates_and_keys() {
+        let bangs = default_search_bangs();
+        assert_eq!(bangs.len(), 7);
+        assert_eq!(
+            resolve_input_with_bangs("!g rust webkitgtk", TEMPLATE, &bangs),
+            "https://www.google.com/search?q=rust%20webkitgtk"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!GH tokio", TEMPLATE, &bangs),
+            "https://github.com/search?q=tokio"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!w rust programming", TEMPLATE, &bangs),
+            "https://en.wikipedia.org/wiki/Special:Search?search=rust%20programming"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!ddg c++ & rust", TEMPLATE, &bangs),
+            "https://duckduckgo.com/?q=c%2B%2B%20%26%20rust"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!yt lofi", TEMPLATE, &bangs),
+            "https://www.youtube.com/results?search_query=lofi"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!crates mlua", TEMPLATE, &bangs),
+            "https://crates.io/search?q=mlua"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!mdn fetch api", TEMPLATE, &bangs),
+            "https://developer.mozilla.org/en-US/search?q=fetch%20api"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("  !gh  ", TEMPLATE, &bangs),
+            "https://github.com/"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!nope foo", TEMPLATE, &bangs),
+            "https://duckduckgo.com/?q=%21nope%20foo"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!", TEMPLATE, &bangs),
+            "https://duckduckgo.com/?q=%21"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("! foo", TEMPLATE, &bangs),
+            "https://duckduckgo.com/?q=%21%20foo"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("https://example.com", TEMPLATE, &bangs),
+            "https://example.com"
+        );
+
+        let mut custom = BTreeMap::new();
+        custom.insert("local".to_string(), "http://localhost:8080/search?q=%s".to_string());
+        custom.insert("js".to_string(), "javascript:alert({query})".to_string());
+        custom.insert("file".to_string(), "file:///etc/passwd?{query}".to_string());
+        custom.insert("data".to_string(), "data:text/html,{query}".to_string());
+        assert_eq!(
+            resolve_input_with_bangs("!local", TEMPLATE, &custom),
+            "http://localhost:8080/"
+        );
+        assert_eq!(
+            resolve_input_with_bangs("!local hi", TEMPLATE, &custom),
+            "http://localhost:8080/search?q=hi"
+        );
+        for unsafe_input in ["!js x", "!file x", "!data x"] {
+            assert!(
+                resolve_input_with_bangs(unsafe_input, TEMPLATE, &custom)
+                    .starts_with("https://duckduckgo.com/?q="),
+                "unsafe bang should fall back: {unsafe_input}"
+            );
+        }
+
+        assert!(is_valid_bang_key("gh"));
+        assert!(is_valid_bang_key("docs_v2-1"));
+        assert!(is_valid_bang_key("GH"));
+        assert!(!is_valid_bang_key(""));
+        assert!(!is_valid_bang_key(&"a".repeat(33)));
+        assert!(!is_valid_bang_key("a b"));
+        assert!(!is_valid_bang_key("a/b"));
+        assert!(!is_valid_bang_key("!gh"));
+
+        assert!(is_safe_search_template("https://example.com/s?q={query}"));
+        assert!(is_safe_search_template("HTTP://localhost:3000/?q=%s"));
+        assert!(is_safe_search_template("  https://example.com/?q={query}  "));
+        assert!(!is_safe_search_template("javascript:alert(1)"));
+        assert!(!is_safe_search_template("file:///tmp/x"));
+        assert!(!is_safe_search_template("data:text/html,hi"));
+        assert!(!is_safe_search_template("https://"));
+        assert!(!is_safe_search_template("https:///search?q={query}"));
+        assert!(!is_safe_search_template("https://example.com/s?q=bad space"));
+        assert!(!is_safe_search_template("https://example.com/\x01bad"));
+        assert!(!is_safe_search_template("https://example.com"));
+        assert!(!is_safe_search_template("https://example.com:8080"));
+        assert!(!is_safe_search_template("https://github.com@evil.example/s?q={query}"));
+        assert!(!is_safe_search_template(&format!(
+            "https://example.com/s?q={}",
+            "a".repeat(MAX_SEARCH_TEMPLATE_LEN)
+        )));
     }
 
     #[test]

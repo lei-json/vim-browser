@@ -3354,12 +3354,13 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
 }
 
 fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
-    let (picker, template) = {
+    let (picker, template, bangs) = {
         let st = state.borrow();
-        (Rc::clone(&st.picker), st.runtime.options().search_url_template)
+        let opts = st.runtime.options();
+        (Rc::clone(&st.picker), opts.search_url_template, opts.search_bangs)
     };
     let query = picker.entry.text().to_string();
-    let target = picker.selected_target(&query, &template);
+    let target = picker.selected_target(&query, &template, &bangs);
     picker.close();
 
     {

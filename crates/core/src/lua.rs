@@ -18,7 +18,9 @@ use crate::highlights::{Highlight, Highlights};
 use crate::key::{KeyChord, parse_key_seq};
 use crate::keymap::{CallbackId, KeyMatch, Keymap};
 use crate::mode::{Mode, ModeMask};
-use crate::url::resolve_input;
+use crate::url::{
+    is_safe_search_template, is_valid_bang_key, resolve_input_with_bangs,
+};
 
 const LIVE_CALLBACKS_KEY: &str = "browser.live_callbacks";
 const STAGED_CALLBACKS_KEY: &str = "browser.staged_callbacks";
@@ -572,14 +574,22 @@ impl BrowserRuntime {
         let cmd = parse_command(line).map_err(|e| e.to_string())?;
         match cmd {
             ParsedCommand::Open(raw) => {
-                let template = self.inner.borrow().live.options.search_url_template.clone();
-                let url = resolve_input(&raw, &template);
+                let (template, bangs) = {
+                    let inner = self.inner.borrow();
+                    let opts = &inner.live.options;
+                    (opts.search_url_template.clone(), opts.search_bangs.clone())
+                };
+                let url = resolve_input_with_bangs(&raw, &template, &bangs);
                 self.push_effect(HostEffect::OpenUrl(url));
             }
             ParsedCommand::TabNew(raw) => {
                 let url = raw.map(|r| {
-                    let template = self.inner.borrow().live.options.search_url_template.clone();
-                    resolve_input(&r, &template)
+                    let (template, bangs) = {
+                        let inner = self.inner.borrow();
+                        let opts = &inner.live.options;
+                        (opts.search_url_template.clone(), opts.search_bangs.clone())
+                    };
+                    resolve_input_with_bangs(&r, &template, &bangs)
                 });
                 self.push_effect(HostEffect::NewTab {
                     url,
@@ -888,6 +898,13 @@ impl BrowserRuntime {
                     "search_url_template" => {
                         Value::String(lua.create_string(&o.search_url_template)?)
                     }
+                    "search_bangs" => {
+                        let tbl = lua.create_table()?;
+                        for (key, template) in &o.search_bangs {
+                            tbl.set(key.as_str(), template.as_str())?;
+                        }
+                        Value::Table(tbl)
+                    }
                     "password_provider" => {
                         Value::String(lua.create_string(&o.password_provider)?)
                     }
@@ -1001,6 +1018,9 @@ impl BrowserRuntime {
                     "search_url_template" => {
                         state.options.search_url_template =
                             expect_string(val, "search_url_template")?;
+                    }
+                    "search_bangs" => {
+                        state.options.search_bangs = parse_search_bangs_table(val)?;
                     }
                     "password_provider" => {
                         state.options.password_provider =
@@ -1217,7 +1237,8 @@ impl BrowserRuntime {
                     };
                     let mut inner_mut = inner.borrow_mut();
                     let resolved = url.map(|raw| {
-                        resolve_input(&raw, &inner_mut.active_state().options.search_url_template)
+                        let opts = &inner_mut.active_state().options;
+                        resolve_input_with_bangs(&raw, &opts.search_url_template, &opts.search_bangs)
                     });
                     inner_mut.effects.push(HostEffect::NewTab {
                         url: resolved,
@@ -1447,6 +1468,64 @@ fn expect_optional_string(value: Value, name: &str) -> LuaResult<Option<String>>
             other.type_name()
         ))),
     }
+}
+
+fn parse_search_bangs_table(value: Value) -> LuaResult<BTreeMap<String, String>> {
+    let tbl = match value {
+        Value::Table(t) => t,
+        other => {
+            return Err(mlua::Error::external(format!(
+                "option 'search_bangs' expects table, got {}",
+                other.type_name()
+            )));
+        }
+    };
+    let mut bangs = BTreeMap::new();
+    for pair in tbl.pairs::<Value, Value>() {
+        if bangs.len() >= crate::url::MAX_SEARCH_BANGS {
+            return Err(mlua::Error::external(format!(
+                "search_bangs exceeds limit of {} entries",
+                crate::url::MAX_SEARCH_BANGS
+            )));
+        }
+        let (k, v) = pair?;
+        let raw_key = match k {
+            Value::String(s) => s.to_str()?.to_owned(),
+            other => {
+                return Err(mlua::Error::external(format!(
+                    "search_bangs key expects string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        if !is_valid_bang_key(&raw_key) {
+            return Err(mlua::Error::external(format!(
+                "invalid search bang key '{raw_key}'"
+            )));
+        }
+        let key = raw_key.to_ascii_lowercase();
+        if bangs.contains_key(&key) {
+            return Err(mlua::Error::external(format!(
+                "duplicate search bang key '{key}'"
+            )));
+        }
+        let raw_tpl = match v {
+            Value::String(s) => s.to_str()?.to_owned(),
+            other => {
+                return Err(mlua::Error::external(format!(
+                    "search_bangs['{raw_key}'] expects string, got {}",
+                    other.type_name()
+                )));
+            }
+        };
+        if !is_safe_search_template(&raw_tpl) {
+            return Err(mlua::Error::external(format!(
+                "unsafe search bang template for '{key}': '{raw_tpl}'"
+            )));
+        }
+        bangs.insert(key, raw_tpl.trim().to_string());
+    }
+    Ok(bangs)
 }
 
 fn parse_highlight_table(opts: &Table) -> LuaResult<Highlight> {
@@ -2302,5 +2381,131 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn configures_search_bangs_validates_entries_and_rolls_back_on_error() {
+        let paths = temp_paths("search-bangs");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        assert_eq!(rt.options().search_bangs, crate::default_search_bangs());
+
+        assert_eq!(
+            rt.run_command(":open !gh tokio"),
+            (
+                Ok(()),
+                vec![HostEffect::OpenUrl(
+                    "https://github.com/search?q=tokio".into()
+                )]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":tabnew !gh"),
+            (
+                Ok(()),
+                vec![HostEffect::NewTab {
+                    url: Some("https://github.com/".into()),
+                    container: None,
+                    private: false,
+                }]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":open !unknown query"),
+            (
+                Ok(()),
+                vec![HostEffect::OpenUrl(
+                    "https://duckduckgo.com/?q=%21unknown%20query".into()
+                )]
+            )
+        );
+
+        // Reading returns a copy; mutating it does not bypass validation.
+        rt.load_lua(
+            r#"
+            local bangs = b.opt.search_bangs
+            bangs.evil = "javascript:alert(1)"
+            assert(b.opt.search_bangs.evil == nil)
+
+            local next_bangs = b.opt.search_bangs
+            next_bangs.r = nil
+            next_bangs.g = nil
+            next_bangs.RS = "https://doc.rust-lang.org/std/?search={query}"
+            b.opt.search_bangs = next_bangs
+            assert(b.opt.search_bangs.g == nil)
+            assert(b.opt.search_bangs.rs == "https://doc.rust-lang.org/std/?search={query}")
+            b.cmd.create("rsnew", function()
+                b.tab.new("!rs vec")
+            end)
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+
+        assert!(!rt.options().search_bangs.contains_key("g"));
+        assert_eq!(
+            rt.run_command(":open !rs hashmap"),
+            (
+                Ok(()),
+                vec![HostEffect::OpenUrl(
+                    "https://doc.rust-lang.org/std/?search=hashmap".into()
+                )]
+            )
+        );
+        assert_eq!(
+            rt.run_command(":rsnew"),
+            (
+                Ok(()),
+                vec![HostEffect::NewTab {
+                    url: Some("https://doc.rust-lang.org/std/?search=vec".into()),
+                    container: None,
+                    private: false,
+                }]
+            )
+        );
+
+        // Invalid assignments fail without mutating live search_bangs.
+        let before = rt.options().search_bangs;
+        for bad in [
+            r#"b.opt.search_bangs = "not-a-table""#,
+            r#"b.opt.search_bangs = { "https://example.com/?q={query}" }"#,
+            r#"b.opt.search_bangs = { ["bad key"] = "https://example.com/?q={query}" }"#,
+            r#"b.opt.search_bangs = { g = "https://a.example/?q={query}", G = "https://b.example/?q={query}" }"#,
+            r#"b.opt.search_bangs = { x = "javascript:alert(1)" }"#,
+            r#"b.opt.search_bangs = { x = "file:///etc/passwd" }"#,
+            r#"b.opt.search_bangs = { x = "data:text/html,hi" }"#,
+            r#"b.opt.search_bangs = { x = 123 }"#,
+        ] {
+            assert!(rt.load_lua(bad, "bad.lua").is_err(), "expected error for: {bad}");
+            assert_eq!(rt.options().search_bangs, before);
+        }
+
+        // Reload rollback preserves live search_bangs when init.lua fails mid-way.
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        fs::write(
+            &paths.init_lua,
+            r#"
+            b.opt.search_bangs = { docs = "https://docs.rs/releases/search?query={query}" }
+            "#,
+        )
+        .unwrap();
+        rt.reload().unwrap();
+        assert_eq!(rt.options().search_bangs.len(), 1);
+
+        fs::write(
+            &paths.init_lua,
+            r#"
+            b.opt.search_bangs = { ok = "https://example.com/?q={query}" }
+            b.opt.search_bangs = { bad = "javascript:alert(1)" }
+            "#,
+        )
+        .unwrap();
+        assert!(rt.reload().is_err());
+        assert_eq!(
+            rt.options().search_bangs.get("docs").map(String::as_str),
+            Some("https://docs.rs/releases/search?query={query}")
+        );
+        assert!(!rt.options().search_bangs.contains_key("ok"));
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }
