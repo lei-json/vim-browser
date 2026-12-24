@@ -12,10 +12,29 @@ use webkit_web_process_extension6::{
 };
 
 use crate::engine::{
-    AdblockEngine, build_cosmetic_js, infer_resource_type_with_headers, is_cross_origin,
-    is_http_or_https, is_http_or_ws, is_hyperlink_audit_request, parse_user_data,
+    AdblockEngine, build_cosmetic_js, build_generic_cosmetic_js, infer_resource_type_with_headers,
+    is_cross_origin, is_http_or_https, is_http_or_ws, is_hyperlink_audit_request, parse_user_data,
     resolve_request_context,
 };
+
+const COLLECT_CLASSES_IDS_JS: &str = r#"(function(){
+  var cls={},ids={},cn=0,in_=0,MAX=5000;
+  var els=document.querySelectorAll("[class],[id]");
+  for(var i=0;i<els.length&&(cn<MAX||in_<MAX);i++){
+    var el=els[i];
+    if(in_<MAX&&el.id&&!ids[el.id]){ids[el.id]=1;in_++;}
+    var cl=el.classList;
+    if(cn<MAX&&cl){
+      for(var j=0;j<cl.length&&cn<MAX;j++){
+        var c=cl[j];
+        if(c&&!cls[c]){cls[c]=1;cn++;}
+      }
+    }
+  }
+  return JSON.stringify({c:Object.keys(cls),i:Object.keys(ids)});
+})();"#;
+
+const CLEAR_COSMETIC_CSS_JS: &str = r#"(function(){var a=document.getElementById("__browser_adblock_css");if(a){a.remove();}var g=document.getElementById("__browser_adblock_generic_css");if(g){g.remove();}})();"#;
 
 const CROSS_ORIGIN_PERM_GUARD_JS: &str = r#"(function(){
   function denyPromise(){return Promise.reject(new DOMException("Blocked in cross-origin frame","NotAllowedError"));}
@@ -117,6 +136,64 @@ fn eval_in_main_frame(page: &WebPage, js: &str) {
     }
 }
 
+fn apply_generic_cosmetics(
+    page: &WebPage,
+    cosmetic_world: &ScriptWorld,
+    engine: &Rc<RefCell<AdblockEngine>>,
+    exceptions: &std::collections::HashSet<String>,
+) {
+    #[allow(deprecated)]
+    let Some(frame) = page.main_frame() else {
+        return;
+    };
+    let Some(ctx) = frame.js_context_for_script_world(cosmetic_world) else {
+        return;
+    };
+    let Some(val) = ctx.evaluate(COLLECT_CLASSES_IDS_JS) else {
+        return;
+    };
+    if !val.is_string() {
+        return;
+    }
+    let raw = val.to_str();
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return;
+    };
+    let classes: Vec<String> = parsed
+        .get("c")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ids: Vec<String> = parsed
+        .get("i")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(ToString::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    if classes.is_empty() && ids.is_empty() {
+        return;
+    }
+    let selectors = {
+        let Ok(guard) = engine.try_borrow() else {
+            return;
+        };
+        guard.generic_hide_selectors(&classes, &ids, exceptions)
+    };
+    if !selectors.is_empty() {
+        let js = build_generic_cosmetic_js(&selectors);
+        if !js.is_empty() {
+            let _ = ctx.evaluate(&js);
+        }
+    }
+}
+
 /// WebKitGTK web process extension entry point.
 ///
 /// # Safety
@@ -163,6 +240,7 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
         }
 
         let engine = Rc::new(RefCell::new(engine));
+        let cosmetic_world = ScriptWorld::with_name("vim_browser_cosmetic");
         if let Some(world) = ScriptWorld::default() {
             let engine = Rc::clone(&engine);
             world.connect_window_object_cleared(move |world, page, frame| {
@@ -192,10 +270,17 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         };
                         guard.cosmetic_payload(&uri)
                     };
-                    let Some((hide_selectors, injected_script)) = payload else {
+                    let Some(payload) = payload else {
                         return;
                     };
-                    let js = build_cosmetic_js(&hide_selectors, &injected_script);
+                    if payload.is_empty_specific() {
+                        return;
+                    }
+                    let js = build_cosmetic_js(
+                        &payload.hide_selectors,
+                        &payload.style_rules,
+                        &payload.injected_script,
+                    );
                     if let Some(ctx) = frame.js_context_for_script_world(world) {
                         let _ = ctx.evaluate(&js);
                     }
@@ -210,22 +295,24 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         return false;
                     };
                     let page_uri = page.uri().unwrap_or_default();
-                    let (sec_fetch_dest, sec_fetch_site, accept, referer, is_ping) =
+                    let (sec_fetch_dest, sec_fetch_site, accept, referer, content_type, is_ping) =
                         if let Some(headers) = request.http_headers() {
+                            let ctype = headers.one("Content-Type").map(|v| v.to_string());
                             let ping = is_hyperlink_audit_request(
                                 headers.one("Ping-To").as_deref(),
                                 headers.one("Ping-From").as_deref(),
-                                headers.one("Content-Type").as_deref(),
+                                ctype.as_deref(),
                             );
                             (
                                 headers.one("Sec-Fetch-Dest").map(|v| v.to_string()),
                                 headers.one("Sec-Fetch-Site").map(|v| v.to_string()),
                                 headers.one("Accept").map(|v| v.to_string()),
                                 headers.one("Referer").map(|v| v.to_string()),
+                                ctype,
                                 ping,
                             )
                         } else {
-                            (None, None, None, None, false)
+                            (None, None, None, None, None, false)
                         };
                     if is_ping {
                         return true;
@@ -250,12 +337,13 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         &request_url,
                         sec_fetch_dest.as_deref(),
                         accept.as_deref(),
+                        content_type.as_deref(),
                     );
-                    let (strip_referer, should_block) = {
+                    let (strip_referer, decision) = {
                         let Ok(mut guard) = engine.try_borrow_mut() else {
                             return false;
                         };
-                        let blocked = guard.should_block_request_scoped(
+                        let decision = guard.check_request_scoped(
                             &request_url,
                             &effective_source,
                             resource_type,
@@ -263,10 +351,26 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             is_document,
                             allow_shield_bypass,
                         );
-                        (guard.strip_cross_origin_referer(), blocked)
+                        (guard.strip_cross_origin_referer(), decision)
                     };
+                    if decision.block {
+                        return true;
+                    }
+                    let mut final_url = request_url.to_string();
+                    if let Some(redirect_uri) = decision.redirect
+                        && !is_document
+                        && redirect_uri.starts_with("data:")
+                    {
+                        request.set_uri(&redirect_uri);
+                        final_url = redirect_uri;
+                    } else if let Some(rewritten) = decision.rewritten_url
+                        && is_http_or_ws(&rewritten)
+                    {
+                        request.set_uri(&rewritten);
+                        final_url = rewritten;
+                    }
                     if let Some(headers) = request.http_headers()
-                        && is_http_or_ws(&request_url)
+                        && is_http_or_ws(&final_url)
                     {
                         headers.replace("Sec-GPC", "1");
                         headers.replace("DNT", "1");
@@ -279,17 +383,18 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         };
                         if strip_referer
                             && is_http_or_ws(referer_source)
-                            && is_cross_origin(referer_source, &request_url)
+                            && is_cross_origin(referer_source, &final_url)
                         {
                             headers.remove("Referer");
                         }
                     }
-                    should_block
+                    false
                 });
             }
             let last_spa_url = Rc::new(RefCell::new(String::new()));
             {
                 let engine = Rc::clone(&engine);
+                let cosmetic_world = cosmetic_world.clone();
                 let last_spa_url = Rc::clone(&last_spa_url);
                 page.connect_document_loaded(move |page| {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -306,19 +411,31 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             };
                             guard.cosmetic_payload(&uri_str)
                         };
-                        let Some((hide_selectors, _)) = payload else {
+                        let Some(payload) = payload else {
                             return;
                         };
-                        if hide_selectors.is_empty() {
-                            return;
+                        if !payload.hide_selectors.is_empty() || !payload.style_rules.is_empty() {
+                            let js = build_cosmetic_js(
+                                &payload.hide_selectors,
+                                &payload.style_rules,
+                                "",
+                            );
+                            eval_in_main_frame(page, &js);
                         }
-                        let js = build_cosmetic_js(&hide_selectors, "");
-                        eval_in_main_frame(page, &js);
+                        if !payload.generichide {
+                            apply_generic_cosmetics(
+                                page,
+                                &cosmetic_world,
+                                &engine,
+                                &payload.exceptions,
+                            );
+                        }
                     }));
                 });
             }
             {
                 let engine = Rc::clone(&engine);
+                let cosmetic_world = cosmetic_world.clone();
                 page.connect_uri_notify(move |page| {
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         let Some(uri) = page.uri() else {
@@ -343,13 +460,29 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             };
                             guard.cosmetic_payload(&uri_str)
                         };
-                        let js = match payload {
-                            Some((hide_selectors, injected_script)) => {
-                                build_cosmetic_js(&hide_selectors, &injected_script)
+                        match payload {
+                            Some(payload) => {
+                                if !payload.is_empty_specific() {
+                                    let js = build_cosmetic_js(
+                                        &payload.hide_selectors,
+                                        &payload.style_rules,
+                                        &payload.injected_script,
+                                    );
+                                    eval_in_main_frame(page, &js);
+                                } else {
+                                    eval_in_main_frame(page, CLEAR_COSMETIC_CSS_JS);
+                                }
+                                if !payload.generichide {
+                                    apply_generic_cosmetics(
+                                        page,
+                                        &cosmetic_world,
+                                        &engine,
+                                        &payload.exceptions,
+                                    );
+                                }
                             }
-                            None => "(function(){var s=document.getElementById(\"__browser_adblock_css\");if(s){s.remove();}})();".to_string(),
-                        };
-                        eval_in_main_frame(page, &js);
+                            None => eval_in_main_frame(page, CLEAR_COSMETIC_CSS_JS),
+                        }
                     }));
                 });
             }

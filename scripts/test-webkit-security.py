@@ -88,12 +88,16 @@ def stamp_for_dir(filters_dir: Path, names: list[str] | None = None) -> str:
 
 def extract_password_js(fn_name: str, replacements: dict[str, str]) -> str:
     src = (ROOT / "crates" / "app" / "src" / "passwords.rs").read_text(encoding="utf-8")
+    helpers_match = re.search(r'const PASSWORD_FORM_HELPERS_JS: &str = r#"(.*?)"#;', src, re.DOTALL)
+    if not helpers_match:
+        raise AssertionError("could not extract PASSWORD_FORM_HELPERS_JS")
     pattern = rf"pub fn {fn_name}\(.*?r#\"(.*?)\"#\s*\)"
     match = re.search(pattern, src, re.DOTALL)
     if not match:
         raise AssertionError(f"could not extract JS template from {fn_name}")
     js = match.group(1)
-    for k, v in replacements.items():
+    repls = {"PASSWORD_FORM_HELPERS_JS": helpers_match.group(1), **replacements}
+    for k, v in repls.items():
         js = js.replace("{" + k + "}", v)
     js = js.replace("{{", "{").replace("}}", "}")
     return js
@@ -168,9 +172,46 @@ class TestServer:
                         "navigator.geolocation.getCurrentPosition(function(){out.push('g:ok')},function(){out.push('g:err')});"
                         "navigator.mediaDevices.getUserMedia({video:true}).then(function(){out.push('m:ok')},function(){out.push('m:err')});"
                         "navigator.clipboard.readText().then(function(){out.push('c:ok')},function(){out.push('c:err')});"
+                        "navigator.clipboard.writeText('x').then(function(){out.push('cw:ok')},function(){out.push('cw:err')});"
+                        "try{new Notification('hi');out.push('nc:ok');}catch(_){out.push('nc:err');}"
+                        "out.push('gp:'+(navigator.getGamepads().length));"
+                        "if(navigator.requestMIDIAccess){navigator.requestMIDIAccess().then(function(){out.push('mi:ok')},function(){out.push('mi:err')});}else{out.push('mi:err');}"
                         "setTimeout(function(){parent.postMessage(out.sort().join(','),'*');},120);"
                         "});"
                         "</script></body></html>"
+                    )
+                elif path == "/parent-opaque-perm":
+                    srcdoc = (
+                        "<script>"
+                        "var out=[];"
+                        "try{new Notification('hi');out.push('nc:ok');}catch(_){out.push('nc:err');}"
+                        "navigator.clipboard.writeText('x').then(function(){out.push('cw:ok')},function(){out.push('cw:err')});"
+                        "out.push('gp:'+(navigator.getGamepads().length));"
+                        "setTimeout(function(){parent.postMessage(out.sort().join(','),'*');},80);"
+                        "</script>"
+                    ).replace('"', "&quot;")
+                    body = (
+                        '<html><body><script>'
+                        'window.addEventListener("message",function(e){document.title=String(e.data);});'
+                        f'</script><iframe srcdoc="{srcdoc}"></iframe></body></html>'
+                    )
+                elif path == "/removeparam-page":
+                    body = f'<html><body><img src="http://127.0.0.2:{p}/p.png?keep=1&amp;track=secret"></body></html>'
+                elif path == "/redirect-page":
+                    body = (
+                        f'<html><body><script>window.__redir_ran="no";</script>'
+                        f'<script src="http://127.0.0.2:{p}/redir.js"></script>'
+                        f'<script>document.title="ran:"+window.__redir_ran;</script></body></html>'
+                    )
+                elif path == "/redir.js":
+                    body = 'window.__redir_ran="server";'
+                elif path == "/cosmetic-page":
+                    body = (
+                        '<html><body>'
+                        '<div class="generic-banner">ad</div>'
+                        '<div class="styled-ad">promo</div>'
+                        '<div class="ok-box">keep</div>'
+                        '</body></html>'
                     )
                 elif path == "/ping-page":
                     body = '<html><body><a id="p" href="/done" ping="/ping-hit">go</a><script>setTimeout(()=>document.getElementById("p").click(),50)</script></body></html>'
@@ -256,6 +297,9 @@ def run_case(
     for name, content in rules_map.items():
         (filters / name).write_text(content, encoding="utf-8")
     (shield / "shield_disabled.txt").write_text(disabled_hosts, encoding="utf-8")
+    pinned_res = Path.home() / ".config" / "vim-browser" / "filters" / "resources.json"
+    if "resources.json" not in rules_map and pinned_res.is_file():
+        shutil.copy(pinned_res, filters / "resources.json")
 
     if forged_cache == "engine":
         real = Path.home() / ".cache" / "vim-browser" / "adblock" / "engine.dat"
@@ -407,11 +451,77 @@ def main() -> int:
         passed += 1
         print("PASS iframe shield-off isolation")
 
-        # 4. Cross-origin iframe permission guard blocks Notification/geo/media/clipboard.
+        # 4. Cross-origin and opaque srcdoc iframe permission guard.
         out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}/parent-perm"], {"ads.txt": "||ads.example^$third-party\n"}, wait_ms=900)
-        assert out["title"] == "c:err,g:err,m:err,n:denied", out
+        assert out["title"] == "c:err,cw:err,g:err,gp:0,m:err,mi:err,n:denied,nc:err", out
         passed += 1
         print("PASS cross-origin iframe permission guard")
+
+        out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}/parent-opaque-perm"], {"ads.txt": "||ads.example^$third-party\n"}, wait_ms=700)
+        assert out["title"] == "cw:err,gp:0,nc:err", out
+        passed += 1
+        print("PASS opaque srcdoc iframe permission guard")
+
+        # 4b. Wave 5b: $removeparam (image + document), $redirect (when pinned resources.json exists), generic cosmetics & :style().
+        out, _, hits = run_case(
+            so_path,
+            srv,
+            [f"http://127.0.0.1:{p}/removeparam-page"],
+            {"ads.txt": "||127.0.0.2^$removeparam=track,image\n"},
+        )
+        assert out["crashed"] is False, out
+        img_hits = [h for h in hits if h[2].startswith("/p.png")]
+        assert img_hits and all("track=" not in h[2] and h[2] == "/p.png?keep=1" for h in img_hits), hits
+        passed += 1
+        print("PASS $removeparam rewrite (image)")
+
+        out, _, hits = run_case(
+            so_path,
+            srv,
+            [f"http://127.0.0.1:{p}/?keep=1&track=secret"],
+            {"ads.txt": "||127.0.0.1^$removeparam=track\n"},
+        )
+        assert out["crashed"] is False, out
+        doc_hits = [h for h in hits if h[2].startswith("/?")]
+        assert doc_hits and all("track=" not in h[2] and h[2] == "/?keep=1" for h in doc_hits), hits
+        passed += 1
+        print("PASS $removeparam rewrite (document)")
+
+        pinned_res = Path.home() / ".config" / "vim-browser" / "filters" / "resources.json"
+        if pinned_res.is_file():
+            out, _, hits = run_case(
+                so_path,
+                srv,
+                [f"http://127.0.0.1:{p}/redirect-page"],
+                {"ads.txt": "||127.0.0.2^$script,redirect=brave-fix.js\n"},
+            )
+            assert out["crashed"] is False, out
+            assert out["title"] == "ran:no", (out, hits)
+            assert not any(h[2] == "/redir.js" for h in hits), hits
+            passed += 1
+            print("PASS $redirect=brave-fix.js")
+        else:
+            print("SKIP $redirect (no ~/.config/vim-browser/filters/resources.json)")
+
+        cosmetic_js = (
+            '(function(){'
+            'var g=getComputedStyle(document.querySelector(".generic-banner")).display;'
+            'var s=getComputedStyle(document.querySelector(".styled-ad")).visibility;'
+            'var k=getComputedStyle(document.querySelector(".ok-box")).display;'
+            'return g+"|"+s+"|"+k;'
+            '})()'
+        )
+        out, _, _ = run_case(
+            so_path,
+            srv,
+            [f"http://127.0.0.1:{p}/cosmetic-page"],
+            {"ads.txt": "##.generic-banner\n127.0.0.1##.styled-ad:style(visibility: hidden !important;)\n"},
+            eval_js=cosmetic_js,
+            wait_ms=900,
+        )
+        assert out["crashed"] is False and out["eval"] == "none|hidden|block", out
+        passed += 1
+        print("PASS generic cosmetics and :style()")
 
         # 5. Threat engine: IPv4-mapped IPv6, ublock-badware $doc, and iframe $document.
         for label, urls, rules in [
@@ -438,11 +548,21 @@ def main() -> int:
             print(f"PASS {label}")
 
         # 7. Real passwords.rs JS and reader.rs depth guard inside WebKitGTK DOM.
+        expected_origin = f'"http://127.0.0.1:{p}"'
         fill_js = extract_password_js(
             "autofill_js",
-            {"user_lit": '"alice"', "pass_lit": '"secret"', "fill_password": "true", "fill_user": "true"},
+            {
+                "origin_lit": expected_origin,
+                "user_lit": '"alice"',
+                "pass_lit": '"secret"',
+                "fill_password": "true",
+                "fill_user": "true",
+            },
         )
-        gen_js = extract_password_js("fill_generated_password_js", {"pass_lit": '"G3n!Pass12345678"'})
+        gen_js = extract_password_js(
+            "fill_generated_password_js",
+            {"origin_lit": expected_origin, "pass_lit": '"G3n!Pass12345678"'},
+        )
         reader_js = (
             "(function(){var r="
             + extract_reader_js()

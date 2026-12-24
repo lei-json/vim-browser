@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use adblock::Engine;
+use adblock::cosmetic_filter_cache::ProceduralOrActionFilter;
 use adblock::lists::{FilterSet, ParseOptions};
 use adblock::request::Request;
 use adblock::resources::Resource;
@@ -30,6 +31,48 @@ const THREAT_FILTER_FILENAMES: &[&str] = &[
     "urlhaus-domains.txt",
     "ublock-badware.txt",
 ];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetworkDecision {
+    pub block: bool,
+    pub rewritten_url: Option<String>,
+    pub redirect: Option<String>,
+}
+
+impl NetworkDecision {
+    pub fn allow() -> Self {
+        Self {
+            block: false,
+            rewritten_url: None,
+            redirect: None,
+        }
+    }
+
+    pub fn block() -> Self {
+        Self {
+            block: true,
+            rewritten_url: None,
+            redirect: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CosmeticPayload {
+    pub hide_selectors: Vec<String>,
+    pub style_rules: Vec<(String, String)>,
+    pub injected_script: String,
+    pub exceptions: HashSet<String>,
+    pub generichide: bool,
+}
+
+impl CosmeticPayload {
+    pub fn is_empty_specific(&self) -> bool {
+        self.hide_selectors.is_empty()
+            && self.style_rules.is_empty()
+            && self.injected_script.is_empty()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdblockConfig {
@@ -319,6 +362,26 @@ impl AdblockEngine {
         is_document: bool,
         allow_shield_bypass: bool,
     ) -> bool {
+        self.check_request_scoped(
+            request_url,
+            source_url,
+            resource_type,
+            method,
+            is_document,
+            allow_shield_bypass,
+        )
+        .block
+    }
+
+    pub fn check_request_scoped(
+        &mut self,
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        method: &str,
+        is_document: bool,
+        allow_shield_bypass: bool,
+    ) -> NetworkDecision {
         // Refresh caches immediately on top-level document navigations so
         // :shield toggles, :source flags, and :shield update apply immediately.
         if is_document {
@@ -326,19 +389,30 @@ impl AdblockEngine {
             self.refresh_disabled_hosts();
             self.refresh_engine_if_updated();
             if !looks_like_http_or_ws_raw(request_url) {
-                return false;
+                return NetworkDecision::allow();
             }
             let candidates = threat_check_candidates(request_url);
             if candidates.is_empty() {
-                return true;
+                return NetworkDecision::block();
             }
-            return self.check_threat_candidates(&candidates, None, "document", method, true);
+            if self.check_threat_candidates(&candidates, None, "document", method, true) {
+                return NetworkDecision::block();
+            }
+            if !self.enabled || self.is_host_disabled(request_url) {
+                return NetworkDecision::allow();
+            }
+            let rewritten_url = self.removeparam_rewrite(&candidates, request_url, request_url, "document", method);
+            return NetworkDecision {
+                block: false,
+                rewritten_url,
+                redirect: None,
+            };
         }
         self.refresh_disabled_hosts_if_stale();
         if looks_like_http_or_ws_raw(request_url) {
             let candidates = threat_check_candidates(request_url);
             if candidates.is_empty() {
-                return true;
+                return NetworkDecision::block();
             }
             let check_as_document = resource_type.eq_ignore_ascii_case("subdocument");
             if self.check_threat_candidates(
@@ -348,30 +422,83 @@ impl AdblockEngine {
                 method,
                 check_as_document,
             ) {
-                return true;
+                return NetworkDecision::block();
             }
             if !self.enabled {
-                return false;
+                return NetworkDecision::allow();
             }
             if allow_shield_bypass
                 && host_from_url(source_url).is_some_and(|host| self.disabled_hosts.contains(&host))
             {
-                return false;
+                return NetworkDecision::allow();
             }
             let canon_source = canonicalize_url_for_adblock(source_url).unwrap_or_default();
+            let mut redirect: Option<String> = None;
+            let mut rewritten_url: Option<String> = None;
             for candidate in &candidates {
                 match Request::new(candidate, &canon_source, resource_type, method) {
                     Ok(req) => {
-                        if self.engine.check_network_request(&req).should_block() {
-                            return true;
+                        let res = self.engine.check_network_request(&req);
+                        if res.should_block() {
+                            if let Some(data_uri) = res.redirect.filter(|u| u.starts_with("data:")) {
+                                if redirect.is_none() {
+                                    redirect = Some(data_uri);
+                                }
+                            } else {
+                                return NetworkDecision::block();
+                            }
+                        } else if rewritten_url.is_none()
+                            && let Some(new_url) = res.rewritten_url
+                            && is_http_or_ws(&new_url)
+                            && new_url != request_url
+                            && !is_cross_origin(request_url, &new_url)
+                        {
+                            rewritten_url = Some(new_url);
                         }
                     }
-                    Err(_) => return true,
+                    Err(_) => return NetworkDecision::block(),
                 }
             }
-            return false;
+            if let Some(data_uri) = redirect {
+                return NetworkDecision {
+                    block: false,
+                    rewritten_url: None,
+                    redirect: Some(data_uri),
+                };
+            }
+            return NetworkDecision {
+                block: false,
+                rewritten_url,
+                redirect: None,
+            };
         }
-        false
+        NetworkDecision::allow()
+    }
+
+    fn removeparam_rewrite(
+        &self,
+        candidates: &[String],
+        request_url: &str,
+        source_url: &str,
+        resource_type: &str,
+        method: &str,
+    ) -> Option<String> {
+        let canon_source = canonicalize_url_for_adblock(source_url).unwrap_or_default();
+        for candidate in candidates {
+            let Ok(req) = Request::new(candidate, &canon_source, resource_type, method) else {
+                continue;
+            };
+            let res = self.engine.check_network_request(&req);
+            if !res.should_block()
+                && let Some(new_url) = res.rewritten_url
+                && is_http_or_ws(&new_url)
+                && new_url != request_url
+                && !is_cross_origin(request_url, &new_url)
+            {
+                return Some(new_url);
+            }
+        }
+        None
     }
 
     fn check_threat_candidates(
@@ -413,7 +540,7 @@ impl AdblockEngine {
         false
     }
 
-    pub fn cosmetic_payload(&mut self, page_url: &str) -> Option<(Vec<String>, String)> {
+    pub fn cosmetic_payload(&mut self, page_url: &str) -> Option<CosmeticPayload> {
         self.refresh_runtime_config();
         if !self.enabled
             || !is_http_or_https(page_url)
@@ -424,10 +551,40 @@ impl AdblockEngine {
         let resources = self.engine.url_cosmetic_resources(page_url);
         let mut hide_selectors: Vec<String> = resources.hide_selectors.into_iter().collect();
         hide_selectors.sort();
-        if hide_selectors.is_empty() && resources.injected_script.is_empty() {
-            return None;
-        }
-        Some((hide_selectors, resources.injected_script))
+        let mut style_rules: Vec<(String, String)> = resources
+            .procedural_actions
+            .into_iter()
+            .filter_map(|raw| {
+                let parsed: ProceduralOrActionFilter = serde_json::from_str(&raw).ok()?;
+                let (sel, style) = parsed.as_css()?;
+                if style.contains(['{', '}']) {
+                    return None;
+                }
+                Some((sel, style))
+            })
+            .collect();
+        style_rules.sort();
+        Some(CosmeticPayload {
+            hide_selectors,
+            style_rules,
+            injected_script: resources.injected_script,
+            exceptions: resources.exceptions,
+            generichide: resources.generichide,
+        })
+    }
+
+    pub fn generic_hide_selectors(
+        &self,
+        classes: &[String],
+        ids: &[String],
+        exceptions: &HashSet<String>,
+    ) -> Vec<String> {
+        let mut selectors = self
+            .engine
+            .hidden_class_id_selectors(classes, ids, exceptions);
+        selectors.sort();
+        selectors.dedup();
+        selectors
     }
 }
 
@@ -753,15 +910,20 @@ pub fn resolve_request_context(
     accept: Option<&str>,
     referer: Option<&str>,
 ) -> RequestContext {
-    let accept_is_html = accept
-        .is_some_and(|a| a.trim_start().to_ascii_lowercase().starts_with("text/html"));
+    let accept_is_nav_html = accept.is_some_and(|a| {
+        let lower = a.trim_start().to_ascii_lowercase();
+        lower.starts_with("text/html") && lower.contains("application/xhtml+xml")
+    });
+    // WebKitWebPage::send-request does not expose the target Frame/is_main_frame,
+    // so plain-HTTP requests without Sec-Fetch-Dest that carry a Referer stay
+    // fail-closed as subresources (preventing <iframe> ad/tracker bypasses).
     let is_document = sec_fetch_dest
         .is_some_and(|d| d.eq_ignore_ascii_case("document"))
         || (sec_fetch_dest.is_none()
             && (sec_fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("none"))
                 || page_uri.is_empty()
                 || request_url == page_uri
-                || (referer.is_none() && accept_is_html)));
+                || (referer.is_none() && accept_is_nav_html)));
     let (effective_source, allow_shield_bypass) = if is_document {
         (request_url.to_string(), false)
     } else if let Some(ref_url) = referer.filter(|r| is_http_or_ws(r)) {
@@ -976,12 +1138,24 @@ pub fn infer_resource_type_with_headers(
     url: &str,
     sec_fetch_dest: Option<&str>,
     accept: Option<&str>,
+    content_type: Option<&str>,
 ) -> &'static str {
     let b = url.trim().as_bytes();
     if b.get(..5).is_some_and(|s| s.eq_ignore_ascii_case(b"ws://"))
         || b.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"wss://"))
     {
         return "websocket";
+    }
+    if let Some(ct) = content_type {
+        let lower = ct.trim().to_ascii_lowercase();
+        if lower.starts_with("application/csp-report")
+            || lower.starts_with("application/reports+json")
+        {
+            return "csp_report";
+        }
+        if lower.starts_with("text/ping") {
+            return "ping";
+        }
     }
     if let Some(dest) = sec_fetch_dest {
         let lower = dest.trim().to_ascii_lowercase();
@@ -993,8 +1167,11 @@ pub fn infer_resource_type_with_headers(
             "audio" | "video" | "track" => return "media",
             "iframe" | "frame" | "embed" | "object" => return "subdocument",
             "document" => return "document",
+            "beacon" => return "beacon",
+            "ping" => return "ping",
+            "report" => return "csp_report",
             "empty" => {
-                // `fetch()` / XHR sends `Sec-Fetch-Dest: empty`.
+                // `fetch()` / XHR / EventSource send `Sec-Fetch-Dest: empty`.
                 if let Some(acc) = accept {
                     let a = acc.to_ascii_lowercase();
                     if a.starts_with("image/") {
@@ -1005,6 +1182,9 @@ pub fn infer_resource_type_with_headers(
                     }
                     if a.contains("javascript") {
                         return "script";
+                    }
+                    if a.contains("text/event-stream") {
+                        return "xmlhttprequest";
                     }
                 }
                 return "xmlhttprequest";
@@ -1027,7 +1207,7 @@ pub fn infer_resource_type_with_headers(
         if a.contains("javascript") {
             return "script";
         }
-        if a.contains("application/json") {
+        if a.contains("application/json") || a.contains("text/event-stream") {
             return "xmlhttprequest";
         }
     }
@@ -1058,26 +1238,38 @@ pub fn infer_resource_type(url: &str) -> &'static str {
     }
 }
 
-pub fn build_cosmetic_js(hide_selectors: &[String], injected_script: &str) -> String {
+fn build_style_injection_js(style_id: &str, css: &str) -> String {
+    let mut out = String::from("var __css=");
+    out.push_str(&json_escape(css));
+    out.push_str(";function __applyCss(){var r=document.head||document.documentElement;if(!r){return false;}var s=document.getElementById(");
+    out.push_str(&json_escape(style_id));
+    out.push_str(");if(!s){s=document.createElement(\"style\");s.id=");
+    out.push_str(&json_escape(style_id));
+    out.push_str(";r.appendChild(s);}s.textContent=__css;return true;}if(!__applyCss()){document.addEventListener(\"DOMContentLoaded\",__applyCss,{once:true});}");
+    out
+}
+
+pub fn build_cosmetic_js(
+    hide_selectors: &[String],
+    style_rules: &[(String, String)],
+    injected_script: &str,
+) -> String {
     let mut out = String::from("(function(){");
+    let mut css = String::new();
     if !hide_selectors.is_empty() {
-        let css = format!("{}{{display:none!important;}}", hide_selectors.join(","));
-        let escaped_css = json_escape(&css);
-        out.push_str("var __css=");
-        out.push_str(&escaped_css);
-        out.push_str(
-            ";function __applyCss(){\
-               var r=document.head||document.documentElement;\
-               if(!r){return false;}\
-               var s=document.getElementById(\"__browser_adblock_css\");\
-               if(!s){s=document.createElement(\"style\");s.id=\"__browser_adblock_css\";r.appendChild(s);}\
-               s.textContent=__css;\
-               return true;\
-             }\
-             if(!__applyCss()){\
-               document.addEventListener(\"DOMContentLoaded\",__applyCss,{once:true});\
-             }",
-        );
+        css.push_str(&format!(
+            "{}{{display:none!important;}}",
+            hide_selectors.join(",")
+        ));
+    }
+    for (sel, style) in style_rules {
+        css.push_str(sel);
+        css.push('{');
+        css.push_str(style);
+        css.push('}');
+    }
+    if !css.is_empty() {
+        out.push_str(&build_style_injection_js("__browser_adblock_css", &css));
     }
     if !injected_script.trim().is_empty() {
         out.push_str("try{\n");
@@ -1086,6 +1278,17 @@ pub fn build_cosmetic_js(hide_selectors: &[String], injected_script: &str) -> St
     }
     out.push_str("})();");
     out
+}
+
+pub fn build_generic_cosmetic_js(hide_selectors: &[String]) -> String {
+    if hide_selectors.is_empty() {
+        return String::new();
+    }
+    let css = format!("{}{{display:none!important;}}", hide_selectors.join(","));
+    format!(
+        "(function(){{{}}})();",
+        build_style_injection_js("__browser_adblock_generic_css", &css)
+    )
 }
 
 fn json_escape(input: &str) -> String {
@@ -1181,7 +1384,12 @@ mod tests {
         assert_eq!(engine.rule_file_count(), 0);
         assert!(!engine.loaded_from_cache());
         assert!(!engine.should_block("https://ads.example/a.js", "https://news.example/", "script"));
-        assert!(engine.cosmetic_payload("https://news.example/").is_none());
+        assert!(
+            engine
+                .cosmetic_payload("https://news.example/")
+                .unwrap()
+                .is_empty_specific()
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1368,9 +1576,9 @@ mod tests {
             config_file: None,
         });
 
-        let (selectors, _) = engine.cosmetic_payload("https://news.example/article").unwrap();
-        assert_eq!(selectors, vec![".ad-slot".to_string()]);
-        assert!(engine.cosmetic_payload("https://other.example/").is_none());
+        let payload = engine.cosmetic_payload("https://news.example/article").unwrap();
+        assert_eq!(payload.hide_selectors, vec![".ad-slot".to_string()]);
+        assert!(engine.cosmetic_payload("https://other.example/").unwrap().is_empty_specific());
 
         fs::write(&shield_file, "news.example\n").unwrap();
         let f = fs::File::options().write(true).open(&shield_file).unwrap();
@@ -1392,22 +1600,23 @@ mod tests {
         assert_eq!(infer_resource_type("https://example.com"), "other");
         assert_eq!(infer_resource_type("https://example.com/api/data"), "other");
         assert_eq!(
-            infer_resource_type_with_headers("https://example.com/bundle", Some("script"), None),
+            infer_resource_type_with_headers("https://example.com/bundle", Some("script"), None, None),
             "script"
         );
         assert_eq!(
-            infer_resource_type_with_headers("https://example.com/api/ad", Some("empty"), None),
+            infer_resource_type_with_headers("https://example.com/api/ad", Some("empty"), None, None),
             "xmlhttprequest"
         );
         assert_eq!(
-            infer_resource_type_with_headers("https://ads.example/frame", Some("iframe"), None),
+            infer_resource_type_with_headers("https://ads.example/frame", Some("iframe"), None, None),
             "subdocument"
         );
         assert_eq!(
             infer_resource_type_with_headers(
                 "https://cdn.example/pixel",
                 None,
-                Some("image/webp,image/*")
+                Some("image/webp,image/*"),
+                None
             ),
             "image"
         );
@@ -1415,16 +1624,61 @@ mod tests {
             infer_resource_type_with_headers(
                 "https://example.com/feed",
                 None,
-                Some("application/json")
+                Some("application/json"),
+                None
             ),
             "xmlhttprequest"
         );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://example.com/stream",
+                None,
+                Some("text/event-stream"),
+                None
+            ),
+            "xmlhttprequest"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://example.com/report",
+                None,
+                None,
+                Some("application/csp-report")
+            ),
+            "csp_report"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://example.com/ping",
+                None,
+                None,
+                Some("text/ping")
+            ),
+            "ping"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://example.com/beacon",
+                Some("beacon"),
+                None,
+                None
+            ),
+            "beacon"
+        );
 
-        let js = build_cosmetic_js(&[".ad\"slot\nline".to_string()], "window.__ok = 1; // comment");
+        let js = build_cosmetic_js(
+            &[".ad\"slot\nline".to_string()],
+            &[(".promo".to_string(), "opacity:0!important;".to_string())],
+            "window.__ok = 1; // comment",
+        );
         assert!(js.contains("__browser_adblock_css"));
         assert!(js.contains(".ad\\\"slot\\nline{display:none!important;}"));
+        assert!(js.contains(".promo{opacity:0!important;}"));
         assert!(js.contains("DOMContentLoaded"));
         assert!(js.contains("try{\nwindow.__ok = 1; // comment\n}catch(_){}"));
+        let generic_js = build_generic_cosmetic_js(&[".generic-ad".to_string()]);
+        assert!(generic_js.contains("__browser_adblock_generic_css"));
+        assert!(generic_js.contains(".generic-ad{display:none!important;}"));
         assert!(is_cross_origin("https://news.example/a", "https://tracker.example/b"));
         assert!(is_cross_origin("https://news.example/a", "http://news.example/a"));
         assert!(is_cross_origin("https://news.example:443/a", "https://news.example:8443/a"));
@@ -1588,11 +1842,11 @@ mod tests {
         }
 
         assert_eq!(
-            infer_resource_type_with_headers("ws://evil.example/socket", None, None),
+            infer_resource_type_with_headers("ws://evil.example/socket", None, None, None),
             "websocket"
         );
         assert_eq!(
-            infer_resource_type_with_headers("wss://evil.example/socket", None, None),
+            infer_resource_type_with_headers("wss://evil.example/socket", None, None, None),
             "websocket"
         );
         assert!(is_hyperlink_audit_request(Some("https://a/b"), None, None));
@@ -1787,6 +2041,18 @@ mod tests {
         assert!(!http_sub.is_document);
         assert_eq!(http_sub.effective_source, "http://parent.example/");
 
+        // Plain HTTP fetch with bare Accept: text/html and no Referer stays subresource.
+        let http_fetch = resolve_request_context(
+            "http://tracker.example/beacon",
+            "http://parent.example/",
+            None,
+            None,
+            Some("text/html"),
+            None,
+        );
+        assert!(!http_fetch.is_document);
+        assert!(!http_fetch.allow_shield_bypass);
+
         // Same-origin request without Referer allows shield bypass.
         let same = resolve_request_context(
             "https://site.example/app.js",
@@ -1799,5 +2065,155 @@ mod tests {
         assert!(!same.is_document);
         assert_eq!(same.effective_source, "https://site.example/page");
         assert!(same.allow_shield_bypass);
+    }
+
+    #[test]
+    fn supports_removeparam_redirect_style_actions_and_generic_cosmetics() {
+        let dir = make_temp_dir("wave5b");
+        let filters = dir.join("filters");
+        fs::create_dir_all(&filters).unwrap();
+        fs::write(
+            filters.join("rules.txt"),
+            concat!(
+                "||strip.example^$removeparam=track\n",
+                "||stub.example/ad.js$script,redirect=noopjs\n",
+                "||bad.example^$all\n",
+                "news.example##.promo:style(visibility: hidden !important;)\n",
+                "##.generic-banner\n",
+                "news.example#@#.generic-banner\n",
+            ),
+        )
+        .unwrap();
+        let mut engine = AdblockEngine::load(AdblockConfig {
+            enabled: true,
+            filters_dir: filters,
+            shield_disabled_file: dir.join("shield_disabled.txt"),
+            cache_dir: None,
+            strip_cross_origin_referer: true,
+            config_file: None,
+        });
+        engine
+            .engine
+            .use_resources([Resource {
+                name: "noopjs".to_string(),
+                aliases: vec![],
+                kind: adblock::resources::ResourceType::Mime(
+                    adblock::resources::MimeType::ApplicationJavascript,
+                ),
+                content: base64_encode_test(b"/*noop*/"),
+                dependencies: vec![],
+                permission: Default::default(),
+            }]);
+
+        let rm = engine.check_request_scoped(
+            "https://strip.example/api?keep=1&track=abc#h",
+            "https://news.example/",
+            "xmlhttprequest",
+            "get",
+            false,
+            true,
+        );
+        assert!(!rm.block);
+        assert_eq!(
+            rm.rewritten_url.as_deref(),
+            Some("https://strip.example/api?keep=1#h")
+        );
+        assert_eq!(rm.redirect, None);
+
+        let rm_doc = engine.check_request_scoped(
+            "https://strip.example/page?keep=1&track=abc#h",
+            "https://strip.example/page?keep=1&track=abc#h",
+            "document",
+            "get",
+            true,
+            false,
+        );
+        assert!(!rm_doc.block);
+        assert_eq!(
+            rm_doc.rewritten_url.as_deref(),
+            Some("https://strip.example/page?keep=1#h")
+        );
+
+        let doc_not_blocked_by_adblock = engine.check_request_scoped(
+            "https://bad.example/page",
+            "https://bad.example/page",
+            "document",
+            "get",
+            true,
+            false,
+        );
+        assert!(!doc_not_blocked_by_adblock.block);
+
+        let redir = engine.check_request_scoped(
+            "https://stub.example/ad.js",
+            "https://news.example/",
+            "script",
+            "get",
+            false,
+            true,
+        );
+        assert!(!redir.block);
+        assert!(
+            redir
+                .redirect
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:application/javascript;base64,"))
+        );
+
+        let blocked = engine.check_request_scoped(
+            "https://bad.example/x.js",
+            "https://news.example/",
+            "script",
+            "get",
+            false,
+            true,
+        );
+        assert!(blocked.block);
+        assert_eq!(blocked.redirect, None);
+
+        let payload = engine.cosmetic_payload("https://news.example/").unwrap();
+        assert_eq!(
+            payload.style_rules,
+            vec![(
+                ".promo".to_string(),
+                "visibility: hidden !important;".to_string()
+            )]
+        );
+        assert!(
+            engine
+                .generic_hide_selectors(&["generic-banner".to_string()], &[], &payload.exceptions)
+                .is_empty()
+        );
+        assert_eq!(
+            engine.generic_hide_selectors(&["generic-banner".to_string()], &[], &HashSet::new()),
+            vec![".generic-banner".to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn base64_encode_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = chunk.get(1).copied().map(u32::from).unwrap_or(0);
+            let b2 = chunk.get(2).copied().map(u32::from).unwrap_or(0);
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[(n & 0x3f) as usize] as char
+            } else {
+                '='
+            });
+        }
+        out
     }
 }
