@@ -540,38 +540,31 @@ pub fn fill_generated_password_js(password: &str, expected_origin: &str) -> Stri
     return "origin_changed";
   }}
   var inputs = docQueryAll.call(document, 'input[type="password"]');
-  var primary = null;
-  for (var i = 0; i < inputs.length; i++) {{
-    if (isVisible(inputs[i])) {{
-      primary = inputs[i];
-      break;
-    }}
-  }}
-  if (!primary) {{
-    pw = "";
-    return "no_form";
-  }}
-  if (hasCrossOriginFormAction(primary)) {{
-    pw = "";
-    return "cross_origin_form";
-  }}
-  var primaryForm = getOwnerForm(primary);
-  var scope = [];
-  if (primaryForm) {{
-    var allPw = docQueryAll.call(document, 'input[type="password"]');
-    for (var i = 0; i < allPw.length; i++) {{
-      if (getOwnerForm(allPw[i]) === primaryForm) scope.push(allPw[i]);
-    }}
-  }} else {{
-    scope.push(primary);
+  var candidates = Array.from(inputs).filter(el => isVisible(el) &&
+    !el.autocomplete.split(/\s+/).includes("current-password"));
+  var primary = candidates.find(el => el.autocomplete.split(/\s+/).includes("new-password")) || candidates[0];
+  if (!primary) return "no_form";
+  var form = getOwnerForm(primary);
+  var scope = [primary];
+  var confirmation = form && candidates.find(el => el !== primary && getOwnerForm(el) === form &&
+    (el.autocomplete === primary.autocomplete || !el.autocomplete));
+  if (confirmation) scope.push(confirmation);
+  for (var el of scope) {{
+    if (hasCrossOriginFormAction(el)) return "cross_origin_form";
+    if (pw.length < el.minLength || (el.maxLength >= 0 && pw.length > el.maxLength))
+      return "length:" + Math.max(8, el.minLength) + ":" + (el.maxLength < 0 ? 128 : Math.min(128, el.maxLength));
+    var probe = document.createElement("input");
+    probe.type = "password";
+    if (el.hasAttribute("pattern")) probe.pattern = el.pattern;
+    probe.value = pw;
+    if (probe.validity.patternMismatch) return "pattern";
   }}
   var filledCount = 0;
-  for (var j = 0; j < scope.length; j++) {{
-    var el = scope[j];
-    if (!isVisible(el) || hasCrossOriginFormAction(el)) continue;
+  for (var el of scope) {{
+    if (!el.isConnected || el.type !== "password" || !isVisible(el) ||
+        getOwnerForm(el) !== form || hasCrossOriginFormAction(el)) break;
     setNativeValue(el, pw);
     filledCount++;
-    if (!primaryForm || filledCount >= 2) break;
   }}
   pw = "";
   return filledCount > 0 ? "filled" : "no_form";

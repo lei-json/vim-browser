@@ -1902,6 +1902,33 @@ fn add_tab_with_options(
 }
 
 fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &WebView) {
+    if let Some(ucm) = web_view.user_content_manager()
+        && ucm.register_script_message_handler("suggestPassword", Some(ISOLATED_JS_WORLD))
+    {
+        let weak = Rc::downgrade(state);
+        ucm.connect_script_message_received(Some("suggestPassword"), move |_, _| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let Ok(st) = state.try_borrow() else {
+                return;
+            };
+            if let Some(tab) = st.tabs.get(st.active_index)
+                && tab.id == tab_id
+                && is_secure_for_autofill(&tab.url)
+            {
+                set_status(&st, "Strong password available. Press Esc then :pw gen");
+            }
+        });
+        ucm.add_script(&webkit6::UserScript::for_world(
+            r#"document.addEventListener("focusin", event => {
+                if (event.isTrusted && event.target.matches('input[type=password][autocomplete~="new-password" i]'))
+                    window.webkit.messageHandlers.suggestPassword.postMessage(true);
+            }, true);"#,
+            webkit6::UserContentInjectedFrames::TopFrame, webkit6::UserScriptInjectionTime::Start,
+            ISOLATED_JS_WORLD, &[], &[],
+        ));
+    }
     {
         let state = Rc::clone(state);
         web_view.connect_uri_notify(move |wv| {
@@ -4044,40 +4071,55 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
             let script = passwords::fill_generated_password_js(&generated, &expected_origin);
             let state_ref = Rc::clone(state);
             eval_isolated_js(&wv, &script, move |res| {
-                    let result = res.ok().map(|v| v.to_str().to_string());
-                    if matches!(
-                        result.as_deref(),
-                        Some("cross_origin_form" | "origin_changed")
-                    ) {
-                        if let Ok(st) = state_ref.try_borrow() {
-                            let msg = if result.as_deref() == Some("origin_changed") {
-                                "Blocked generated password fill: page origin changed"
-                            } else {
-                                "Blocked generated password fill on cross-origin form action"
-                            };
-                            set_status(&st, msg);
-                        }
-                        return;
-                    }
-                    let copied = copy_secret_with_auto_clear(clipboard, generated);
+                let result = res.ok().map(|v| v.to_str().to_string());
+                if let Some(range) = result.as_deref().and_then(|s| s.strip_prefix("length:")) {
+                    set_status(
+                        &state_ref.borrow(),
+                        &format!(
+                            "Password length outside site limits (min:max {range}). Use :pw gen <length>"
+                        ),
+                    );
+                    return;
+                }
+                if result.as_deref() == Some("pattern") {
+                    set_status(
+                        &state_ref.borrow(),
+                        "Generated password does not match the site's pattern",
+                    );
+                    return;
+                }
+                if matches!(
+                    result.as_deref(),
+                    Some("cross_origin_form" | "origin_changed")
+                ) {
                     if let Ok(st) = state_ref.try_borrow() {
-                        if !copied {
-                            set_status(
-                                &st,
-                                if result.as_deref() == Some("filled") {
-                                    "Generated password filled (clipboard copy failed)"
-                                } else {
-                                    "Generated password clipboard copy failed"
-                                },
-                            );
-                        } else if result.as_deref() == Some("filled") {
-                            set_status(&st, "Generated password filled and copied (clears in 30s)");
+                        let msg = if result.as_deref() == Some("origin_changed") {
+                            "Blocked generated password fill: page origin changed"
                         } else {
-                            set_status(&st, "Generated password copied (clears in 30s)");
-                        }
+                            "Blocked generated password fill on cross-origin form action"
+                        };
+                        set_status(&st, msg);
                     }
-                },
-            );
+                    return;
+                }
+                let copied = copy_secret_with_auto_clear(clipboard, generated);
+                if let Ok(st) = state_ref.try_borrow() {
+                    if !copied {
+                        set_status(
+                            &st,
+                            if result.as_deref() == Some("filled") {
+                                "Generated password filled (clipboard copy failed)"
+                            } else {
+                                "Generated password clipboard copy failed"
+                            },
+                        );
+                    } else if result.as_deref() == Some("filled") {
+                        set_status(&st, "Generated password filled and copied (clears in 30s)");
+                    } else {
+                        set_status(&st, "Generated password copied (clears in 30s)");
+                    }
+                }
+            });
         } else {
             let copied = copy_secret_with_auto_clear(clipboard, generated);
             if let Ok(st) = state.try_borrow() {

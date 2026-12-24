@@ -301,6 +301,12 @@ class TestServer:
                     body = f'<iframe src="http://127.0.0.2:{self.server.server_port}/pw-ok"></iframe>'
                 elif path == "/pw-frame-action":
                     body = '<iframe src="/pw-xorigin"></iframe>'
+                elif path == "/pw-change":
+                    body = '<form><input type=password autocomplete=current-password value=old><input type=password autocomplete=new-password><input type=password autocomplete=new-password></form>'
+                elif path == "/pw-short":
+                    body = '<input type=password maxlength=10>'
+                elif path == "/pw-pattern":
+                    body = '<input type=password pattern="[0-9]+">'
                 elif path == "/pw-ok":
                     body = '<html><body><form action="/login"><input type="text" name="u"><input type="password" name="p"></form></body></html>'
                 elif path == "/reader-deep":
@@ -688,6 +694,9 @@ def main() -> int:
             ("frame action", "/pw-frame-action", fill_js, "cross_origin_form"),
             ("autofill valid", "/pw-ok", fill_js, "filled"),
             ("pw gen cross-origin", "/pw-xorigin", gen_js, "cross_origin_form"),
+            ("change password", "/pw-change", gen_js.rstrip(';') + ' + "|" + Array.from(document.querySelectorAll("input"), e => e.value).join("|")', "filled|old|G3n!Pass12345678|G3n!Pass12345678"),
+            ("length constraint", "/pw-short", gen_js, "length:8:10"),
+            ("pattern constraint", "/pw-pattern", gen_js, "pattern"),
             ("pw gen valid", "/pw-ok", gen_js, "filled"),
             ("reader depth guard", "/reader-deep", reader_js, "on|shallow:true|deep:false"),
         ]:

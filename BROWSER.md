@@ -57,6 +57,8 @@ The find bar (`/` or `<C-f>`) displays live match counts (`1 match`, `N matches`
 
 Autofill checks the main page first, then up to 32 direct, visible same-origin login frames. It skips sandboxed and srcdoc frames. Open an external login provider in its own tab.
 
+Focusing a field marked `new-password` suggests `:pw gen` in the status bar. Generation skips fields marked `current-password` and checks HTML length and pattern constraints before filling. The site may enforce other rules at submission.
+
 On a non-private HTTPS or loopback page, fill the username and password, then run `:pw save` before submitting. Confirm the host and account in the dialog. This creates a single-line `pass` entry at `host/username`. Use `:pw update` to replace one. Edit entries containing notes or OTP settings in pass itself. Both commands send the password on stdin and are available as `pw_save` and `pw_update`.
 
 Use `:pw otp` to fill a visible `autocomplete="one-time-code"` field on the main page or `:pw otp copy` to copy a code for 30 seconds. Both require HTTPS or loopback. Bind `pw_otp` and `pw_otp_copy` in Lua. The browser asks rbw, bw or pass-otp for a six to eight digit code. It never requests the seed.
