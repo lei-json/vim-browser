@@ -2918,12 +2918,8 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::ToggleSpellcheck => {
                 if let Some(context) = webkit6::WebContext::default() {
                     let enable = !context.is_spell_checking_enabled();
-                    context.set_spell_checking_enabled(enable);
-                    set_status(&state.borrow(), if context.is_spell_checking_enabled() {
-                        "Spellcheck on (all windows)"
-                    } else {
-                        "Spellcheck off (all windows)"
-                    });
+                    let message = crate::configure_spellcheck(&context, enable);
+                    set_status(&state.borrow(), message);
                 }
             }
             HostEffect::ToggleMute => {
@@ -3271,7 +3267,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     Ok(extra) => {
                         let opts = rt.options();
                         if let Some(context) = webkit6::WebContext::default() {
-                            context.set_spell_checking_enabled(opts.spellcheck);
+                            crate::configure_spellcheck(&context, opts.spellcheck);
                         }
                         let hls = rt.highlights();
                         theme::apply_highlights(&hls);

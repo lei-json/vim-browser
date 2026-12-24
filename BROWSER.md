@@ -81,15 +81,13 @@ Site permission requests (notifications, geolocation, media, clipboard, device i
 
 Use `b.keymap.del` to remove a default, `b.keymap.set` to override one, or `b.opt.firefox_defaults = false` to strip only default bindings while keeping custom mappings. Reloading evaluates `init.lua` against a fresh staged state and callback table. If execution fails, the previous live options, keymap, commands, autocmds, and Lua callbacks remain untouched.
 
-## Current Shell Gaps
-
-The GTK4 shell implements tabs, popup routing, container badges, multi-window session restore, closed-tab reopening, downloads tracking, quiet per-host permissions and permission-state queries, content blocking with cached manifests and per-host overrides, tracking-parameter stripping, HTTPS-only upgrades, cookie policy selection, inline fuzzy picker, link hints, reader mode, history/bookmark SQLite storage, containers, ephemeral private windows, address/command/find bars with live counts and link-only quick find, zoom, scrolling, a DevTools toggle (`:devtools`, enabling `enable-developer-extras` only while open), view source, save page, printing, clipboard copy/open, external CLI password autofill/copy, CSPRNG password generation, and Lua hot reload. Use `:history clear` to clear visits.
+## Privacy, reading and navigation
 
 Set `b.opt.auto_update_filters = true` to check for daily filter updates. The browser checks once a minute while a normal window has a normal tab and blocking is enabled. A failed download can retry after an hour. The default is off. Use `:shield update` for an immediate refresh.
 
 Set `b.opt.cookie_block_hosts = { "tracker.example" }` and restart to suppress outgoing HTTP cookies for exact destination hosts. List subdomains separately. This rule remains active with shields off. It does not erase cookies or stop page scripts from accessing them. Use the global `cookie_policy` for storage restrictions.
 
-`:spell` toggles WebKit spellchecking across all windows. Bind `toggle_spellcheck`, or set `b.opt.spellcheck = true` to enable it at startup and on `:source`. Install an Enchant dictionary for your language.
+`:spell` toggles WebKit spellchecking across all windows. Bind `toggle_spellcheck`, or set `b.opt.spellcheck = true` to enable it at startup and on `:source`. Install an Enchant dictionary matching the system locale. The C locale uses `en_US`. If there is no matching dictionary, `:spell` explains what to install.
 
 `:mute` toggles sound for the active tab. The tab label shows `[muted]` or `[audio]`. Use `:play` to pause playing audio and video on the main page or request playback of the first available source. Bind `toggle_mute` and `toggle_playback` in Lua.
 

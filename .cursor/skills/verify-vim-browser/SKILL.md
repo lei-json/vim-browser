@@ -19,6 +19,8 @@ Run `python3 scripts/test-browser-ui.py >target/ui.log 2>target/ui.stderr`. Insp
 
 Require every PASS line and a clean exit. Check the selected URL and database effects for each command. For isolated DOM checks also run `cargo build --release --workspace && python3 scripts/test-webkit-security.py`.
 
+To test dictionary activation, run `cargo test -p browser-app spellcheck_activates_a_dictionary -- --ignored` on a GTK display with an Enchant dictionary for the current locale. This checks that WebKit loaded a dictionary and can turn spellchecking off again.
+
 ## Cleanup
 
 The driver sends `:q`. Its exit stack stops its own processes, closes sockets and removes the temporary home under target, even after a failed assertion. The two log files remain.

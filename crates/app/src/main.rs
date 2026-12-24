@@ -78,6 +78,31 @@ fn check_sandbox_env(env_val: Option<&std::ffi::OsStr>, has_override_flag: bool)
     }
 }
 
+fn configure_spellcheck(context: &webkit6::WebContext, enabled: bool) -> &'static str {
+    if !enabled {
+        context.set_spell_checking_enabled(false);
+        return "Spellcheck off (all windows)";
+    }
+    let locales = gtk4::glib::language_names();
+    let mut languages: Vec<_> = locales
+        .iter()
+        .map(|locale| locale.split(['.', '@']).next().unwrap_or_default())
+        .filter(|locale| !matches!(*locale, "" | "C" | "POSIX"))
+        .collect();
+    languages.dedup();
+    if languages.is_empty() {
+        languages.push("en_US");
+    }
+    context.set_spell_checking_languages(&languages);
+    let available = !context.spell_checking_languages().is_empty();
+    context.set_spell_checking_enabled(available);
+    if available {
+        "Spellcheck on (all windows)"
+    } else {
+        "Spellcheck unavailable. Install an Enchant dictionary for your locale"
+    }
+}
+
 fn main() {
     let env_val = std::env::var_os(NO_SANDBOX_ENV);
     let has_override_flag = std::env::args_os().any(|arg| arg == NO_SANDBOX_FLAG);
@@ -154,7 +179,7 @@ fn main() {
         let opts = runtime_ref.options();
         if !configured_ref.replace(true) {
             if let Some(context) = webkit6::WebContext::default() {
-                context.set_spell_checking_enabled(opts.spellcheck);
+                configure_spellcheck(&context, opts.spellcheck);
             }
             let paths = runtime_ref.paths();
             blocking::sync_shield_disabled_file(&history_ref, &paths.shield_disabled_file);
@@ -224,6 +249,18 @@ fn main() {
 mod tests {
     use super::*;
     use browser_core::{Mode, Options};
+
+    #[test]
+    #[ignore = "requires a GTK display and an Enchant dictionary for the current locale"]
+    fn spellcheck_activates_a_dictionary() {
+        gtk4::init().unwrap();
+        let context = webkit6::WebContext::default().unwrap();
+        configure_spellcheck(&context, true);
+        assert!(context.is_spell_checking_enabled());
+        assert!(!context.spell_checking_languages().is_empty());
+        configure_spellcheck(&context, false);
+        assert!(!context.is_spell_checking_enabled());
+    }
 
     #[test]
     fn refuses_no_sandbox_env_without_explicit_flag() {
