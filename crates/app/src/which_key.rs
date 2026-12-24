@@ -315,8 +315,9 @@ mod tests {
             .map(|binding| &binding.action)
             .collect();
         assert_eq!(collapsed.len(), actions.len() + 1);
-        assert!(collapsed.iter().any(|row| row.desc == "Open library"));
-        assert!(collapsed.iter().any(|row| row.desc == "Toggle bookmarks bar"));
+        assert!(collapsed.iter().any(|row| {
+            row.desc == "Toggle bookmarks sidebar" && row.keys == "C-b / C-S-B / C-S-O"
+        }));
         assert!(collapsed.iter().any(|b| b.keys == "A-1..8"));
         assert!(collapsed.iter().any(|b| b.keys == "r / C-r / F5"));
         assert!(collapsed.iter().any(|b| b.keys == "x / C-w / C-F4"));

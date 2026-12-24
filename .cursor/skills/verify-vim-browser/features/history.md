@@ -2,15 +2,15 @@
 
 ## Sub-features
 
-`:history clear` clears visits.
+Ctrl-H toggles the history sidebar. `:history clear` clears visits.
 
 ## How to get to it (user POV)
 
-In Normal mode type `:history clear` and press Return.
+Press Ctrl-H, type `/start` and press Return. Use `j` and Return to open the matching page. To clear visits, type `:history clear` and press Return.
 
 ## Driving it with test-browser-ui
 
-Run `python3 scripts/test-browser-ui.py` after building. Check for empty history and the saved bookmark in the SQLite assertions.
+Run `python3 scripts/test-browser-ui.py` after building. Verify that filtering opens the startup page. After clearing, check for empty history and the saved bookmark in the SQLite assertions.
 
 ## Gotchas
 

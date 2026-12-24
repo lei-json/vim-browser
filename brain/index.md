@@ -36,6 +36,9 @@
 - [[agy-plugin-integration]]
 - [[machine-tooling]]
 
+## Browser
+- [[sidebar-navigation]]
+
 ## WebKit
 - [[webkit-session-data]]
 - [[webkit-script-worlds]]

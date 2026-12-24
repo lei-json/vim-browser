@@ -1,5 +1,3 @@
-mod bookmarks;
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
@@ -263,7 +261,6 @@ struct BrowserState {
     password_generation: u64,
     picker: Rc<Picker>,
     top_bar: GtkBox,
-    bookmark_bar: GtkBox,
     fullscreen_banner: Label,
     bottom_bar: GtkBox,
     sidebar: Rc<Sidebar>,
@@ -459,20 +456,7 @@ pub fn open_window(
     fullscreen_banner.set_halign(Align::Fill);
     fullscreen_banner.set_visible(false);
 
-    let bookmark_bar = GtkBox::new(Orientation::Horizontal, 2);
-    bookmark_bar.add_css_class("tab-strip");
-    bookmark_bar.set_visible(false);
-    let bookmark_scroll = ScrolledWindow::builder()
-        .hscrollbar_policy(gtk4::PolicyType::External)
-        .vscrollbar_policy(gtk4::PolicyType::Never)
-        .propagate_natural_height(true)
-        .child(&bookmark_bar)
-        .build();
-    bookmark_bar.bind_property("visible", &bookmark_scroll, "visible").sync_create().build();
-    let header = GtkBox::new(Orientation::Vertical, 0);
-    header.append(&top_bar);
-    header.append(&bookmark_scroll);
-    root.append(&header);
+    root.append(&top_bar);
     root.append(&fullscreen_banner);
     root.append(&content_row);
     root.append(&picker.container);
@@ -495,8 +479,7 @@ pub fn open_window(
         download_listener_id: 0,
         session_coord: Rc::clone(&session_coord),
         window_id,
-        top_bar: header,
-        bookmark_bar,
+        top_bar,
         fullscreen_banner,
         bottom_bar: bottom_bar.clone(),
         password_generation: 0,
@@ -960,9 +943,6 @@ pub fn open_window(
             }
 
             if mode == Mode::Normal {
-                if chord.mods.is_empty() && bookmarks::bar_key(&state, &chord.key) {
-                    return Propagation::Stop;
-                }
                 let sidebar_focused = {
                     let st = state.borrow();
                     st.sidebar.is_visible()
@@ -2957,8 +2937,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 drop(st);
                 persist_session(state);
             }
-            HostEffect::ToggleBookmarkBar => bookmarks::toggle_bar(state),
-            HostEffect::OpenLibrary => bookmarks::open_library(state),
             HostEffect::ToggleDevTools => {
                 enum DevToolsOp {
                     Open(webkit6::WebInspector),
@@ -3128,7 +3106,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                 };
                 if bookmarked {
-                    bookmarks::refresh(state);
+                    refresh_bookmark_sidebars(state);
                 }
             }
             HostEffect::BookmarkAllTabs => {
@@ -3166,7 +3144,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     count
                 };
                 if count > 0 {
-                    bookmarks::refresh(state);
+                    refresh_bookmark_sidebars(state);
                 }
             }
             HostEffect::OpenPicker(source) => open_picker(state, source),
@@ -5601,6 +5579,17 @@ fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
     }
     render_sidebar(state, kind, true);
     sidebar.list_box.grab_focus();
+}
+
+fn refresh_bookmark_sidebars(state: &Rc<RefCell<BrowserState>>) {
+    let coord = Rc::clone(&state.borrow().session_coord);
+    for (_, weak) in coord.windows.borrow().iter() {
+        if let Some(window) = weak.upgrade()
+            && window.borrow().sidebar.active_kind() == Some(SidebarKind::Bookmarks)
+        {
+            render_sidebar(&window, SidebarKind::Bookmarks, false);
+        }
+    }
 }
 
 fn refresh_sidebar_if_open(state: &Rc<RefCell<BrowserState>>) {

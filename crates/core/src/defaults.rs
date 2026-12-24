@@ -90,24 +90,14 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     // Bookmarks, history, and downloads (Normal + Insert)
     bind(both, "<C-d>", Action::BookmarkPage, "Bookmark page");
     bind(both, "<C-S-d>", Action::BookmarkAllTabs, "Bookmark all tabs");
-    bind(
-        both,
-        "<C-b>",
-        Action::ToggleSidebar(SidebarKind::Bookmarks),
-        "Toggle bookmarks sidebar",
-    );
-    bind(
-        both,
-        "<C-S-b>",
-        Action::ToggleBookmarkBar,
-        "Toggle bookmarks bar",
-    );
-    bind(
-        both,
-        "<C-S-o>",
-        Action::OpenLibrary,
-        "Open library",
-    );
+    for key in ["<C-b>", "<C-S-b>", "<C-S-o>"] {
+        bind(
+            both,
+            key,
+            Action::ToggleSidebar(SidebarKind::Bookmarks),
+            "Toggle bookmarks sidebar",
+        );
+    }
     bind(
         both,
         "<C-h>",
@@ -302,7 +292,7 @@ mod tests {
         assert_eq!(resolve(&mut km, Mode::Insert, "P"), KeyMatch::Unmatched);
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-S-b>"),
-            KeyMatch::Matched(Action::ToggleBookmarkBar)
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Bookmarks))
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-h>"),
@@ -314,7 +304,7 @@ mod tests {
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-S-o>"),
-            KeyMatch::Matched(Action::OpenLibrary)
+            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Bookmarks))
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-j>"),

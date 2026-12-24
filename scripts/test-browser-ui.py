@@ -157,11 +157,11 @@ esac
     def rows(table):
         return [r[0] for r in conn.execute(f"SELECT url FROM {table}")]
 
-    def keys(sequence):
+    def keys(sequence, modifiers=0):
         for ch in sequence:
             key = {"\t": 65289, "\n": 65293, "\x1b": 65307}.get(ch, ord(ch))
             for event in (7, 8):
-                ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, int(ch.isupper())))
+                ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, modifiers | int(ch.isupper())))
             time.sleep(.015)
 
     wait_for(lambda: url + "/start" in rows("history"), "startup page loaded")
@@ -214,14 +214,14 @@ esac
     keys("\t\n")
     wait_for(lambda: requests.read_text().splitlines()[-1] == f"insert --multiline --force -- {host}/carol",
              "confirmed update only targeted the existing account")
-    keys(":bookmarkbar\n")
-    keys("o")
-    wait_for(lambda: rows("history").count(url + "/book") == 2, "bookmark bar opened its selected page")
-    keys(":bookmarkbar\n")
-    keys(":library\n")
-    time.sleep(.35)
-    keys("h/start\n")
-    wait_for(lambda: rows("history").count(url + "/start") == 2, "library filtered history and opened a page")
+    control = 1 << 2
+    keys("b", control)
+    keys("j\n")
+    wait_for(lambda: rows("history").count(url + "/book") == 2, "Ctrl-B opened the saved bookmark from the sidebar")
+    keys("h", control)
+    keys("/start\nj\n")
+    wait_for(lambda: rows("history").count(url + "/start") == 2, "Ctrl-H filtered history and opened the selected page")
+    keys("h", control)
     keys(f":open {url}/sample.pdf\n")
     wait_for(lambda: url + "/sample.pdf" in rows("history"), "inline PDF completed navigation")
     if list((home / "DOWNLOAD_DIR").iterdir()):

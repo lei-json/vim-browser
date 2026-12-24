@@ -71,7 +71,11 @@ Password management delegates strictly to external CLI tools and never reads `~/
 
 ## History, sessions and downloads
 
-Use Ctrl-H or `:history` for the history sidebar and Ctrl-B or `:bookmarks` for bookmarks. Open the combined inline picker with `:pick` or `b.picker.open("all")`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
+Use Ctrl-B or `:bookmarks` for bookmarks, Ctrl-H or `:history` for history, Ctrl-J or `:downloads` for downloads and `:pw list` for passwords. Ctrl-Shift-B and Ctrl-Shift-O also toggle the bookmarks sidebar.
+
+In the sidebar, use `j` and `k` to move, `/` to filter and Return to finish filtering. Press `l` or Return on a group to expand or collapse it, or on a page to open it. Press `q` to close the sidebar.
+
+Open the combined inline picker with `:pick` or `b.picker.open("all")`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
 
 Press `f` in `Normal` mode to render prefix-free home-row link hints (`Mode::Hint`), or `F` to open the hinted link in a new tab. Use `<BS>` to step back and `<Esc>` to cancel.
 
@@ -100,10 +104,6 @@ Inline PDFs use WebKit's PDF.js viewer when available. Use the browser's zoom ke
 `:pin` or the `toggle_pin` action moves the current tab into the pinned group on the left. Pinned tabs resist closing and stay in their group when reordered. Use `:pin` again to unpin. Only normal tabs persist with session restore.
 
 Session restore saves up to 50 HTTP(S) navigation URLs in each direction and the current page's vertical scroll position. After restart, `H` and `L` can reload these URLs. The browser does not save POST bodies, field values, or WebKit's serialized session. Same-document app state and scroll positions inside nested panels are outside this restore format. `:history clear` also removes saved navigation.
-
-`:bookmarkbar` or Ctrl-Shift-B toggles the latest 100 bookmarks. On the bar, use `h` and `l` to move, `o` or Return to open, Escape for the page and `q` to hide the bar. The Lua action is `toggle_bookmark_bar`.
-
-Use `:library`, Ctrl-Shift-O or `open_library` to open a separate library window. Press `b` for bookmarks, `h` for history, `/` to filter and `j` or `k` to move. Return opens the selected page or toggles a group. Escape leaves search. Press `q` to close the window.
 
 ## Platform limits
 
