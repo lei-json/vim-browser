@@ -513,11 +513,7 @@ pub fn open_window(
                     persist_session(&state);
                 }
                 if session_coord.should_clear_data_on_close() && opts.clear_data_on_exit {
-                    let _ = history.clear_history();
-                    let _ = history.clear_session();
-                    let (opened, sessions) = session_coord.all_session_entries();
-                    clear_unopened_container_dirs(&paths, &opened);
-                    clear_website_data_async(&app, sessions, false);
+                    clear_browsing_data_on_exit(&app, &history, &paths, &session_coord, false);
                 }
                 session_coord.unregister_normal_window(window_id);
             }
@@ -1215,6 +1211,22 @@ fn js_enabled_for_url(
     })
 }
 
+fn clear_browsing_data_on_exit(
+    app: &Application,
+    history: &HistoryStore,
+    paths: &browser_core::XdgPaths,
+    session_coord: &SessionCoordinator,
+    quit_after: bool,
+) {
+    let _ = history.clear_history();
+    let _ = history.clear_session();
+    let _ = history.clear_site_data_records();
+    sync_shield_disabled_file(history, &paths.shield_disabled_file);
+    let (opened, sessions) = session_coord.all_session_entries();
+    clear_unopened_container_dirs(paths, &opened);
+    clear_website_data_async(app, sessions, quit_after);
+}
+
 fn clear_unopened_container_dirs(
     paths: &browser_core::XdgPaths,
     opened: &HashSet<ContainerId>,
@@ -1223,6 +1235,9 @@ fn clear_unopened_container_dirs(
         paths.data_dir.join("containers"),
         paths.cache_dir.join("containers"),
     ] {
+        if !fs::symlink_metadata(&root).is_ok_and(|meta| meta.is_dir()) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&root) else {
             continue;
         };
@@ -2038,11 +2053,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                     app.quit();
                 } else {
-                    let _ = history.clear_history();
-                    let _ = history.clear_session();
-                    let (opened, sessions) = session_coord.all_session_entries();
-                    clear_unopened_container_dirs(&paths, &opened);
-                    clear_website_data_async(&app, sessions, true);
+                    clear_browsing_data_on_exit(&app, &history, &paths, &session_coord, true);
                 }
             }
             HostEffect::Back => {
@@ -3516,9 +3527,18 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                         }
                         return;
                     }
-                    copy_secret_with_auto_clear(clipboard, generated);
+                    let copied = copy_secret_with_auto_clear(clipboard, generated);
                     if let Ok(st) = state_ref.try_borrow() {
-                        if result.as_deref() == Some("filled") {
+                        if !copied {
+                            set_status(
+                                &st,
+                                if result.as_deref() == Some("filled") {
+                                    "Generated password filled (clipboard copy failed)"
+                                } else {
+                                    "Generated password clipboard copy failed"
+                                },
+                            );
+                        } else if result.as_deref() == Some("filled") {
                             set_status(&st, "Generated password filled and copied (clears in 30s)");
                         } else {
                             set_status(&st, "Generated password copied (clears in 30s)");
@@ -3527,9 +3547,11 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                 },
             );
         } else {
-            copy_secret_with_auto_clear(clipboard, generated);
+            let copied = copy_secret_with_auto_clear(clipboard, generated);
             if let Ok(st) = state.try_borrow() {
-                if matches!(tab_info, Some((_, _, false, _))) {
+                if !copied {
+                    set_status(&st, "Generated password clipboard copy failed");
+                } else if matches!(tab_info, Some((_, _, false, _))) {
                     set_status(
                         &st,
                         "Generated password copied (skipped fill on non-HTTPS page)",
@@ -3653,9 +3675,13 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
 
             match mode {
                 PasswordMode::Copy => {
-                    copy_secret_with_auto_clear(win.clipboard(), entry.password);
+                    let copied = copy_secret_with_auto_clear(win.clipboard(), entry.password);
                     if let Ok(st) = state_ref.try_borrow() {
-                        set_status(&st, &format!("Copied password for {host} (clears in 30s)"));
+                        if copied {
+                            set_status(&st, &format!("Copied password for {host} (clears in 30s)"));
+                        } else {
+                            set_status(&st, &format!("Failed to copy password for {host}"));
+                        }
                     }
                 }
                 PasswordMode::User if entry.username.is_empty() => {
@@ -3720,7 +3746,7 @@ fn set_clipboard_text(clipboard: &gtk4::gdk::Clipboard, text: &str) {
     clipboard.set_text(text);
 }
 
-fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) {
+fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) -> bool {
     let secret_bytes = glib::Bytes::from_owned(secret.into_bytes());
     let utf8_provider =
         gtk4::gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &secret_bytes);
@@ -3732,7 +3758,9 @@ fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) 
     let provider =
         gtk4::gdk::ContentProvider::new_union(&[utf8_provider, plain_provider, hint_provider]);
     let weak_provider = provider.downgrade();
-    let _ = clipboard.set_content(Some(&provider));
+    if clipboard.set_content(Some(&provider)).is_err() {
+        return false;
+    }
     glib::timeout_add_local_once(Duration::from_secs(30), move || {
         if clipboard.is_local()
             && let Some(orig) = weak_provider.upgrade()
@@ -3741,6 +3769,7 @@ fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) 
             let _ = clipboard.set_content(None::<&gtk4::gdk::ContentProvider>);
         }
     });
+    true
 }
 
 fn is_typing_key(chord: &browser_core::KeyChord) -> bool {
@@ -4604,7 +4633,11 @@ fn write_new_private_file(dest: &std::path::Path, bytes: &[u8]) -> std::io::Resu
 fn truncate_view_source(bytes: &[u8]) -> String {
     let truncated = bytes.len() > MAX_VIEW_SOURCE_BYTES;
     let slice = if truncated {
-        &bytes[..MAX_VIEW_SOURCE_BYTES]
+        let mut end = MAX_VIEW_SOURCE_BYTES;
+        while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+            end -= 1;
+        }
+        &bytes[..end]
     } else {
         bytes
     };
@@ -4923,6 +4956,12 @@ mod tests {
         let clipped = truncate_view_source(&huge);
         assert!(clipped.ends_with("[Truncated at 2 MiB]\n"));
         assert!(clipped.len() < huge.len());
+        let mut utf8_edge = vec![b'a'; MAX_VIEW_SOURCE_BYTES - 1];
+        utf8_edge.extend_from_slice("é".as_bytes());
+        assert_eq!(utf8_edge.len(), MAX_VIEW_SOURCE_BYTES + 1);
+        let utf8_clipped = truncate_view_source(&utf8_edge);
+        assert!(!utf8_clipped.contains('\u{fffd}'));
+        assert!(utf8_clipped.ends_with("[Truncated at 2 MiB]\n"));
 
         let coord = SessionCoordinator::new();
         coord.open_normal_windows.borrow_mut().insert(1);

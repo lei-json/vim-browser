@@ -416,6 +416,13 @@ impl HistoryStore {
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
+
+    pub fn clear_site_data_records(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM site_permissions", [])?;
+        self.conn.execute("DELETE FROM shield_disabled_hosts", [])?;
+        let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        Ok(())
+    }
 }
 
 fn unix_now() -> i64 {

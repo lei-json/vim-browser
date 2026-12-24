@@ -148,11 +148,11 @@ pub fn upgrade_to_https(url: &str) -> String {
         return url.to_string();
     };
 
-    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    if rest.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return url.to_string();
     }
+    let authority_end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
     let host_port = authority
         .rsplit_once('@')
         .map_or(authority, |(_, hp)| hp);
@@ -166,7 +166,8 @@ pub fn upgrade_to_https(url: &str) -> String {
         } else {
             host_port.to_string()
         };
-        (inner, hp)
+        let ip_part = inner.split_once('%').map_or(inner, |(ip, _)| ip);
+        (ip_part, hp)
     } else if let Some((h, port)) = host_port.rsplit_once(':') {
         let hp = if port == "80" {
             h.to_string()
@@ -351,12 +352,20 @@ fn is_local_ipv4(ip: Ipv4Addr) -> bool {
 }
 
 fn is_local_ipv6(ip: Ipv6Addr) -> bool {
-    let seg0 = ip.segments()[0];
+    let segs = ip.segments();
+    let seg0 = segs[0];
+    let ipv4_compat = segs[..6] == [0; 6] && (segs[6] != 0 || segs[7] > 1);
+    let ipv4_compat_local = ipv4_compat && {
+        let [hi, lo] = [segs[6], segs[7]];
+        let v4 = Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+        is_local_ipv4(v4)
+    };
     ip.is_loopback()
         || ip.is_unspecified()
         || (seg0 & 0xffc0) == 0xfe80
         || (seg0 & 0xfe00) == 0xfc00
         || ip.to_ipv4_mapped().is_some_and(is_local_ipv4)
+        || ipv4_compat_local
 }
 
 fn has_explicit_scheme(input: &str) -> bool {
@@ -540,7 +549,10 @@ mod tests {
             "http://127.1/",
             "http://0177.0.0.1/",
             "http://[fe80::1]/a",
+            "http://[fe80::1%25eth0]/a",
+            "http://[::127.0.0.1]/a",
             "http://[fd00::1]/a",
+            "http://example.com/\x01bad",
         ] {
             assert_eq!(upgrade_to_https(local), local, "should skip {local}");
         }

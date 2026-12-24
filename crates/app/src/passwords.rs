@@ -424,6 +424,7 @@ fn stderr_indicates_unsupported_flag(stderr_bytes: &[u8]) -> bool {
         || lower.contains("unrecognized option")
         || lower.contains("unknown flag")
         || lower.contains("unknown option")
+        || lower.contains("wasn't expected")
 }
 
 fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, CommandFailure> {
@@ -464,6 +465,8 @@ fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, Com
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(CommandFailure {
                     message: format!("{tool_name} timed out"),
                     unsupported_flag: false,
@@ -472,6 +475,8 @@ fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, Com
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
                 return Err(CommandFailure {
                     message: format!("{tool_name} wait failed: {err}"),
                     unsupported_flag: false,
@@ -546,6 +551,9 @@ mod tests {
     fn cli_errors_do_not_leak_raw_stderr_and_flag_detection_is_narrow() {
         assert!(stderr_indicates_unsupported_flag(b"error: unexpected argument '--full'"));
         assert!(stderr_indicates_unsupported_flag(b"unrecognized option '--full'"));
+        assert!(stderr_indicates_unsupported_flag(
+            b"error: found argument '--full' which wasn't expected"
+        ));
         assert!(!stderr_indicates_unsupported_flag(b"unknown entry for host"));
         let err = match run_command_bounded(
             Command::new("sh").args(["-c", "echo super-secret-leak >&2; exit 1"]),

@@ -10,7 +10,7 @@ use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use browser_core::{
     HistoryStore, STARTER_FILTERS_JSON, XdgPaths, current_euid, is_trusted_unix_dir_mode,
-    is_trusted_unix_mode, set_unix_mode_nofollow,
+    is_trusted_unix_mode, parse_ipv4_liberal, set_unix_mode_nofollow,
 };
 use gtk4::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager, WebContext};
@@ -377,8 +377,12 @@ fn is_safe_threat_host(raw: &str) -> bool {
     if SKIP_HOSTS.contains(&raw) || raw.ends_with(".localhost") || raw.ends_with(".local") {
         return false;
     }
-    if let Ok(ip) = raw.parse::<std::net::Ipv4Addr>() {
-        return !ip.is_loopback() && !ip.is_private() && !ip.is_unspecified() && !ip.is_link_local();
+    if let Some(ip) = parse_ipv4_liberal(raw) {
+        return !ip.is_loopback()
+            && !ip.is_private()
+            && !ip.is_unspecified()
+            && !ip.is_link_local()
+            && !ip.is_broadcast();
     }
     if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
         if let Some(v4) = ip.to_ipv4_mapped() {
@@ -478,7 +482,10 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
     let mut exceptions: Vec<(String, Vec<String>)> = Vec::new();
     let mut exc_badfilters: HashSet<(String, Vec<String>)> = HashSet::new();
     for path in &files {
-        let Ok(content) = fs::read_to_string(path) else {
+        let Some(raw_bytes) = read_regular_file_capped(path, FILTER_MAX_BYTES) else {
+            continue;
+        };
+        let Ok(content) = std::str::from_utf8(&raw_bytes) else {
             continue;
         };
         for raw in content.lines() {
@@ -1430,12 +1437,12 @@ fn stamp_for_files(files: &[PathBuf]) -> String {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("unknown");
-        let (len, mtime_str) = match fs::metadata(path) {
-            Ok(meta) => {
+        let (len, mtime_str) = match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {
                 let mtime = metadata_mtime_stamp(&meta).unwrap_or_else(|| "0:0".to_string());
                 (meta.len(), mtime)
             }
-            Err(_) => (0, "0:0".to_string()),
+            _ => (0, "0:0".to_string()),
         };
         stamp.push_str(name);
         stamp.push('\t');
@@ -1500,6 +1507,12 @@ fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty())
+        && let Ok(dir) = fs::File::open(parent)
+    {
+        let _ = dir.sync_all();
     }
     Ok(())
 }
@@ -1738,6 +1751,8 @@ mod tests {
             "10.0.0.1",
             "0.0.0.0",
             "169.254.1.1",
+            "127.0.0.0x1",
+            "2130706433",
             "::1",
             "",
         ] {

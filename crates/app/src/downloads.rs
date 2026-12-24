@@ -4,7 +4,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use browser_core::unique_download_path;
+use browser_core::{set_unix_mode_nofollow, unique_download_path};
 use webkit6::NetworkSession;
 
 type StatusListener = Rc<dyn Fn(bool, &str)>;
@@ -95,6 +95,7 @@ impl DownloadTracker {
                 let tracker = Rc::clone(&tracker);
                 download.connect_decide_destination(move |dl, suggested| {
                     let _ = fs::create_dir_all(&tracker.downloads_dir);
+                    let _ = set_unix_mode_nofollow(&tracker.downloads_dir, 0o700);
                     let dest = unique_download_path(&tracker.downloads_dir, suggested);
                     let abs_dest = if dest.is_absolute() {
                         dest
