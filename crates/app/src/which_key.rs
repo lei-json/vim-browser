@@ -167,16 +167,17 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
     }
 
     let mut alt_digits: Vec<u8> = Vec::new();
-    let mut alt_digit_indices: Vec<usize> = Vec::new();
-    for (idx, b) in bindings.iter().enumerate() {
+    for b in bindings {
         if let Some(d) = is_alt_tab_digit(b) {
             alt_digits.push(d);
-            alt_digit_indices.push(idx);
         }
     }
-    let collapse_alt_digits = alt_digits.len() >= 3;
-    let min_digit = alt_digits.iter().copied().min().unwrap_or(1);
-    let max_digit = alt_digits.iter().copied().max().unwrap_or(8);
+    alt_digits.sort_unstable();
+    alt_digits.dedup();
+    let collapse_alt_digits = alt_digits.len() >= 3
+        && alt_digits.windows(2).all(|w| w[1] == w[0] + 1);
+    let min_digit = alt_digits.first().copied().unwrap_or(1);
+    let max_digit = alt_digits.last().copied().unwrap_or(8);
 
     struct Group {
         keys: Vec<String>,
@@ -187,8 +188,8 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
     let mut index_by_action: HashMap<String, usize> = HashMap::new();
     let mut inserted_alt_range = false;
 
-    for (idx, b) in bindings.iter().enumerate() {
-        if collapse_alt_digits && alt_digit_indices.contains(&idx) {
+    for b in bindings {
+        if collapse_alt_digits && is_alt_tab_digit(b).is_some() {
             if !inserted_alt_range {
                 inserted_alt_range = true;
                 groups.push(Group {
@@ -318,5 +319,15 @@ mod tests {
         assert!(collapsed.iter().any(|b| b.keys == "g$ / A-9"));
         assert!(collapsed.iter().any(|b| b.keys == "gt / C-Tab / C-PageDown"));
         assert!(!collapsed.iter().any(|b| b.keys == "A-3"));
+
+        // Non-contiguous Alt digits must not collapse into a misleading range.
+        let sparse = vec![
+            BindingInfo { mode: Mode::Normal, lhs: "<A-1>".into(), action: "goto_tab(1)".into(), desc: Some("Switch to tab 1".into()) },
+            BindingInfo { mode: Mode::Normal, lhs: "<A-2>".into(), action: "goto_tab(2)".into(), desc: Some("Switch to tab 2".into()) },
+            BindingInfo { mode: Mode::Normal, lhs: "<A-8>".into(), action: "goto_tab(8)".into(), desc: Some("Switch to tab 8".into()) },
+        ];
+        let sparse_collapsed = collapse_bindings(&sparse, true);
+        assert!(!sparse_collapsed.iter().any(|b| b.keys == "A-1..8"));
+        assert_eq!(sparse_collapsed.len(), 3);
     }
 }

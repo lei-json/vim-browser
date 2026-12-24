@@ -3,14 +3,10 @@ use crate::key::{Key, KeyChord, KeySeq, Modifiers};
 use crate::mode::{Mode, ModeMask};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct BindingId(pub u64);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CallbackId(pub u64);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
-    pub id: BindingId,
     pub mode: Mode,
     pub seq: KeySeq,
     pub action: Action,
@@ -38,7 +34,6 @@ pub enum KeyMatch {
 pub struct Keymap {
     bindings: [Vec<Binding>; 6],
     pending: Vec<KeyChord>,
-    next_id: u64,
 }
 
 impl Default for Keymap {
@@ -52,7 +47,6 @@ impl Keymap {
         Self {
             bindings: std::array::from_fn(|_| Vec::new()),
             pending: Vec::new(),
-            next_id: 1,
         }
     }
 
@@ -62,8 +56,8 @@ impl Keymap {
         seq: KeySeq,
         action: Action,
         desc: Option<String>,
-    ) -> Vec<BindingId> {
-        self.set_with_origin(modes, seq, action, desc, false)
+    ) {
+        self.set_with_origin(modes, seq, action, desc, false);
     }
 
     pub(crate) fn set_default(
@@ -72,8 +66,8 @@ impl Keymap {
         seq: KeySeq,
         action: Action,
         desc: Option<String>,
-    ) -> Vec<BindingId> {
-        self.set_with_origin(modes, seq, action, desc, true)
+    ) {
+        self.set_with_origin(modes, seq, action, desc, true);
     }
 
     fn set_with_origin(
@@ -83,27 +77,24 @@ impl Keymap {
         action: Action,
         desc: Option<String>,
         is_default: bool,
-    ) -> Vec<BindingId> {
+    ) {
         if seq.is_empty() {
-            return Vec::new();
+            return;
         }
-        let mut ids = Vec::new();
         for mode in modes.iter() {
             let bucket = &mut self.bindings[mode.index()];
+            if is_default && bucket.iter().any(|b| !b.is_default && b.seq == seq) {
+                continue;
+            }
             bucket.retain(|b| b.seq != seq);
-            let id = BindingId(self.next_id);
-            self.next_id += 1;
             bucket.push(Binding {
-                id,
                 mode,
                 seq: seq.clone(),
                 action: action.clone(),
                 desc: desc.clone(),
                 is_default,
             });
-            ids.push(id);
         }
-        ids
     }
 
     pub fn del(&mut self, modes: ModeMask, seq: &KeySeq) -> usize {
@@ -113,6 +104,9 @@ impl Keymap {
             let before = bucket.len();
             bucket.retain(|b| &b.seq != seq);
             removed += before - bucket.len();
+        }
+        if removed > 0 {
+            self.pending.clear();
         }
         removed
     }
@@ -124,6 +118,9 @@ impl Keymap {
             let before = bucket.len();
             bucket.retain(|b| !(b.is_default && &b.seq == seq));
             removed += before - bucket.len();
+        }
+        if removed > 0 {
+            self.pending.clear();
         }
         removed
     }

@@ -17,6 +17,9 @@ const THREAT_CACHE_DATA_FILENAME: &str = "threat-engine.dat";
 const THREAT_CACHE_STAMP_FILENAME: &str = "threat-engine.stamp";
 const RESOURCES_FILENAME: &str = "resources.json";
 const MAX_ENGINE_CACHE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SMALL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_FILTER_FILE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_RESOURCES_BYTES: u64 = 16 * 1024 * 1024;
 /// Byte length of `adblock-0.13.11`'s DAT header prefix (4 magic + 1 version + 3 pad + 8 seahash + 16 crate version).
 const ADBLOCK_HEADER_PREFIX_LEN: usize = 32;
 /// Pinned SHA-256 of `brave/adblock-resources` commit `f86113be156df2728634820d8b53fbda6d7da84f`.
@@ -39,64 +42,27 @@ pub struct AdblockConfig {
 }
 
 pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
-    if raw.trim_start().starts_with('{') {
-        let val: serde_json::Value = serde_json::from_str(raw).ok()?;
-        let obj = val.as_object()?;
-        let enabled = obj.get("enabled")?.as_bool()?;
-        let filters_dir = obj.get("filters_dir")?.as_str()?;
-        let shield_disabled_file = obj.get("shield_disabled_file")?.as_str()?;
-        if filters_dir.is_empty() || shield_disabled_file.is_empty() {
-            return None;
-        }
-        let cache_dir = match obj.get("cache_dir") {
-            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
-            Some(serde_json::Value::Null) | None => None,
-            _ => return None,
-        };
-        let strip_cross_origin_referer = obj
-            .get("strip_referer")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let config_file = match obj.get("config_file") {
-            Some(serde_json::Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
-            Some(serde_json::Value::Null) | None => None,
-            _ => return None,
-        };
-        return Some(AdblockConfig {
-            enabled,
-            filters_dir: PathBuf::from(filters_dir),
-            shield_disabled_file: PathBuf::from(shield_disabled_file),
-            cache_dir,
-            strip_cross_origin_referer,
-            config_file,
-        });
-    }
-    let mut parts = raw.split('\t');
-    let enabled_raw = parts.next()?;
-    let filters_dir = parts.next()?;
-    let shield_disabled_file = parts.next()?;
-    let cache_dir = parts.next();
-    let strip_referer_raw = parts.next();
-    if parts.next().is_some() {
-        return None;
-    }
-    let enabled = match enabled_raw {
-        "1" => true,
-        "0" => false,
-        _ => return None,
-    };
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let obj = val.as_object()?;
+    let enabled = obj.get("enabled")?.as_bool()?;
+    let filters_dir = obj.get("filters_dir")?.as_str()?;
+    let shield_disabled_file = obj.get("shield_disabled_file")?.as_str()?;
     if filters_dir.is_empty() || shield_disabled_file.is_empty() {
         return None;
     }
-    let cache_dir = match cache_dir {
-        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
-        Some(_) => return None,
-        None => None,
+    let cache_dir = match obj.get("cache_dir") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+        Some(serde_json::Value::Null) | None => None,
+        _ => return None,
     };
-    let strip_cross_origin_referer = match strip_referer_raw {
-        None | Some("1") => true,
-        Some("0") => false,
-        Some(_) => return None,
+    let strip_cross_origin_referer = obj
+        .get("strip_referer")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let config_file = match obj.get("config_file") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => Some(PathBuf::from(s)),
+        Some(serde_json::Value::Null) | None => None,
+        _ => return None,
     };
     Some(AdblockConfig {
         enabled,
@@ -104,7 +70,7 @@ pub fn parse_user_data(raw: &str) -> Option<AdblockConfig> {
         shield_disabled_file: PathBuf::from(shield_disabled_file),
         cache_dir,
         strip_cross_origin_referer,
-        config_file: None,
+        config_file,
     })
 }
 
@@ -130,12 +96,28 @@ pub struct AdblockEngine {
 
 impl AdblockEngine {
     pub fn load(config: AdblockConfig) -> Self {
-        let (mut engine, rule_file_count, loaded_from_cache) = if config.enabled {
+        let mut enabled = config.enabled;
+        let mut strip_cross_origin_referer = config.strip_cross_origin_referer;
+        let mut config_mtime = None;
+        if let Some(ref path) = config.config_file
+            && let Some(mtime) = file_mtime(path)
+        {
+            config_mtime = Some(mtime);
+            if let Some((strip, next_enabled)) = read_runtime_config(path) {
+                if let Some(s) = strip {
+                    strip_cross_origin_referer = s;
+                }
+                if let Some(e) = next_enabled {
+                    enabled = e;
+                }
+            }
+        }
+        let (mut engine, rule_file_count, loaded_from_cache) = if enabled {
             load_engine_from_cache_or_dir(&config.filters_dir, config.cache_dir.as_deref())
         } else {
             (Engine::default(), 0, false)
         };
-        let resource_count = if config.enabled {
+        let resource_count = if enabled {
             load_and_attach_resources(&mut engine, &config.filters_dir)
         } else {
             0
@@ -145,16 +127,14 @@ impl AdblockEngine {
         let cache_stamp_mtime = config
             .cache_dir
             .as_deref()
-            .and_then(|dir| fs::metadata(dir.join(CACHE_STAMP_FILENAME)).ok())
-            .and_then(|meta| meta.modified().ok());
+            .and_then(|dir| file_mtime(&dir.join(CACHE_STAMP_FILENAME)));
         let threat_stamp_mtime = config
             .cache_dir
             .as_deref()
-            .and_then(|dir| fs::metadata(dir.join(THREAT_CACHE_STAMP_FILENAME)).ok())
-            .and_then(|meta| meta.modified().ok());
+            .and_then(|dir| file_mtime(&dir.join(THREAT_CACHE_STAMP_FILENAME)));
         let mut instance = Self {
-            enabled: config.enabled,
-            strip_cross_origin_referer: config.strip_cross_origin_referer,
+            enabled,
+            strip_cross_origin_referer,
             engine,
             threat_engine,
             filters_dir: config.filters_dir,
@@ -163,7 +143,7 @@ impl AdblockEngine {
             threat_stamp_mtime,
             shield_disabled_file: config.shield_disabled_file,
             config_file: config.config_file,
-            config_mtime: None,
+            config_mtime,
             disabled_mtime: None,
             disabled_hosts: HashSet::new(),
             last_disabled_check: None,
@@ -171,7 +151,6 @@ impl AdblockEngine {
             resource_count,
             loaded_from_cache,
         };
-        instance.refresh_runtime_config();
         instance.refresh_disabled_hosts();
         instance
     }
@@ -184,44 +163,40 @@ impl AdblockEngine {
         self.resource_count
     }
 
+    fn reload_ad_engine(&mut self, cache_dir: Option<&Path>) {
+        let (mut engine, rule_file_count, loaded_from_cache) =
+            load_engine_from_cache_or_dir(&self.filters_dir, cache_dir);
+        self.resource_count = load_and_attach_resources(&mut engine, &self.filters_dir);
+        self.engine = engine;
+        self.rule_file_count = rule_file_count;
+        self.loaded_from_cache = loaded_from_cache;
+        self.cache_stamp_mtime = cache_dir.and_then(|dir| file_mtime(&dir.join(CACHE_STAMP_FILENAME)));
+    }
+
     pub fn refresh_runtime_config(&mut self) {
         let Some(path) = self.config_file.clone() else {
             return;
         };
-        let mtime = fs::metadata(&path)
-            .ok()
-            .and_then(|meta| meta.modified().ok());
+        let mtime = file_mtime(&path);
         if mtime.is_none() || mtime == self.config_mtime {
             return;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
+        // Record mtime even if JSON is invalid so malformed files do not trigger
+        // re-reads and re-parses on every request.
+        self.config_mtime = mtime;
+        let Some((strip, next_enabled)) = read_runtime_config(&path) else {
             return;
         };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
-            return;
-        };
-        let Some(obj) = val.as_object() else {
-            return;
-        };
-        if let Some(strip) = obj.get("strip_referer").and_then(|v| v.as_bool()) {
+        if let Some(strip) = strip {
             self.strip_cross_origin_referer = strip;
         }
-        if let Some(next_enabled) = obj.get("enabled").and_then(|v| v.as_bool())
+        if let Some(next_enabled) = next_enabled
             && next_enabled != self.enabled
         {
             self.enabled = next_enabled;
             if next_enabled {
-                let (mut engine, rule_file_count, loaded_from_cache) =
-                    load_engine_from_cache_or_dir(&self.filters_dir, self.cache_dir.as_deref());
-                self.resource_count = load_and_attach_resources(&mut engine, &self.filters_dir);
-                self.engine = engine;
-                self.rule_file_count = rule_file_count;
-                self.loaded_from_cache = loaded_from_cache;
-                self.cache_stamp_mtime = self
-                    .cache_dir
-                    .as_deref()
-                    .and_then(|dir| fs::metadata(dir.join(CACHE_STAMP_FILENAME)).ok())
-                    .and_then(|meta| meta.modified().ok());
+                let cache_dir = self.cache_dir.clone();
+                self.reload_ad_engine(cache_dir.as_deref());
             } else {
                 self.engine = Engine::default();
                 self.rule_file_count = 0;
@@ -229,7 +204,6 @@ impl AdblockEngine {
                 self.loaded_from_cache = false;
             }
         }
-        self.config_mtime = mtime;
     }
 
     /// Reloads the serialized adblock/threat engines if `:shield update` wrote a
@@ -239,22 +213,12 @@ impl AdblockEngine {
             return;
         };
         if self.enabled {
-            let mtime = fs::metadata(cache_dir.join(CACHE_STAMP_FILENAME))
-                .ok()
-                .and_then(|meta| meta.modified().ok());
+            let mtime = file_mtime(&cache_dir.join(CACHE_STAMP_FILENAME));
             if mtime.is_some() && mtime != self.cache_stamp_mtime {
-                let (mut engine, rule_file_count, loaded_from_cache) =
-                    load_engine_from_cache_or_dir(&self.filters_dir, Some(&cache_dir));
-                self.resource_count = load_and_attach_resources(&mut engine, &self.filters_dir);
-                self.engine = engine;
-                self.rule_file_count = rule_file_count;
-                self.loaded_from_cache = loaded_from_cache;
-                self.cache_stamp_mtime = mtime;
+                self.reload_ad_engine(Some(&cache_dir));
             }
         }
-        let threat_mtime = fs::metadata(cache_dir.join(THREAT_CACHE_STAMP_FILENAME))
-            .ok()
-            .and_then(|meta| meta.modified().ok());
+        let threat_mtime = file_mtime(&cache_dir.join(THREAT_CACHE_STAMP_FILENAME));
         if threat_mtime.is_some() && threat_mtime != self.threat_stamp_mtime {
             self.threat_engine =
                 load_threat_engine_from_cache_or_dir(&self.filters_dir, Some(&cache_dir));
@@ -283,7 +247,7 @@ impl AdblockEngine {
         if mtime.is_some() && mtime == self.disabled_mtime {
             return;
         }
-        let Ok(content) = fs::read_to_string(&self.shield_disabled_file) else {
+        let Some(content) = read_regular_string_capped(&self.shield_disabled_file, MAX_SMALL_FILE_BYTES) else {
             return;
         };
         self.disabled_hosts = content
@@ -430,6 +394,12 @@ impl AdblockEngine {
                     Err(_) => return true,
                 }
             }
+            if also_check_document
+                && canon_source.is_none()
+                && resource_type.eq_ignore_ascii_case("document")
+            {
+                continue;
+            }
             let src = canon_source.as_deref().unwrap_or(candidate.as_str());
             match Request::new(candidate, src, resource_type, method) {
                 Ok(req) => {
@@ -471,7 +441,8 @@ fn load_engine_from_cache_or_dir(
     }
 
     if let Some(dir) = cache_dir
-        && let Some(engine) = try_load_cached_engine(dir, &stamp)
+        && let Some(engine) =
+            try_load_cached_named_engine(dir, CACHE_DATA_FILENAME, CACHE_STAMP_FILENAME, &stamp)
     {
         return (engine, files.len(), true);
     }
@@ -480,9 +451,48 @@ fn load_engine_from_cache_or_dir(
     (engine, loaded, false)
 }
 
+fn file_mtime(path: &Path) -> Option<SystemTime> {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .and_then(|meta| meta.modified().ok())
+}
+
+fn read_regular_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    let link_meta = fs::symlink_metadata(path).ok()?;
+    if !link_meta.file_type().is_file() {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(bytes)
+}
+
+fn read_regular_string_capped(path: &Path, max_bytes: u64) -> Option<String> {
+    String::from_utf8(read_regular_capped(path, max_bytes)?).ok()
+}
+
+fn read_runtime_config(path: &Path) -> Option<(Option<bool>, Option<bool>)> {
+    let content = read_regular_string_capped(path, MAX_SMALL_FILE_BYTES)?;
+    let val: serde_json::Value = serde_json::from_str(&content).ok()?;
+    let obj = val.as_object()?;
+    Some((
+        obj.get("strip_referer").and_then(|v| v.as_bool()),
+        obj.get("enabled").and_then(|v| v.as_bool()),
+    ))
+}
+
 fn load_and_attach_resources(engine: &mut Engine, filters_dir: &Path) -> usize {
     let path = filters_dir.join(RESOURCES_FILENAME);
-    let Ok(bytes) = fs::read(&path) else {
+    let Some(bytes) = read_regular_capped(&path, MAX_RESOURCES_BYTES) else {
         return 0;
     };
     let actual_hash = sha256_hex(&bytes);
@@ -593,15 +603,6 @@ fn load_threat_engine_from_cache_or_dir(filters_dir: &Path, cache_dir: Option<&P
     engine
 }
 
-fn try_load_cached_engine(cache_dir: &Path, expected_stamp: &str) -> Option<Engine> {
-    try_load_cached_named_engine(
-        cache_dir,
-        CACHE_DATA_FILENAME,
-        CACHE_STAMP_FILENAME,
-        expected_stamp,
-    )
-}
-
 fn try_load_cached_named_engine(
     cache_dir: &Path,
     data_name: &str,
@@ -610,20 +611,12 @@ fn try_load_cached_named_engine(
 ) -> Option<Engine> {
     let stamp_path = cache_dir.join(stamp_name);
     let data_path = cache_dir.join(data_name);
-    let saved_stamp = fs::read_to_string(stamp_path).ok()?;
+    let saved_stamp = read_regular_string_capped(&stamp_path, MAX_SMALL_FILE_BYTES)?;
     if saved_stamp != expected_stamp {
         return None;
     }
-    let file = File::open(data_path).ok()?;
-    if file.metadata().ok()?.len() > MAX_ENGINE_CACHE_BYTES {
-        eprintln!("[adblock-ext] refusing oversized cache file {data_name}");
-        return None;
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_ENGINE_CACHE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    if bytes.len() as u64 > MAX_ENGINE_CACHE_BYTES || bytes.len() <= ADBLOCK_HEADER_PREFIX_LEN {
+    let mut bytes = read_regular_capped(&data_path, MAX_ENGINE_CACHE_BYTES)?;
+    if bytes.len() <= ADBLOCK_HEADER_PREFIX_LEN {
         return None;
     }
     // Force `adblock-0.13.11` to take the verified FlatBuffer path instead of
@@ -713,13 +706,13 @@ fn load_engine_from_files(files: &[PathBuf]) -> (Engine, usize) {
     let mut filter_set = FilterSet::new(false);
     let mut loaded = 0usize;
     for path in files {
-        match fs::read_to_string(path) {
-            Ok(content) => {
+        match read_regular_string_capped(path, MAX_FILTER_FILE_BYTES) {
+            Some(content) => {
                 filter_set.add_filter_list(content, ParseOptions::default());
                 loaded += 1;
             }
-            Err(err) => {
-                eprintln!("[adblock-ext] failed to read {}: {err}", path.display());
+            None => {
+                eprintln!("[adblock-ext] skipping unreadable or oversized {}", path.display());
             }
         }
     }
@@ -1144,7 +1137,10 @@ mod tests {
 
     #[test]
     fn parses_valid_and_rejects_invalid_user_data() {
-        let enabled = parse_user_data("1\t/etc/filters\t/var/shield_disabled.txt").unwrap();
+        let enabled = parse_user_data(
+            r#"{"enabled":true,"filters_dir":"/etc/filters","shield_disabled_file":"/var/shield_disabled.txt"}"#,
+        )
+        .unwrap();
         assert!(enabled.enabled);
         assert!(enabled.strip_cross_origin_referer);
         assert_eq!(enabled.filters_dir, PathBuf::from("/etc/filters"));
@@ -1154,31 +1150,20 @@ mod tests {
         );
         assert_eq!(enabled.cache_dir, None);
 
-        let with_cache =
-            parse_user_data("1\t/etc/filters\t/var/shield_disabled.txt\t/var/cache/adblock")
-                .unwrap();
-        assert_eq!(
-            with_cache.cache_dir,
-            Some(PathBuf::from("/var/cache/adblock"))
-        );
-        assert!(with_cache.strip_cross_origin_referer);
-
-        let no_ref =
-            parse_user_data("1\t/etc/filters\t/var/shield_disabled.txt\t/var/cache/adblock\t0")
-                .unwrap();
-        assert!(!no_ref.strip_cross_origin_referer);
-
-        let disabled = parse_user_data("0\t/a\t/b").unwrap();
-        assert!(!disabled.enabled);
+        let with_opts = parse_user_data(
+            r#"{"enabled":false,"filters_dir":"/a","shield_disabled_file":"/b","cache_dir":"/var/cache/adblock","strip_referer":false,"config_file":"/etc/cfg.json"}"#,
+        )
+        .unwrap();
+        assert!(!with_opts.enabled);
+        assert!(!with_opts.strip_cross_origin_referer);
+        assert_eq!(with_opts.cache_dir, Some(PathBuf::from("/var/cache/adblock")));
+        assert_eq!(with_opts.config_file, Some(PathBuf::from("/etc/cfg.json")));
 
         assert!(parse_user_data("").is_none());
-        assert!(parse_user_data("1\t/a").is_none());
-        assert!(parse_user_data("1\t/a\t/b\t").is_none());
-        assert!(parse_user_data("1\t/a\t/b\t/c\t2").is_none());
-        assert!(parse_user_data("1\t/a\t/b\t/c\t1\textra").is_none());
-        assert!(parse_user_data("2\t/a\t/b").is_none());
-        assert!(parse_user_data("1\t\t/b").is_none());
-        assert!(parse_user_data("1\t/a\t").is_none());
+        assert!(parse_user_data("1\t/a\t/b").is_none());
+        assert!(parse_user_data(r#"{"enabled":true,"filters_dir":"","shield_disabled_file":"/b"}"#).is_none());
+        assert!(parse_user_data(r#"{"enabled":true,"filters_dir":"/a","shield_disabled_file":"/b","cache_dir":""}"#).is_none());
+        assert!(parse_user_data(r#"{"enabled":"yes","filters_dir":"/a","shield_disabled_file":"/b"}"#).is_none());
     }
 
     #[test]

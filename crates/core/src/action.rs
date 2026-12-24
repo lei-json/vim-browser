@@ -72,7 +72,6 @@ pub enum Action {
     HardReload,
     Stop,
     GoHome,
-    OpenUrl(String),
     OpenPrompt(String),
     YankUrl,
     PasteOpen { new_tab: bool },
@@ -142,7 +141,6 @@ impl Action {
             Action::HardReload => "hard_reload".to_string(),
             Action::Stop => "stop".to_string(),
             Action::GoHome => "go_home".to_string(),
-            Action::OpenUrl(url) => format!("open_url({url})"),
             Action::OpenPrompt(prefill) => {
                 if prefill.is_empty() {
                     "open_prompt".to_string()
@@ -234,7 +232,6 @@ impl Action {
             Action::HardReload => HostEffect::HardReload,
             Action::Stop => HostEffect::Stop,
             Action::GoHome => HostEffect::GoHome,
-            Action::OpenUrl(url) => HostEffect::OpenUrl(url.clone()),
             Action::OpenPrompt(prefill) => HostEffect::OpenPrompt(prefill.clone()),
             Action::YankUrl => HostEffect::YankUrl,
             Action::PasteOpen { new_tab } => HostEffect::PasteOpen { new_tab: *new_tab },

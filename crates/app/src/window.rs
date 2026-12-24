@@ -25,7 +25,7 @@ use webkit6::{
     GeolocationPermissionRequest, LoadEvent, NavigationPolicyDecision, NavigationType,
     NetworkSession, NotificationPermissionRequest, PermissionRequest,
     PointerLockPermissionRequest, PolicyDecisionType, PrintOperation, UserContentManager,
-    UserMediaPermissionRequest, WebView, WebsiteDataAccessPermissionRequest, XRPermissionRequest,
+    UserMediaPermissionRequest, WebView,
 };
 
 use crate::blocking::{FilterManager, sync_adblock_config_file, sync_shield_disabled_file};
@@ -36,7 +36,9 @@ use crate::link_find;
 use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
-use crate::sidebar::{PasswordSidebarMeta, Sidebar, SidebarData, SidebarEntry};
+use crate::sidebar::{
+    PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT, Sidebar, SidebarData, SidebarEntry,
+};
 use crate::theme;
 use crate::which_key::WhichKey;
 
@@ -194,6 +196,7 @@ struct BrowserState {
     last_blocked_permission: Option<(String, PermissionKind)>,
     private_permissions: HashSet<(String, String)>,
     redirect_rewrites: HashMap<u64, (String, Instant)>,
+    popup_tabs: HashSet<u64>,
     global_popups: u32,
     inspector_open: HashMap<u64, bool>,
     chrome_fullscreen: bool,
@@ -248,7 +251,6 @@ pub fn open_window(
     top_bar.append(&tab_scroll);
 
     let stack = Stack::new();
-    stack.add_css_class("nvim-stack");
     stack.set_vexpand(true);
     stack.set_hexpand(true);
 
@@ -290,7 +292,6 @@ pub fn open_window(
     command_entry.set_editable(false);
     command_bar.append(&command_prefix);
     command_bar.append(&command_entry);
-    command_bar.set_visible(true);
 
     let find_bar = GtkBox::new(Orientation::Horizontal, 0);
     find_bar.add_css_class("find-bar");
@@ -411,6 +412,7 @@ pub fn open_window(
         last_blocked_permission: None,
         private_permissions: HashSet::new(),
         redirect_rewrites: HashMap::new(),
+        popup_tabs: HashSet::new(),
         global_popups: 0,
         inspector_open: HashMap::new(),
         chrome_fullscreen: false,
@@ -577,13 +579,7 @@ pub fn open_window(
                 if let Some(wv) = wv.as_ref()
                     && has_query
                 {
-                    wv.evaluate_javascript(
-                        link_find::FOLLOW_LINK_FIND_JS,
-                        None,
-                        Some(ISOLATED_JS_WORLD),
-                        None::<&gio::Cancellable>,
-                        |_| {},
-                    );
+                    eval_isolated_js(wv, &link_find::follow_link_find_js(), |_| {});
                 }
             } else if let Some(fc) = fc
                 && has_query
@@ -768,52 +764,20 @@ pub fn open_window(
                         let (had_query, sidebar, wv) = {
                             let mut st = state.borrow_mut();
                             let had_query = !st.sidebar.search_entry.text().is_empty();
-                            if had_query {
-                                st.sidebar.search_entry.set_text("");
-                            }
                             set_mode(&mut st, Mode::Normal);
                             let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
                             (had_query, Rc::clone(&st.sidebar), wv)
                         };
                         if had_query {
+                            // Emit `changed` only after releasing `state` borrow.
+                            sidebar.search_entry.set_text("");
                             sidebar.list_box.grab_focus();
                         } else if let Some(wv) = wv {
                             wv.grab_focus();
                         }
                         return Propagation::Stop;
                     }
-                    let (fc, was_links_only, wv) = {
-                        let mut st = state.borrow_mut();
-                        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
-                        let (fc, was_links_only) = if st.find_entry.has_focus() {
-                            let was_links = st.find_links_only;
-                            reset_link_find_state(&mut st);
-                            let fc = if was_links {
-                                None
-                            } else {
-                                wv.as_ref().and_then(WebViewExt::find_controller)
-                            };
-                            (fc, was_links)
-                        } else {
-                            (None, false)
-                        };
-                        if st.command_entry.has_focus() {
-                            st.command_entry.set_text("");
-                        }
-                        st.find_bar.set_visible(false);
-                        set_mode(&mut st, Mode::Normal);
-                        (fc, was_links_only, wv)
-                    };
-                    if was_links_only {
-                        if let Some(wv) = wv.as_ref() {
-                            clear_link_find_on_webview(wv);
-                        }
-                    } else if let Some(fc) = fc {
-                        fc.search_finish();
-                    }
-                    if let Some(wv) = wv {
-                        wv.grab_focus();
-                    }
+                    close_find_bar(&state, true);
                     return Propagation::Stop;
                 }
                 let typing_allowed = mode == Mode::Insert
@@ -940,11 +904,9 @@ pub fn open_window(
                 };
                 if let Some((win, wv)) = exit_html5_fs {
                     if let Some(wv) = wv {
-                        wv.evaluate_javascript(
+                        eval_isolated_js(
+                            &wv,
                             "(function(){var fn=document.exitFullscreen||document.webkitExitFullscreen;if(fn&&(document.fullscreenElement||document.webkitFullscreenElement)){try{fn.call(document);}catch(_){}}})();",
-                            None,
-                            Some(ISOLATED_JS_WORLD),
-                            None::<&gio::Cancellable>,
                             |_| {},
                         );
                     }
@@ -1168,15 +1130,21 @@ fn clear_website_data_async(app: &Application, sessions: Vec<NetworkSession>, qu
 fn js_enabled_for_url(
     opts: &browser_core::Options,
     history: &HistoryStore,
+    private_permissions: &HashSet<(String, String)>,
+    is_private: bool,
     url: &str,
 ) -> bool {
     if opts.js_enabled {
         return true;
     }
     origin_from_url(url).is_some_and(|origin| {
-        history
-            .is_permission_allowed(&origin, "javascript")
-            .unwrap_or(false)
+        if is_private {
+            private_permissions.contains(&(origin, "javascript".to_string()))
+        } else {
+            history
+                .is_permission_allowed(&origin, "javascript")
+                .unwrap_or(false)
+        }
     })
 }
 
@@ -1241,7 +1209,6 @@ fn add_tab(
         is_new_session,
         shield_enabled,
         target_url,
-        new_index,
     ) = {
         let mut st = state.borrow_mut();
         let tab_id = st.next_tab_id;
@@ -1264,7 +1231,13 @@ fn add_tab(
         } else {
             candidate_target
         };
-        let js_enabled = js_enabled_for_url(&opts, &st.history, &target_url);
+        let js_enabled = js_enabled_for_url(
+            &opts,
+            &st.history,
+            &st.private_permissions,
+            tab_private,
+            &target_url,
+        );
         configure_webview_settings(&web_view, &opts, js_enabled);
         let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
         let filters = Rc::clone(&st.filters);
@@ -1305,7 +1278,6 @@ fn add_tab(
             is_new_session,
             shield_enabled,
             target_url,
-            idx,
         )
     };
 
@@ -1317,7 +1289,6 @@ fn add_tab(
     web_view.load_uri(&target_url);
     let stack = state.borrow().stack.clone();
     stack.set_visible_child_name(&format!("tab-{tab_id}"));
-    let _ = new_index;
     focus_active_webview(state);
     refresh_sidebar_if_open(state);
     persist_session(state);
@@ -1329,12 +1300,24 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         web_view.connect_uri_notify(move |wv| {
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let shield_target = {
-                let mut st = state.borrow_mut();
+                let Ok(mut st) = state.try_borrow_mut() else {
+                    return;
+                };
                 let opts = st.runtime.options();
-                if !opts.js_enabled
-                    && let Some(settings) = WebViewExt::settings(wv)
-                {
-                    let js_allowed = js_enabled_for_url(&opts, &st.history, &uri);
+                if let Some(settings) = WebViewExt::settings(wv) {
+                    let is_private = st.window_private
+                        || st
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .is_some_and(|t| t.private);
+                    let js_allowed = js_enabled_for_url(
+                        &opts,
+                        &st.history,
+                        &st.private_permissions,
+                        is_private,
+                        &uri,
+                    );
                     settings.set_enable_javascript(js_allowed);
                 }
                 let enabled = shield_enabled_for_url(&st.runtime, &st.history, &uri);
@@ -1373,7 +1356,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 .filter(|t| !t.is_empty())
                 .unwrap_or_else(|| "New Tab".to_string());
             let st_ref = Rc::clone(&state);
-            let mut st = state.borrow_mut();
+            let Ok(mut st) = state.try_borrow_mut() else {
+                return;
+            };
             let active = is_active_tab(&st, tab_id);
             let mut tab_url = String::new();
             if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
@@ -1393,7 +1378,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             if event == LoadEvent::Started {
                 let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
                 let (should_cancel_hints, shield_target) = {
-                    let mut st = state.borrow_mut();
+                    let Ok(mut st) = state.try_borrow_mut() else {
+                        return;
+                    };
                     let active = is_active_tab(&st, tab_id);
                     let cancel_hints = (st.mode == Mode::Hint || st.hints_dirty) && active;
                     if active && st.find_links_only {
@@ -1431,7 +1418,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
             let (rt, history, private) = {
-                let mut st = state.borrow_mut();
+                let Ok(mut st) = state.try_borrow_mut() else {
+                    return;
+                };
                 let mut is_priv = st.window_private;
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.url = uri.clone();
@@ -1486,10 +1475,6 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 }
                 return None;
             }
-            popup_count.set(count + 1);
-            if let Ok(mut st) = state.try_borrow_mut() {
-                st.global_popups = st.global_popups.saturating_add(1);
-            }
             let ucm = UserContentManager::new();
             let new_wv = WebView::builder()
                 .related_view(parent_wv)
@@ -1501,6 +1486,10 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let Ok(mut st) = state.try_borrow_mut() else {
                     return None;
                 };
+                if st.global_popups >= MAX_POPUPS_GLOBAL {
+                    set_status(&st, "Blocked excessive popup");
+                    return None;
+                }
                 let (container, private) = st
                     .tabs
                     .iter()
@@ -1509,6 +1498,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     .unwrap_or_else(|| (st.active_container.clone(), st.window_private));
                 let new_tab_id = st.next_tab_id;
                 st.next_tab_id += 1;
+                popup_count.set(count + 1);
+                st.global_popups = st.global_popups.saturating_add(1);
+                st.popup_tabs.insert(new_tab_id);
                 let opts = st.runtime.options();
                 let shield_enabled =
                     shield_enabled_for_url(&st.runtime, &st.history, &initial_uri);
@@ -1527,15 +1519,20 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 });
                 st.active_index = st.tabs.len() - 1;
                 rebuild_tab_strip(&state, &st);
-                set_status_buffer(&st, "New Tab", &initial_uri);
-                if !st.window_private {
-                    st.container_label.set_text(container.as_str());
-                }
-                sync_runtime_tab(&st);
-                let js_enabled = js_enabled_for_url(&opts, &st.history, &initial_uri);
+                sync_active_tab_ui(&st);
+                set_mode(&mut st, Mode::Normal);
+                let js_enabled = js_enabled_for_url(
+                    &opts,
+                    &st.history,
+                    &st.private_permissions,
+                    private,
+                    &initial_uri,
+                );
                 (new_tab_id, opts, filters, shield_enabled, js_enabled, stack)
             };
 
+            cancel_hints_if_active(&state);
+            clear_link_find_if_active(&state);
             let (new_tab_id, opts, filters, shield_enabled, js_enabled, stack) = registered;
             configure_webview_settings(&new_wv, &opts, js_enabled);
             filters.apply_to_ucm(&ucm, shield_enabled);
@@ -1662,20 +1659,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 }
                 Err(_) => (String::new(), None, None, true),
             };
-            if should_block_navigation(&previous_url, &uri_str) {
-                decision.ignore();
-                if let Ok(st) = state.try_borrow() {
-                    set_status(
-                        &st,
-                        &format!(
-                            "Blocked navigation to unsafe scheme: {}",
-                            sanitize_display_text(&uri_str)
-                        ),
-                    );
-                }
-                return true;
-            }
             let Some(rt) = rt else {
+                if should_block_navigation(&previous_url, &uri_str) {
+                    decision.ignore();
+                    return true;
+                }
                 return false;
             };
             let opts = rt.options();
@@ -1686,6 +1674,19 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let is_post = req
                 .http_method()
                 .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+            let loop_detected = if sanitized != uri_str
+                && let Ok(st) = state.try_borrow()
+            {
+                let now = Instant::now();
+                st.redirect_rewrites
+                    .get(&tab_id)
+                    .is_some_and(|(prev_incoming, at)| {
+                        prev_incoming == &uri_str
+                            && now.duration_since(*at) < Duration::from_secs(5)
+                    })
+            } else {
+                false
+            };
             let outcome = decide_policy_outcome(
                 &previous_url,
                 &uri_str,
@@ -1695,7 +1696,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 nav_type,
                 is_post,
                 opts.https_only,
-                false,
+                loop_detected,
             );
             match outcome {
                 PolicyDecisionOutcome::Allow => false,
@@ -1735,29 +1736,10 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     true
                 }
                 PolicyDecisionOutcome::Rewrite(target) => {
-                    // Guard against http -> https -> http redirect/upgrade loops.
-                    let loop_detected = if let Ok(mut st) = state.try_borrow_mut() {
-                        let now = Instant::now();
-                        let is_loop = st
-                            .redirect_rewrites
-                            .get(&tab_id)
-                            .is_some_and(|(prev_sanitized, at)| {
-                                prev_sanitized == &uri_str
-                                    && now.duration_since(*at) < Duration::from_secs(5)
-                            });
-                        if !is_loop {
-                            st.redirect_rewrites.insert(tab_id, (target.clone(), now));
-                        }
-                        is_loop
-                    } else {
-                        false
-                    };
-                    if loop_detected {
-                        decision.ignore();
-                        if let Ok(st) = state.try_borrow() {
-                            set_status(&st, "Blocked HTTPS downgrade redirect loop");
-                        }
-                        return true;
+                    // Record incoming URL so an http -> https -> http bounce triggers BlockDowngradeLoop.
+                    if let Ok(mut st) = state.try_borrow_mut() {
+                        st.redirect_rewrites
+                            .insert(tab_id, (uri_str.clone(), Instant::now()));
                     }
                     decision.ignore();
                     wv.load_uri(&target);
@@ -1817,66 +1799,17 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::NextTab => {
-                cancel_hints_if_active(state);
-                clear_link_find_if_active(state);
-                {
-                    let mut st = state.borrow_mut();
-                    if !st.tabs.is_empty() {
-                        st.active_index = (st.active_index + 1) % st.tabs.len();
-                        rebuild_tab_strip(state, &st);
-                        sync_active_tab_ui(&st);
-                    }
-                }
-                focus_active_webview(state);
-                refresh_sidebar_if_open(state);
-                persist_session(state);
+                switch_to_tab_with(state, |active, len| (active + 1) % len);
             }
             HostEffect::PrevTab => {
-                cancel_hints_if_active(state);
-                clear_link_find_if_active(state);
-                {
-                    let mut st = state.borrow_mut();
-                    if !st.tabs.is_empty() {
-                        let len = st.tabs.len();
-                        st.active_index = (st.active_index + len - 1) % len;
-                        rebuild_tab_strip(state, &st);
-                        sync_active_tab_ui(&st);
-                    }
-                }
-                focus_active_webview(state);
-                refresh_sidebar_if_open(state);
-                persist_session(state);
+                switch_to_tab_with(state, |active, len| (active + len - 1) % len);
             }
             HostEffect::GotoTab(n) => {
-                cancel_hints_if_active(state);
-                clear_link_find_if_active(state);
-                {
-                    let mut st = state.borrow_mut();
-                    let idx = usize::from(n.saturating_sub(1));
-                    if idx < st.tabs.len() {
-                        st.active_index = idx;
-                        rebuild_tab_strip(state, &st);
-                        sync_active_tab_ui(&st);
-                    }
-                }
-                focus_active_webview(state);
-                refresh_sidebar_if_open(state);
-                persist_session(state);
+                let target = usize::from(n.saturating_sub(1));
+                switch_to_tab_index(state, target);
             }
             HostEffect::GotoLastTab => {
-                cancel_hints_if_active(state);
-                clear_link_find_if_active(state);
-                {
-                    let mut st = state.borrow_mut();
-                    if !st.tabs.is_empty() {
-                        st.active_index = st.tabs.len() - 1;
-                        rebuild_tab_strip(state, &st);
-                        sync_active_tab_ui(&st);
-                    }
-                }
-                focus_active_webview(state);
-                refresh_sidebar_if_open(state);
-                persist_session(state);
+                switch_to_tab_with(state, |_, len| len - 1);
             }
             HostEffect::MoveTabLeft => {
                 {
@@ -1902,61 +1835,8 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
                 persist_session(state);
             }
-            HostEffect::NewWindow => {
-                let (app, rt, hist, filters, downloads, session_coord, cid) = {
-                    let st = state.borrow();
-                    (
-                        st.app.clone(),
-                        Rc::clone(&st.runtime),
-                        Rc::clone(&st.history),
-                        Rc::clone(&st.filters),
-                        Rc::clone(&st.downloads),
-                        Rc::clone(&st.session_coord),
-                        st.active_container.clone(),
-                    )
-                };
-                let window_id = session_coord.alloc_window_id();
-                open_window(
-                    &app,
-                    rt,
-                    hist,
-                    filters,
-                    downloads,
-                    session_coord,
-                    window_id,
-                    cid,
-                    false,
-                    None,
-                    None,
-                );
-            }
-            HostEffect::NewPrivateWindow => {
-                let (app, rt, hist, filters, downloads, session_coord, cid) = {
-                    let st = state.borrow();
-                    (
-                        st.app.clone(),
-                        Rc::clone(&st.runtime),
-                        Rc::clone(&st.history),
-                        Rc::clone(&st.filters),
-                        Rc::clone(&st.downloads),
-                        Rc::clone(&st.session_coord),
-                        st.active_container.clone(),
-                    )
-                };
-                open_window(
-                    &app,
-                    rt,
-                    hist,
-                    filters,
-                    downloads,
-                    session_coord,
-                    0,
-                    cid,
-                    true,
-                    None,
-                    None,
-                );
-            }
+            HostEffect::NewWindow => spawn_browser_window(state, false),
+            HostEffect::NewPrivateWindow => spawn_browser_window(state, true),
             HostEffect::CloseWindow => {
                 let win = state.borrow().window.clone();
                 win.close();
@@ -2004,54 +1884,18 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::GoHome => {
-                let (home, cur_url, wv) = {
+                let home = {
                     let st = state.borrow();
-                    let opts = st.runtime.options();
-                    let target = sanitize_navigation_url(
-                        &opts.home_url,
-                        opts.strip_tracking,
-                        opts.https_only,
-                    );
-                    let tab = st.tabs.get(st.active_index);
-                    (
-                        target,
-                        tab.map(|t| t.url.clone()).unwrap_or_default(),
-                        tab.map(|t| t.web_view.clone()),
-                    )
+                    sanitize_for_runtime(&st.runtime, &st.runtime.options().home_url)
                 };
-                if should_block_navigation(&cur_url, &home) {
-                    set_status(
-                        &state.borrow(),
-                        &format!(
-                            "Blocked navigation to unsafe scheme: {}",
-                            sanitize_display_text(&home)
-                        ),
-                    );
-                } else if let Some(wv) = wv {
-                    wv.load_uri(&home);
-                }
+                navigate_active_tab_checked(state, &home, false);
             }
             HostEffect::OpenUrl(url) => {
-                let (target, cur_url, wv) = {
+                let target = {
                     let st = state.borrow();
-                    let tab = st.tabs.get(st.active_index);
-                    (
-                        sanitize_for_runtime(&st.runtime, &url),
-                        tab.map(|t| t.url.clone()).unwrap_or_default(),
-                        tab.map(|t| t.web_view.clone()),
-                    )
+                    sanitize_for_runtime(&st.runtime, &url)
                 };
-                if should_block_navigation(&cur_url, &target) {
-                    set_status(
-                        &state.borrow(),
-                        &format!(
-                            "Blocked navigation to unsafe scheme: {}",
-                            sanitize_display_text(&target)
-                        ),
-                    );
-                } else if let Some(wv) = wv {
-                    wv.load_uri(&target);
-                }
+                navigate_active_tab_checked(state, &target, false);
             }
             HostEffect::YankUrl => {
                 let (win, url) = {
@@ -2133,63 +1977,31 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 });
             }
             HostEffect::OpenPrompt(prefill) => {
-                let (picker, entry) = {
-                    let mut st = state.borrow_mut();
-                    set_mode(&mut st, Mode::Command);
-                    st.find_bar.set_visible(false);
-                    st.command_bar.set_visible(true);
-                    let text = if prefill.is_empty() {
-                        "open ".to_string()
-                    } else {
-                        format!("open {prefill}")
-                    };
-                    st.command_entry.set_text(&text);
-                    (Rc::clone(&st.picker), st.command_entry.clone())
+                let text = if prefill.is_empty() {
+                    "open ".to_string()
+                } else {
+                    format!("open {prefill}")
                 };
-                picker.close();
-                entry.grab_focus();
-                entry.set_position(-1);
+                open_command_bar(state, &text, None);
             }
             HostEffect::FocusAddressBar => {
-                let (picker, entry, select_url) = {
-                    let mut st = state.borrow_mut();
-                    let current_url = st
-                        .tabs
+                let current_url = {
+                    let st = state.borrow();
+                    st.tabs
                         .get(st.active_index)
                         .map(|t| t.url.clone())
-                        .unwrap_or_default();
-                    set_mode(&mut st, Mode::Command);
-                    st.find_bar.set_visible(false);
-                    st.command_bar.set_visible(true);
-                    let select_url = !current_url.is_empty() && current_url != "about:blank";
-                    let prefill = if select_url {
-                        format!("open {current_url}")
-                    } else {
-                        "open ".to_string()
-                    };
-                    st.command_entry.set_text(&prefill);
-                    (Rc::clone(&st.picker), st.command_entry.clone(), select_url)
+                        .unwrap_or_default()
                 };
-                picker.close();
-                entry.grab_focus();
-                if select_url {
-                    entry.select_region(5, -1);
+                let select_url = !current_url.is_empty() && current_url != "about:blank";
+                let prefill = if select_url {
+                    format!("open {current_url}")
                 } else {
-                    entry.set_position(-1);
-                }
+                    "open ".to_string()
+                };
+                open_command_bar(state, &prefill, select_url.then_some(5));
             }
             HostEffect::FocusSearch => {
-                let (picker, entry) = {
-                    let mut st = state.borrow_mut();
-                    set_mode(&mut st, Mode::Command);
-                    st.find_bar.set_visible(false);
-                    st.command_bar.set_visible(true);
-                    st.command_entry.set_text("open ");
-                    (Rc::clone(&st.picker), st.command_entry.clone())
-                };
-                picker.close();
-                entry.grab_focus();
-                entry.set_position(-1);
+                open_command_bar(state, "open ", None);
             }
             HostEffect::ToggleFullscreen => {
                 let win = state.borrow().window.clone();
@@ -2289,12 +2101,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     continue;
                 }
                 let state_ref = Rc::clone(state);
-                wv.evaluate_javascript(
-                    reader::TOGGLE_READER_JS,
-                    None,
-                    Some(ISOLATED_JS_WORLD),
-                    None::<&gio::Cancellable>,
-                    move |res| {
+                eval_isolated_js(&wv, reader::TOGGLE_READER_JS, move |res| {
                         if let Ok(st) = state_ref.try_borrow() {
                             match res.ok().map(|v| v.to_str().to_string()).as_deref() {
                                 Some("on") => set_status(&st, "Reader mode on"),
@@ -2314,10 +2121,16 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         if tab.private || st.window_private {
                             set_status(&st, "Skipped bookmarking private tab");
                             false
+                        } else if tab.url.trim().is_empty() {
+                            set_status(&st, "Nothing to bookmark");
+                            false
                         } else {
                             match st.history.add_bookmark(&tab.url, &tab.title) {
                                 Ok(()) => {
-                                    set_status(&st, &format!("Bookmarked {}", tab.url));
+                                    set_status(
+                                        &st,
+                                        &format!("Bookmarked {}", sanitize_display_text(&tab.url)),
+                                    );
                                     true
                                 }
                                 Err(e) => {
@@ -2339,18 +2152,26 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let st = state.borrow();
                     let mut count = 0usize;
                     let mut skipped_private = 0usize;
+                    let mut failed = 0usize;
                     for tab in &st.tabs {
                         if tab.private || st.window_private {
                             skipped_private += 1;
                             continue;
                         }
-                        if !tab.url.is_empty()
-                            && st.history.add_bookmark(&tab.url, &tab.title).is_ok()
-                        {
-                            count += 1;
+                        if tab.url.trim().is_empty() {
+                            continue;
+                        }
+                        match st.history.add_bookmark(&tab.url, &tab.title) {
+                            Ok(()) => count += 1,
+                            Err(_) => failed += 1,
                         }
                     }
-                    if skipped_private > 0 {
+                    if failed > 0 {
+                        set_status(
+                            &st,
+                            &format!("Bookmarked {count} tabs ({failed} failed, {skipped_private} private skipped)"),
+                        );
+                    } else if skipped_private > 0 {
                         set_status(
                             &st,
                             &format!("Bookmarked {count} tabs (skipped {skipped_private} private)"),
@@ -2421,30 +2242,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::FindNext => step_find(state, 1),
             HostEffect::FindPrev => step_find(state, -1),
             HostEffect::FindClose => {
-                let (fc, was_links_only, wv) = {
-                    let mut st = state.borrow_mut();
-                    let wv = st.tabs.get(st.active_index).map(|tab| tab.web_view.clone());
-                    let was_links = st.find_links_only;
-                    reset_link_find_state(&mut st);
-                    let fc = if was_links {
-                        None
-                    } else {
-                        wv.as_ref().and_then(WebViewExt::find_controller)
-                    };
-                    st.find_bar.set_visible(false);
-                    set_mode(&mut st, Mode::Normal);
-                    (fc, was_links, wv)
-                };
-                if was_links_only {
-                    if let Some(wv) = wv.as_ref() {
-                        clear_link_find_on_webview(wv);
-                    }
-                } else if let Some(fc) = fc {
-                    fc.search_finish();
-                }
-                if let Some(wv) = wv {
-                    wv.grab_focus();
-                }
+                close_find_bar(state, false);
             }
             HostEffect::ZoomIn => adjust_zoom(state, ZOOM_STEP),
             HostEffect::ZoomOut => adjust_zoom(state, -ZOOM_STEP),
@@ -2459,7 +2257,10 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 }
             }
             HostEffect::ScrollLine(delta) => {
-                run_js(state, &reader::scroll_by_js(&format!("{}", delta * 64)));
+                run_js(
+                    state,
+                    &reader::scroll_by_js(&format!("{}", delta.saturating_mul(64))),
+                );
             }
             HostEffect::ScrollPage(delta) => {
                 run_js(
@@ -2480,17 +2281,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 set_mode(&mut st, mode);
             }
             HostEffect::EnterCommand(prefill) => {
-                let (picker, entry) = {
-                    let mut st = state.borrow_mut();
-                    set_mode(&mut st, Mode::Command);
-                    st.find_bar.set_visible(false);
-                    st.command_bar.set_visible(true);
-                    st.command_entry.set_text(&prefill);
-                    (Rc::clone(&st.picker), st.command_entry.clone())
-                };
-                picker.close();
-                entry.grab_focus();
-                entry.set_position(-1);
+                open_command_bar(state, &prefill, None);
             }
             HostEffect::ReloadConfig => {
                 let (rt, prev_block, prev_strip) = {
@@ -2598,6 +2389,10 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
             st.closed_tabs.push((removed.url, removed.container));
         }
         st.inspector_open.remove(&removed.id);
+        st.redirect_rewrites.remove(&removed.id);
+        if st.popup_tabs.remove(&removed.id) {
+            st.global_popups = st.global_popups.saturating_sub(1);
+        }
         let stack = st.stack.clone();
         let close_window = if st.tabs.is_empty() {
             Some(st.window.clone())
@@ -2650,19 +2445,7 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
         btn.set_tooltip_text(Some(&tip));
         let state_ref = Rc::clone(state);
         btn.connect_clicked(move |_| {
-            cancel_hints_if_active(&state_ref);
-            clear_link_find_if_active(&state_ref);
-            {
-                let mut st = state_ref.borrow_mut();
-                if idx < st.tabs.len() {
-                    st.active_index = idx;
-                    rebuild_tab_strip(&state_ref, &st);
-                    sync_active_tab_ui(&st);
-                }
-            }
-            focus_active_webview(&state_ref);
-            refresh_sidebar_if_open(&state_ref);
-            persist_session(&state_ref);
+            switch_to_tab_index(&state_ref, idx);
         });
         st.tab_strip.append(&btn);
     }
@@ -2797,7 +2580,6 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
                 title: tab.title.clone(),
                 url: tab.url.clone(),
                 tab_id: Some(tab.id),
-                container: Some(tab.container.clone()),
             })
             .collect();
         (Rc::clone(&st.picker), Rc::clone(&st.history), tab_items)
@@ -2809,7 +2591,6 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
             title: b.title,
             url: b.url,
             tab_id: None,
-            container: None,
         }));
     }
     if let Ok(entries) = history.deduped_history(PICKER_HISTORY_LIMIT) {
@@ -2818,7 +2599,6 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
             title: h.title,
             url: h.url,
             tab_id: None,
-            container: None,
         }));
     }
 
@@ -2841,22 +2621,13 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
 
     match target {
         Some(PickerTarget::OpenTab(tab_id)) => {
-            clear_link_find_if_active(state);
-            let switched = {
-                let mut st = state.borrow_mut();
-                if let Some(idx) = st.tabs.iter().position(|t| t.id == tab_id) {
-                    st.active_index = idx;
-                    rebuild_tab_strip(state, &st);
-                    sync_active_tab_ui(&st);
-                    true
-                } else {
-                    false
-                }
-            };
-            if switched {
-                focus_active_webview(state);
-                refresh_sidebar_if_open(state);
-                persist_session(state);
+            let idx = state
+                .borrow()
+                .tabs
+                .iter()
+                .position(|t| t.id == tab_id);
+            if let Some(idx) = idx {
+                switch_to_tab_index(state, idx);
             }
         }
         Some(PickerTarget::Url(url)) => {
@@ -2917,12 +2688,7 @@ fn dispatch_hint_filter(state: &Rc<RefCell<BrowserState>>) {
     let sent_prefix = prefix.clone();
     let script = hints::filter_hints_js(&prefix);
     let state_ref = Rc::clone(state);
-    wv.evaluate_javascript(
-        &script,
-        None,
-        Some(ISOLATED_JS_WORLD),
-        None::<&gio::Cancellable>,
-        move |res| {
+    eval_isolated_js(&wv, &script, move |res| {
             let outcome = res
                 .map(|val| val.to_str().to_string())
                 .map_err(|err| err.to_string());
@@ -3002,12 +2768,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
     let script = hints::show_hints_js(mode, &hls);
     let state_ref = Rc::clone(state);
     let wv_cb = wv.clone();
-    wv.evaluate_javascript(
-        &script,
-        None,
-        Some(ISOLATED_JS_WORLD),
-        None::<&gio::Cancellable>,
-        move |res| {
+    eval_isolated_js(&wv, &script, move |res| {
             let (need_clear, flush_pending) = {
                 let Ok(mut st) = state_ref.try_borrow_mut() else {
                     return;
@@ -3028,10 +2789,14 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
                                 .find(|t| t.id == tab_id)
                                 .map(|t| t.url.as_str())
                                 .unwrap_or("");
-                            eprintln!("[hints] show JS error on {url}: {msg}");
+                            eprintln!(
+                                "[hints] show JS error on {}: {}",
+                                sanitize_display_text(url),
+                                sanitize_display_text(msg)
+                            );
                             reset_hint_state(&mut st);
                             set_mode(&mut st, Mode::Normal);
-                            set_status(&st, &format!("Hint failed: {msg}"));
+                            set_status(&st, &format!("Hint failed: {}", sanitize_display_text(msg)));
                             (true, false)
                         } else {
                             let empty_msg = hint_empty_message(st.hint_mode);
@@ -3048,10 +2813,14 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
                             .filter(|u| !u.is_empty())
                             .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
                             .unwrap_or_default();
-                        eprintln!("[hints] show evaluate_javascript failed on {url}: {err}");
+                        let safe_err = sanitize_display_text(&err.to_string());
+                        eprintln!(
+                            "[hints] show evaluate_javascript failed on {}: {safe_err}",
+                            sanitize_display_text(&url)
+                        );
                         reset_hint_state(&mut st);
                         set_mode(&mut st, Mode::Normal);
-                        set_status(&st, &format!("Hint failed: {err}"));
+                        set_status(&st, &format!("Hint failed: {safe_err}"));
                         (true, false)
                     }
                 }
@@ -3194,13 +2963,7 @@ fn handle_hint_filter_result(
 }
 
 fn clear_hints_on_webview(wv: &WebView) {
-    wv.evaluate_javascript(
-        hints::CLEAR_HINTS_JS,
-        None,
-        Some(ISOLATED_JS_WORLD),
-        None::<&gio::Cancellable>,
-        |_| {},
-    );
+    eval_isolated_js(wv, hints::CLEAR_HINTS_JS, |_| {});
 }
 
 fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> {
@@ -3366,13 +3129,7 @@ fn clear_link_find_if_active(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn clear_link_find_on_webview(wv: &WebView) {
-    wv.evaluate_javascript(
-        link_find::CLEAR_LINK_FIND_JS,
-        None,
-        Some(ISOLATED_JS_WORLD),
-        None::<&gio::Cancellable>,
-        |_| {},
-    );
+    eval_isolated_js(wv, link_find::CLEAR_LINK_FIND_JS, |_| {});
 }
 
 fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_page: bool) {
@@ -3422,12 +3179,7 @@ fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_p
         let hls = state.borrow().runtime.highlights();
         let script = link_find::find_links_js(&query, &hls);
         let state_ref = Rc::clone(state);
-        wv.evaluate_javascript(
-            &script,
-            None,
-            Some(ISOLATED_JS_WORLD),
-            None::<&gio::Cancellable>,
-            move |res| {
+        eval_isolated_js(&wv, &script, move |res| {
             let Ok(st) = state_ref.try_borrow() else {
                 return;
             };
@@ -3468,13 +3220,7 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
     if links_only {
         let hls = state.borrow().runtime.highlights();
         let script = link_find::step_link_find_js(delta, &hls);
-        wv.evaluate_javascript(
-            &script,
-            None,
-            Some(ISOLATED_JS_WORLD),
-            None::<&gio::Cancellable>,
-            |_| {},
-        );
+        eval_isolated_js(&wv, &script, |_| {});
     } else if let Some(fc) = fc {
         if delta >= 0 {
             fc.search_next();
@@ -3519,12 +3265,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         let script = passwords::fill_generated_password_js(&generated);
         if let Some((wv, true, true)) = tab_info {
             let state_ref = Rc::clone(state);
-            wv.evaluate_javascript(
-                &script,
-                None,
-                Some(ISOLATED_JS_WORLD),
-                None::<&gio::Cancellable>,
-                move |res| {
+            eval_isolated_js(&wv, &script, move |res| {
                     let result = res.ok().map(|v| v.to_str().to_string());
                     if result.as_deref() == Some("cross_origin_form") {
                         if let Ok(st) = state_ref.try_borrow() {
@@ -3564,8 +3305,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
     let (runtime, tab_id, url) = {
         let st = state.borrow();
         let Some(tab) = st.tabs.get(st.active_index) else {
-            drop(st);
-            set_status(&state.borrow(), "No active tab");
+            set_status(&st, "No active tab");
             return;
         };
         (Rc::clone(&st.runtime), tab.id, tab.url.clone())
@@ -3693,12 +3433,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                     let script = passwords::autofill_js(&entry, mode);
                     let cb_state = Rc::clone(&state_ref);
                     let cb_host = host.clone();
-                    wv.evaluate_javascript(
-                        &script,
-                        None,
-                        Some(ISOLATED_JS_WORLD),
-                        None::<&gio::Cancellable>,
-                        move |res| {
+                    eval_isolated_js(&wv, &script, move |res| {
                             if let Ok(st) = cb_state.try_borrow() {
                                 match res.ok().map(|v| v.to_str().to_string()).as_deref() {
                                     Some("filled") if mode == PasswordMode::User => {
@@ -3862,15 +3597,170 @@ fn adjust_zoom(state: &Rc<RefCell<BrowserState>>, delta: f64) {
     }
 }
 
+fn eval_isolated_js<F>(wv: &WebView, script: &str, callback: F)
+where
+    F: FnOnce(Result<webkit6::javascriptcore::Value, webkit6::glib::Error>) + 'static,
+{
+    wv.evaluate_javascript(
+        script,
+        None,
+        Some(ISOLATED_JS_WORLD),
+        None::<&gio::Cancellable>,
+        callback,
+    );
+}
+
 fn run_js(state: &Rc<RefCell<BrowserState>>, script: &str) {
     if let Some(wv) = active_webview(state) {
-        wv.evaluate_javascript(
-            script,
-            None,
-            Some(ISOLATED_JS_WORLD),
-            None::<&gio::Cancellable>,
-            |_| {},
+        eval_isolated_js(&wv, script, |_| {});
+    }
+}
+
+fn switch_to_tab_index(state: &Rc<RefCell<BrowserState>>, idx: usize) {
+    switch_to_tab_with(state, |_, _| idx);
+}
+
+fn switch_to_tab_with(
+    state: &Rc<RefCell<BrowserState>>,
+    target_idx: impl FnOnce(usize, usize) -> usize,
+) {
+    cancel_hints_if_active(state);
+    clear_link_find_if_active(state);
+    let switched = {
+        let mut st = state.borrow_mut();
+        if st.tabs.is_empty() {
+            false
+        } else {
+            let idx = target_idx(st.active_index, st.tabs.len());
+            if idx < st.tabs.len() {
+                st.active_index = idx;
+                rebuild_tab_strip(state, &st);
+                sync_active_tab_ui(&st);
+                true
+            } else {
+                false
+            }
+        }
+    };
+    if switched {
+        focus_active_webview(state);
+        refresh_sidebar_if_open(state);
+        persist_session(state);
+    }
+}
+
+fn spawn_browser_window(state: &Rc<RefCell<BrowserState>>, private: bool) {
+    let (app, rt, hist, filters, downloads, session_coord, cid) = {
+        let st = state.borrow();
+        (
+            st.app.clone(),
+            Rc::clone(&st.runtime),
+            Rc::clone(&st.history),
+            Rc::clone(&st.filters),
+            Rc::clone(&st.downloads),
+            Rc::clone(&st.session_coord),
+            st.active_container.clone(),
+        )
+    };
+    let window_id = if private {
+        0
+    } else {
+        session_coord.alloc_window_id()
+    };
+    open_window(
+        &app,
+        rt,
+        hist,
+        filters,
+        downloads,
+        session_coord,
+        window_id,
+        cid,
+        private,
+        None,
+        None,
+    );
+}
+
+fn open_command_bar(state: &Rc<RefCell<BrowserState>>, prefill: &str, select_from: Option<i32>) {
+    let (picker, entry) = {
+        let mut st = state.borrow_mut();
+        set_mode(&mut st, Mode::Command);
+        st.find_bar.set_visible(false);
+        st.command_bar.set_visible(true);
+        st.command_entry.set_text(prefill);
+        (Rc::clone(&st.picker), st.command_entry.clone())
+    };
+    picker.close();
+    entry.grab_focus();
+    if let Some(start) = select_from {
+        entry.select_region(start, -1);
+    } else {
+        entry.set_position(-1);
+    }
+}
+
+fn close_find_bar(state: &Rc<RefCell<BrowserState>>, clear_command_if_focused: bool) {
+    let (fc, was_links_only, wv) = {
+        let mut st = state.borrow_mut();
+        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let (fc, was_links_only) = if !clear_command_if_focused || st.find_entry.has_focus() {
+            let was_links = st.find_links_only;
+            reset_link_find_state(&mut st);
+            let fc = if was_links {
+                None
+            } else {
+                wv.as_ref().and_then(WebViewExt::find_controller)
+            };
+            (fc, was_links)
+        } else {
+            (None, false)
+        };
+        if clear_command_if_focused && st.command_entry.has_focus() {
+            st.command_entry.set_text("");
+        }
+        st.find_bar.set_visible(false);
+        set_mode(&mut st, Mode::Normal);
+        (fc, was_links_only, wv)
+    };
+    if was_links_only {
+        if let Some(wv) = wv.as_ref() {
+            clear_link_find_on_webview(wv);
+        }
+    } else if let Some(fc) = fc {
+        fc.search_finish();
+    }
+    if let Some(wv) = wv {
+        wv.grab_focus();
+    }
+}
+
+fn navigate_active_tab_checked(
+    state: &Rc<RefCell<BrowserState>>,
+    target: &str,
+    focus_wv: bool,
+) {
+    let (cur_url, wv) = {
+        let st = state.borrow();
+        let tab = st.tabs.get(st.active_index);
+        (
+            tab.map(|t| t.url.clone()).unwrap_or_default(),
+            tab.map(|t| t.web_view.clone()),
+        )
+    };
+    if should_block_navigation(&cur_url, target) {
+        set_status(
+            &state.borrow(),
+            &format!(
+                "Blocked navigation to unsafe scheme: {}",
+                sanitize_display_text(target)
+            ),
         );
+    } else if let Some(wv) = wv {
+        wv.load_uri(target);
+        if focus_wv {
+            wv.grab_focus();
+        }
     }
 }
 
@@ -3892,18 +3782,7 @@ fn classify_permission_request(req: &PermissionRequest) -> Option<PermissionKind
     }
 }
 
-fn permission_request_origin(wv: &WebView, req: &PermissionRequest) -> Option<String> {
-    if let Ok(data_req) = req.clone().downcast::<WebsiteDataAccessPermissionRequest>() {
-        return data_req
-            .requesting_domain()
-            .map(|d| d.trim().to_ascii_lowercase())
-            .filter(|d| !d.is_empty());
-    }
-    if let Ok(xr_req) = req.clone().downcast::<XRPermissionRequest>() {
-        return xr_req
-            .security_origin()
-            .and_then(|o| origin_from_url(o.to_str().as_str()));
-    }
+fn permission_request_origin(wv: &WebView, _req: &PermissionRequest) -> Option<String> {
     wv.uri().and_then(|uri| origin_from_url(&uri))
 }
 
@@ -4113,28 +3992,11 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
             }
         }
         SidebarEntry::OpenUrl(url) => {
-            let (sanitized, cur_url, wv) = {
+            let sanitized = {
                 let st = state.borrow();
-                let sanitized = sanitize_for_runtime(&st.runtime, &url);
-                let tab = st.tabs.get(st.active_index);
-                (
-                    sanitized,
-                    tab.map(|t| t.url.clone()).unwrap_or_default(),
-                    tab.map(|t| t.web_view.clone()),
-                )
+                sanitize_for_runtime(&st.runtime, &url)
             };
-            if should_block_navigation(&cur_url, &sanitized) {
-                set_status(
-                    &state.borrow(),
-                    &format!(
-                        "Blocked navigation to unsafe scheme: {}",
-                        sanitize_display_text(&sanitized)
-                    ),
-                );
-            } else if let Some(wv) = wv {
-                wv.load_uri(&sanitized);
-                wv.grab_focus();
-            }
+            navigate_active_tab_checked(state, &sanitized, true);
         }
         SidebarEntry::CopyText(text) => {
             let win = state.borrow().window.clone();
@@ -4256,7 +4118,7 @@ fn load_sidebar_data(
             SidebarData::Bookmarks(history.list_bookmarks().unwrap_or_default())
         }
         SidebarKind::History => {
-            SidebarData::History(history.deduped_history(Sidebar::history_limit()).unwrap_or_default())
+            SidebarData::History(history.deduped_history(SIDEBAR_HISTORY_LIMIT).unwrap_or_default())
         }
         SidebarKind::Passwords => {
             let opts = runtime.options();
@@ -4701,5 +4563,48 @@ mod tests {
                 "Example\nhttps://example.com/".to_string()
             )
         );
+    }
+
+    #[test]
+    fn isolates_private_javascript_permissions_from_regular_db() {
+        let opts = browser_core::Options {
+            js_enabled: false,
+            ..Default::default()
+        };
+        let history = HistoryStore::open_in_memory().unwrap();
+        history
+            .set_permission_allowed("https://regular.example:443", "javascript", true)
+            .unwrap();
+        let mut private_perms = HashSet::new();
+        private_perms.insert(("https://private.example:443".to_string(), "javascript".to_string()));
+
+        assert!(js_enabled_for_url(
+            &opts,
+            &history,
+            &private_perms,
+            false,
+            "https://regular.example/page"
+        ));
+        assert!(!js_enabled_for_url(
+            &opts,
+            &history,
+            &private_perms,
+            true,
+            "https://regular.example/page"
+        ));
+        assert!(js_enabled_for_url(
+            &opts,
+            &history,
+            &private_perms,
+            true,
+            "https://private.example/page"
+        ));
+        assert!(!js_enabled_for_url(
+            &opts,
+            &history,
+            &private_perms,
+            false,
+            "https://private.example/page"
+        ));
     }
 }

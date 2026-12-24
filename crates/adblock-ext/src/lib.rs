@@ -19,36 +19,26 @@ use crate::engine::{
 
 const CROSS_ORIGIN_PERM_GUARD_JS: &str = r#"(function(){
   function denyPromise(){return Promise.reject(new DOMException("Blocked in cross-origin frame","NotAllowedError"));}
-  try{
-    if(navigator.geolocation){
-      Object.defineProperty(navigator.geolocation,"getCurrentPosition",{value:function(_,err){if(typeof err==="function"){err({code:1,message:"Blocked"});}},configurable:false,writable:false});
-      Object.defineProperty(navigator.geolocation,"watchPosition",{value:function(_,err){if(typeof err==="function"){err({code:1,message:"Blocked"});}return 0;},configurable:false,writable:false});
-    }
-  }catch(_){}
-  try{
-    if(navigator.mediaDevices){
-      Object.defineProperty(navigator.mediaDevices,"getUserMedia",{value:denyPromise,configurable:false,writable:false});
-      Object.defineProperty(navigator.mediaDevices,"getDisplayMedia",{value:denyPromise,configurable:false,writable:false});
-      Object.defineProperty(navigator.mediaDevices,"enumerateDevices",{value:function(){return Promise.resolve([]);},configurable:false,writable:false});
-    }
-  }catch(_){}
-  try{
-    if(typeof Notification!=="undefined"){
-      Object.defineProperty(Notification,"requestPermission",{value:function(){return Promise.resolve("denied");},configurable:false,writable:false});
-      Object.defineProperty(Notification,"permission",{get:function(){return "denied";},configurable:false});
-    }
-  }catch(_){}
-  try{
-    if(navigator.clipboard){
-      Object.defineProperty(navigator.clipboard,"read",{value:denyPromise,configurable:false,writable:false});
-      Object.defineProperty(navigator.clipboard,"readText",{value:denyPromise,configurable:false,writable:false});
-    }
-  }catch(_){}
-  try{
-    if(typeof Element!=="undefined"&&Element.prototype){
-      Object.defineProperty(Element.prototype,"requestPointerLock",{value:function(){},configurable:false,writable:false});
-    }
-  }catch(_){}
+  function lock(target,prop,desc){try{if(target){Object.defineProperty(target,prop,desc);}}catch(_){}}
+  var geoErr=function(_,err){if(typeof err==="function"){err({code:1,message:"Blocked"});}};
+  var geoWatch=function(_,err){if(typeof err==="function"){err({code:1,message:"Blocked"});}return 0;};
+  var geoTarget=typeof Geolocation!=="undefined"&&Geolocation.prototype?Geolocation.prototype:navigator.geolocation;
+  lock(geoTarget,"getCurrentPosition",{value:geoErr,configurable:false,writable:false});
+  lock(geoTarget,"watchPosition",{value:geoWatch,configurable:false,writable:false});
+  var mediaTarget=typeof MediaDevices!=="undefined"&&MediaDevices.prototype?MediaDevices.prototype:navigator.mediaDevices;
+  lock(mediaTarget,"getUserMedia",{value:denyPromise,configurable:false,writable:false});
+  lock(mediaTarget,"getDisplayMedia",{value:denyPromise,configurable:false,writable:false});
+  lock(mediaTarget,"enumerateDevices",{value:function(){return Promise.resolve([]);},configurable:false,writable:false});
+  if(typeof Notification!=="undefined"){
+    lock(Notification,"requestPermission",{value:function(){return Promise.resolve("denied");},configurable:false,writable:false});
+    lock(Notification,"permission",{get:function(){return "denied";},configurable:false});
+  }
+  var clipTarget=typeof Clipboard!=="undefined"&&Clipboard.prototype?Clipboard.prototype:navigator.clipboard;
+  lock(clipTarget,"read",{value:denyPromise,configurable:false,writable:false});
+  lock(clipTarget,"readText",{value:denyPromise,configurable:false,writable:false});
+  if(typeof Element!=="undefined"){
+    lock(Element.prototype,"requestPointerLock",{value:function(){},configurable:false,writable:false});
+  }
 })();"#;
 
 /// Connects to `WebKitWebPage::send-request` without dereferencing the nullable
@@ -82,23 +72,35 @@ where
         _closure: *mut glib::gobject_ffi::GClosure,
     ) {
         if !data.is_null() {
-            unsafe {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
                 drop(Box::from_raw(data as *mut F));
-            }
+            }));
         }
     }
     unsafe {
-        let f: Box<F> = Box::new(f);
-        glib::gobject_ffi::g_signal_connect_data(
+        let raw_ptr = Box::into_raw(Box::new(f)) as glib::ffi::gpointer;
+        let handler_id = glib::gobject_ffi::g_signal_connect_data(
             page.as_ptr() as *mut _,
             c"send-request".as_ptr(),
             Some(std::mem::transmute::<*const (), unsafe extern "C" fn()>(
                 trampoline::<F> as *const (),
             )),
-            Box::into_raw(f) as glib::ffi::gpointer,
+            raw_ptr,
             Some(destroy_closure::<F>),
             0,
         );
+        if handler_id == 0 {
+            drop(Box::from_raw(raw_ptr as *mut F));
+        }
+    }
+}
+
+fn eval_in_main_frame(page: &WebPage, js: &str) {
+    #[allow(deprecated)]
+    if let Some(frame) = page.main_frame()
+        && let Some(ctx) = frame.js_context()
+    {
+        let _ = ctx.evaluate(js);
     }
 }
 
@@ -226,26 +228,6 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                     let effective_source = req_ctx.effective_source;
                     let allow_shield_bypass = req_ctx.allow_shield_bypass;
 
-                    let strip_referer = {
-                        let Ok(mut guard) = engine.try_borrow_mut() else {
-                            return false;
-                        };
-                        guard.refresh_runtime_config();
-                        guard.strip_cross_origin_referer()
-                    };
-                    if let Some(headers) = request.http_headers()
-                        && is_http_or_ws(&request_url)
-                    {
-                        headers.replace("Sec-GPC", "1");
-                        headers.replace("DNT", "1");
-                        if strip_referer
-                            && is_http_or_ws(&effective_source)
-                            && is_cross_origin(&effective_source, &request_url)
-                        {
-                            headers.remove("Referer");
-                        }
-                    }
-
                     let method = request
                         .http_method()
                         .map(|m| m.to_string())
@@ -255,17 +237,40 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         sec_fetch_dest.as_deref(),
                         accept.as_deref(),
                     );
-                    let Ok(mut guard) = engine.try_borrow_mut() else {
-                        return false;
+                    let (strip_referer, should_block) = {
+                        let Ok(mut guard) = engine.try_borrow_mut() else {
+                            return false;
+                        };
+                        let blocked = guard.should_block_request_scoped(
+                            &request_url,
+                            &effective_source,
+                            resource_type,
+                            &method,
+                            is_document,
+                            allow_shield_bypass,
+                        );
+                        (guard.strip_cross_origin_referer(), blocked)
                     };
-                    guard.should_block_request_scoped(
-                        &request_url,
-                        &effective_source,
-                        resource_type,
-                        &method,
-                        is_document,
-                        allow_shield_bypass,
-                    )
+                    if let Some(headers) = request.http_headers()
+                        && is_http_or_ws(&request_url)
+                    {
+                        headers.replace("Sec-GPC", "1");
+                        headers.replace("DNT", "1");
+                        // On top-level navigations effective_source is request_url itself;
+                        // compare against the actual Referer header instead.
+                        let referer_source = if is_document {
+                            referer.as_deref().unwrap_or("")
+                        } else {
+                            &effective_source
+                        };
+                        if strip_referer
+                            && is_http_or_ws(referer_source)
+                            && is_cross_origin(referer_source, &request_url)
+                        {
+                            headers.remove("Referer");
+                        }
+                    }
+                    should_block
                 });
             }
             let last_spa_url = Rc::new(RefCell::new(String::new()));
@@ -278,7 +283,9 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             return;
                         };
                         let uri_str = uri.to_string();
-                        *last_spa_url.borrow_mut() = uri_str.clone();
+                        if let Ok(mut last) = last_spa_url.try_borrow_mut() {
+                            *last = uri_str.clone();
+                        }
                         let payload = {
                             let Ok(mut guard) = engine.try_borrow_mut() else {
                                 return;
@@ -288,13 +295,11 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         let Some((hide_selectors, _)) = payload else {
                             return;
                         };
-                        let js = build_cosmetic_js(&hide_selectors, "");
-                        #[allow(deprecated)]
-                        if let Some(frame) = page.main_frame()
-                            && let Some(ctx) = frame.js_context()
-                        {
-                            let _ = ctx.evaluate(&js);
+                        if hide_selectors.is_empty() {
+                            return;
                         }
+                        let js = build_cosmetic_js(&hide_selectors, "");
+                        eval_in_main_frame(page, &js);
                     }));
                 });
             }
@@ -310,7 +315,9 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             return;
                         }
                         {
-                            let mut last = last_spa_url.borrow_mut();
+                            let Ok(mut last) = last_spa_url.try_borrow_mut() else {
+                                return;
+                            };
                             if *last == uri_str {
                                 return;
                             }
@@ -328,12 +335,7 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             }
                             None => "(function(){var s=document.getElementById(\"__browser_adblock_css\");if(s){s.remove();}})();".to_string(),
                         };
-                        #[allow(deprecated)]
-                        if let Some(frame) = page.main_frame()
-                            && let Some(ctx) = frame.js_context()
-                        {
-                            let _ = ctx.evaluate(&js);
-                        }
+                        eval_in_main_frame(page, &js);
                     }));
                 });
             }

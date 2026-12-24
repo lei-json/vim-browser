@@ -1,9 +1,9 @@
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::rc::Rc;
 
-use mlua::{Function, Lua, MultiValue, Result as LuaResult, Table, Value};
+use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 
 use crate::action::{Action, HostEffect, parse_action_name};
 use crate::command::{ParsedCommand, ZoomArg, parse_command};
@@ -19,17 +19,28 @@ use crate::url::resolve_input;
 const LIVE_CALLBACKS_KEY: &str = "browser.live_callbacks";
 const STAGED_CALLBACKS_KEY: &str = "browser.staged_callbacks";
 
+fn capture_builtin_modules(package: &Table) -> LuaResult<HashSet<String>> {
+    let mut names = HashSet::new();
+    for table_name in ["loaded", "preload"] {
+        let tbl: Table = package.get(table_name)?;
+        for pair in tbl.pairs::<Value, Value>() {
+            let (key, _) = pair?;
+            if let Value::String(s) = key
+                && let Ok(name) = s.to_str()
+            {
+                names.insert(name.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyHandleResult {
     Matched,
     Pending,
     Consumed,
     Unmatched,
-}
-
-struct CommandEntry {
-    callback_id: CallbackId,
-    _desc: Option<String>,
 }
 
 struct AutocmdEntry {
@@ -42,7 +53,7 @@ struct RuntimeState {
     options: Options,
     highlights: Highlights,
     keymap: Keymap,
-    commands: BTreeMap<String, CommandEntry>,
+    commands: BTreeMap<String, CallbackId>,
     autocmds: Vec<AutocmdEntry>,
     next_callback_id: u64,
     defaults_loaded: bool,
@@ -112,15 +123,15 @@ pub struct BrowserRuntime {
     lua: Lua,
     inner: Rc<RefCell<RuntimeInner>>,
     base_package_path: String,
+    builtin_modules: HashSet<String>,
 }
 
 impl BrowserRuntime {
     pub fn new(paths: XdgPaths) -> LuaResult<Self> {
         let lua = Lua::new();
-        let base_package_path = lua
-            .globals()
-            .get::<Table>("package")?
-            .get::<String>("path")?;
+        let package: Table = lua.globals().get("package")?;
+        let base_package_path = package.get::<String>("path")?;
+        let builtin_modules = capture_builtin_modules(&package)?;
 
         let live_callbacks = lua.create_table()?;
         lua.set_named_registry_value(LIVE_CALLBACKS_KEY, live_callbacks)?;
@@ -142,6 +153,7 @@ impl BrowserRuntime {
             lua,
             inner,
             base_package_path,
+            builtin_modules,
         };
         runtime.refresh_package_path()?;
         runtime.install_api()?;
@@ -200,8 +212,10 @@ impl BrowserRuntime {
     /// Built-in Firefox defaults are loaded into the staged keymap before the
     /// chunk runs. Setting `b.opt.firefox_defaults = false` removes only
     /// default-origin bindings, preserving user bindings regardless of order.
-    /// On any error, the staged state and callbacks are discarded and the
-    /// previous live runtime stays intact.
+    /// Non-builtin entries in `package.loaded` are cleared before evaluation so
+    /// user modules under `lua/` re-run and pick up edits on reload.
+    /// On any error, the staged state, callbacks, and `package.loaded` revert
+    /// to their previous live snapshot.
     pub fn load_lua(&self, src: &str, chunk_name: &str) -> Result<(), String> {
         self.refresh_package_path().map_err(|e| e.to_string())?;
 
@@ -209,6 +223,16 @@ impl BrowserRuntime {
         self.lua
             .set_named_registry_value(STAGED_CALLBACKS_KEY, staged_callbacks)
             .map_err(|e| e.to_string())?;
+
+        let saved_modules = match self.snapshot_and_clear_user_modules() {
+            Ok(modules) => modules,
+            Err(err) => {
+                let _ = self
+                    .lua
+                    .set_named_registry_value(STAGED_CALLBACKS_KEY, Value::Nil);
+                return Err(err.to_string());
+            }
+        };
 
         let saved_effects = {
             let mut inner = self.inner.borrow_mut();
@@ -220,13 +244,20 @@ impl BrowserRuntime {
 
         match result {
             Ok(()) => {
-                let staged_table: Table = self
+                let staged_table = match self.lua.named_registry_value::<Table>(STAGED_CALLBACKS_KEY) {
+                    Ok(table) => table,
+                    Err(err) => {
+                        self.rollback_reload(saved_modules, saved_effects);
+                        return Err(err.to_string());
+                    }
+                };
+                if let Err(err) = self
                     .lua
-                    .named_registry_value(STAGED_CALLBACKS_KEY)
-                    .map_err(|e| e.to_string())?;
-                self.lua
                     .set_named_registry_value(LIVE_CALLBACKS_KEY, staged_table)
-                    .map_err(|e| e.to_string())?;
+                {
+                    self.rollback_reload(saved_modules, saved_effects);
+                    return Err(err.to_string());
+                }
                 let _ = self
                     .lua
                     .set_named_registry_value(STAGED_CALLBACKS_KEY, Value::Nil);
@@ -240,15 +271,20 @@ impl BrowserRuntime {
                 Ok(())
             }
             Err(err) => {
-                let _ = self
-                    .lua
-                    .set_named_registry_value(STAGED_CALLBACKS_KEY, Value::Nil);
-                let mut inner = self.inner.borrow_mut();
-                inner.staging = None;
-                inner.effects = saved_effects;
+                self.rollback_reload(saved_modules, saved_effects);
                 Err(err.to_string())
             }
         }
+    }
+
+    fn rollback_reload(&self, saved_modules: Vec<(Value, Value)>, saved_effects: Vec<HostEffect>) {
+        let _ = self.restore_user_modules(saved_modules);
+        let _ = self
+            .lua
+            .set_named_registry_value(STAGED_CALLBACKS_KEY, Value::Nil);
+        let mut inner = self.inner.borrow_mut();
+        inner.staging = None;
+        inner.effects = saved_effects;
     }
 
     pub fn handle_key(&self, mode: Mode, chord: KeyChord) -> (KeyHandleResult, Vec<HostEffect>) {
@@ -404,7 +440,7 @@ impl BrowserRuntime {
                     .live
                     .commands
                     .get(&name)
-                    .map(|entry| entry.callback_id)
+                    .copied()
                     .ok_or_else(|| format!("unknown command ':{name}'"))?;
                 self.invoke_command_callback(cb_id, &name, &args)
                     .map_err(|e| format!("command ':{name}' error: {e}"))?;
@@ -470,6 +506,54 @@ impl BrowserRuntime {
         segments.push(self.base_package_path.clone());
         let package: Table = self.lua.globals().get("package")?;
         package.set("path", segments.join(";"))?;
+        Ok(())
+    }
+
+    fn is_builtin_module(&self, key: &Value) -> bool {
+        matches!(
+            key,
+            Value::String(s)
+                if s.to_str()
+                    .is_ok_and(|name| self.builtin_modules.contains(&*name))
+        )
+    }
+
+    fn user_loaded_entries(&self, loaded: &Table) -> LuaResult<Vec<(Value, Value)>> {
+        let mut entries = Vec::new();
+        for pair in loaded.pairs::<Value, Value>() {
+            let (key, val) = pair?;
+            if !self.is_builtin_module(&key) {
+                entries.push((key, val));
+            }
+        }
+        Ok(entries)
+    }
+
+    fn snapshot_and_clear_user_modules(&self) -> LuaResult<Vec<(Value, Value)>> {
+        let loaded: Table = self
+            .lua
+            .globals()
+            .get::<Table>("package")?
+            .get("loaded")?;
+        let snapshot = self.user_loaded_entries(&loaded)?;
+        for (key, _) in &snapshot {
+            loaded.set(key.clone(), Value::Nil)?;
+        }
+        Ok(snapshot)
+    }
+
+    fn restore_user_modules(&self, snapshot: Vec<(Value, Value)>) -> LuaResult<()> {
+        let loaded: Table = self
+            .lua
+            .globals()
+            .get::<Table>("package")?
+            .get("loaded")?;
+        for (key, _) in self.user_loaded_entries(&loaded)? {
+            loaded.set(key, Value::Nil)?;
+        }
+        for (key, val) in snapshot {
+            loaded.set(key, val)?;
+        }
         Ok(())
     }
 
@@ -730,6 +814,12 @@ impl BrowserRuntime {
                         None => None,
                     };
 
+                    let seq = {
+                        let inner_ref = inner.borrow();
+                        parse_key_seq(&lhs, &inner_ref.active_state().options.leader)
+                            .map_err(mlua::Error::external)?
+                    };
+
                     let (action, cb_slot) = match rhs {
                         Value::String(s) => {
                             let s_str = s.to_str()?.to_owned();
@@ -755,11 +845,11 @@ impl BrowserRuntime {
                         cb_tbl.set(id.0, func)?;
                     }
 
-                    let mut inner_mut = inner.borrow_mut();
-                    let state = inner_mut.active_state_mut();
-                    let seq = parse_key_seq(&lhs, &state.options.leader)
-                        .map_err(mlua::Error::external)?;
-                    state.keymap.set(modes, seq, action, desc);
+                    inner
+                        .borrow_mut()
+                        .active_state_mut()
+                        .keymap
+                        .set(modes, seq, action, desc);
                     Ok(())
                 },
             )?,
@@ -831,30 +921,20 @@ impl BrowserRuntime {
         tbl.set(
             "create",
             self.lua.create_function(
-                move |lua, (name, func, opts): (String, Function, Option<Table>)| {
+                move |lua, (name, func, _opts): (String, Function, Option<Table>)| {
                     let clean = name.trim().strip_prefix(':').unwrap_or(name.trim()).to_ascii_lowercase();
                     if clean.is_empty() {
                         return Err(mlua::Error::external("command name cannot be empty"));
                     }
-                    let desc = match opts {
-                        Some(t) => t.get::<Option<String>>("desc")?,
-                        None => None,
-                    };
                     let (id, reg_key) = {
                         let mut inner_mut = inner.borrow_mut();
                         let id = inner_mut.active_state_mut().alloc_callback_id();
                         let key = inner_mut.active_callbacks_key();
-                        inner_mut.active_state_mut().commands.insert(
-                            clean,
-                            CommandEntry {
-                                callback_id: id,
-                                _desc: desc,
-                            },
-                        );
                         (id, key)
                     };
                     let cb_tbl: Table = lua.named_registry_value(reg_key)?;
                     cb_tbl.set(id.0, func)?;
+                    inner.borrow_mut().active_state_mut().commands.insert(clean, id);
                     Ok(())
                 },
             )?,
@@ -875,15 +955,15 @@ impl BrowserRuntime {
                         let mut inner_mut = inner.borrow_mut();
                         let id = inner_mut.active_state_mut().alloc_callback_id();
                         let key = inner_mut.active_callbacks_key();
-                        inner_mut.active_state_mut().autocmds.push(AutocmdEntry {
-                            event,
-                            pattern,
-                            callback_id: id,
-                        });
                         (id, key)
                     };
                     let cb_tbl: Table = lua.named_registry_value(reg_key)?;
                     cb_tbl.set(id.0, callback)?;
+                    inner.borrow_mut().active_state_mut().autocmds.push(AutocmdEntry {
+                        event,
+                        pattern,
+                        callback_id: id,
+                    });
                     Ok(())
                 })?,
         )?;
@@ -954,10 +1034,14 @@ impl BrowserRuntime {
         tbl.set(
             "focus",
             self.lua.create_function(move |_, index: u8| {
-                if index == 9 {
-                    inner.borrow_mut().effects.push(HostEffect::GotoLastTab);
-                } else {
-                    inner.borrow_mut().effects.push(HostEffect::GotoTab(index));
+                match index {
+                    1..=8 => inner.borrow_mut().effects.push(HostEffect::GotoTab(index)),
+                    9 => inner.borrow_mut().effects.push(HostEffect::GotoLastTab),
+                    _ => {
+                        return Err(mlua::Error::external(format!(
+                            "tab index {index} out of range (expected 1..=9)"
+                        )));
+                    }
                 }
                 Ok(())
             })?,
@@ -1027,6 +1111,7 @@ impl BrowserRuntime {
                     .ok_or_else(|| mlua::Error::external(format!("unknown mode '{spec}'")))?;
                 let mut inner_mut = inner.borrow_mut();
                 inner_mut.tab.mode = mode;
+                inner_mut.live.keymap.reset_pending();
                 inner_mut.effects.push(HostEffect::SetMode(mode));
                 Ok(())
             })?,
@@ -1076,10 +1161,6 @@ impl BrowserRuntime {
                 })?,
         )?;
         Ok(tbl)
-    }
-
-    pub fn eval_for_test(&self, src: &str) -> LuaResult<MultiValue> {
-        self.lua.load(src).eval()
     }
 }
 
@@ -1664,6 +1745,197 @@ mod tests {
             rt.highlights().resolve("HintClick").bg.as_deref(),
             Some("#67d9f0")
         );
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn reloads_user_lua_modules_and_restores_loaded_cache_on_error() {
+        let paths = temp_paths("module-reload");
+        let lua_dir = paths.config_dir.join("lua");
+        fs::create_dir_all(&lua_dir).unwrap();
+        let styles_path = lua_dir.join("styles.lua");
+        let old_path = lua_dir.join("old.lua");
+        fs::write(
+            &styles_path,
+            r##"
+            b.set_hl("HintClick", { bg = "#67d9f0", fg = "#000000" })
+            b.keymap.set("n", "Z", function() b.notify("v1") end)
+            return { version = 1 }
+            "##,
+        )
+        .unwrap();
+        fs::write(&old_path, "return { alive = true }\n").unwrap();
+        fs::write(
+            &paths.init_lua,
+            r#"
+            local styles = require("styles")
+            local old = require("old")
+            assert(styles.version >= 1)
+            assert(old.alive == true)
+            assert(type(string.upper) == "function")
+            "#,
+        )
+        .unwrap();
+
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.reload().unwrap();
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#67d9f0")
+        );
+        let z = parse_key_seq("Z", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, z.clone()),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("v1".into())])
+        );
+
+        // Reloading unchanged files re-runs top-level side effects in styles.lua.
+        rt.reload().unwrap();
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#67d9f0")
+        );
+        assert_eq!(
+            rt.handle_key(Mode::Normal, z.clone()),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("v1".into())])
+        );
+
+        // Editing styles.lua takes effect immediately on reload.
+        fs::write(
+            &styles_path,
+            r##"
+            b.set_hl("HintClick", { bg = "#a6e32d", fg = "#000000" })
+            b.keymap.set("n", "Z", function() b.notify("v2") end)
+            return { version = 2 }
+            "##,
+        )
+        .unwrap();
+        rt.reload().unwrap();
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#a6e32d")
+        );
+        assert_eq!(
+            rt.handle_key(Mode::Normal, z.clone()),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("v2".into())])
+        );
+
+        // A failing reload restores both live state and package.loaded.
+        fs::write(
+            &styles_path,
+            r##"
+            b.set_hl("HintClick", { bg = "not-a-color" })
+            return { version = 3 }
+            "##,
+        )
+        .unwrap();
+        assert!(rt.reload().is_err());
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#a6e32d")
+        );
+        assert_eq!(
+            rt.handle_key(Mode::Normal, z.clone()),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("v2".into())])
+        );
+        let styles_ver: i64 = rt
+            .lua
+            .load(r#"return package.loaded["styles"].version"#)
+            .eval()
+            .unwrap();
+        assert_eq!(styles_ver, 2);
+
+        // Recovering styles.lua and removing require("old") drops stale cache entry.
+        fs::write(
+            &styles_path,
+            r##"
+            b.set_hl("HintClick", { bg = "#c48dff", fg = "#000000" })
+            return { version = 4 }
+            "##,
+        )
+        .unwrap();
+        fs::write(&paths.init_lua, r#"require("styles")"#).unwrap();
+        rt.reload().unwrap();
+        assert_eq!(
+            rt.highlights().resolve("HintClick").bg.as_deref(),
+            Some("#c48dff")
+        );
+        let old_loaded: Value = rt
+            .lua
+            .load(r#"return package.loaded["old"]"#)
+            .eval()
+            .unwrap();
+        assert!(matches!(old_loaded, Value::Nil));
+        let builtin_ok: bool = rt
+            .lua
+            .load(r#"return package.loaded["string"] ~= nil"#)
+            .eval()
+            .unwrap();
+        assert!(builtin_ok);
+
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn preserves_user_bindings_on_default_toggle_resets_pending_and_validates_tab_focus() {
+        let paths = temp_paths("core-safety");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.load_lua(
+            r#"
+            b.keymap.set("n", "<C-t>", function() b.notify("user-ct") end)
+            b.keymap.set("n", "<C-q>", function() b.notify("user-cq") end)
+            b.opt.firefox_defaults = false
+            b.opt.firefox_defaults = true
+            b.opt.quit_shortcut = false
+            b.opt.quit_shortcut = true
+            b.keymap.set("n", "gz", "reload")
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+
+        let ct = parse_key_seq("<C-t>", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, ct),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("user-ct".into())])
+        );
+        let cq = parse_key_seq("<C-q>", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, cq),
+            (KeyHandleResult::Matched, vec![HostEffect::Notify("user-cq".into())])
+        );
+
+        // b.mode.set clears pending multi-key chords.
+        rt.load_lua(
+            r#"
+            b.keymap.set("n", "gz", "reload")
+            b.cmd.create("ins", function() b.mode.set("insert") end)
+            b.keymap.set("i", "z", "stop")
+            "#,
+            "init.lua",
+        )
+        .unwrap();
+        let g = parse_key_seq("g", " ").unwrap().0.pop().unwrap();
+        assert_eq!(rt.handle_key(Mode::Normal, g).0, KeyHandleResult::Pending);
+        assert!(rt.run_command(":ins").0.is_ok());
+        assert_eq!(rt.mode(), Mode::Insert);
+        let z = parse_key_seq("z", " ").unwrap().0.pop().unwrap();
+        assert_eq!(
+            rt.handle_key(Mode::Normal, z),
+            (KeyHandleResult::Unmatched, vec![])
+        );
+
+        // b.tab.focus(0) fails loudly instead of silently focusing tab 1.
+        assert!(rt.load_lua("b.tab.focus(0)", "bad-tab.lua").is_err());
+
+        // Invalid lhs rejects before inserting a callback slot.
+        let next_before = rt.inner.borrow().live.next_callback_id;
+        assert!(
+            rt.load_lua(r#"b.keymap.set("n", "<InvalidKey", function() end)"#, "bad-lhs.lua")
+                .is_err()
+        );
+        assert_eq!(rt.inner.borrow().live.next_callback_id, next_before);
+
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 }

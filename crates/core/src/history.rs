@@ -185,24 +185,6 @@ impl HistoryStore {
         Ok(())
     }
 
-    pub fn recent_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT id, url, title, visited_at
-             FROM history
-             ORDER BY visited_at DESC, id DESC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
-            Ok(HistoryEntry {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                title: row.get(2)?,
-                visited_at: row.get(3)?,
-            })
-        })?;
-        rows.collect()
-    }
-
     pub fn list_bookmarks(&self) -> Result<Vec<BookmarkEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT id, url, title, created_at
@@ -220,11 +202,6 @@ impl HistoryStore {
         rows.collect()
     }
 
-    pub fn clear_history(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM history", [])?;
-        Ok(())
-    }
-
     pub fn deduped_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT h.id, h.url, h.title, h.visited_at
@@ -237,7 +214,7 @@ impl HistoryStore {
              ORDER BY h.visited_at DESC, h.id DESC
              LIMIT ?1",
         )?;
-        let rows = stmt.query_map(params![limit as i64], |row| {
+        let rows = stmt.query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], |row| {
             Ok(HistoryEntry {
                 id: row.get(0)?,
                 url: row.get(1)?,
@@ -418,7 +395,7 @@ mod tests {
         let store = HistoryStore::open_in_memory().unwrap();
         store.record_visit("https://a.example", "A").unwrap();
         store.record_visit("https://b.example", "B").unwrap();
-        let history = store.recent_history(10).unwrap();
+        let history = store.deduped_history(10).unwrap();
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].url, "https://b.example");
         assert_eq!(history[1].url, "https://a.example");
@@ -428,9 +405,6 @@ mod tests {
         let bookmarks = store.list_bookmarks().unwrap();
         assert_eq!(bookmarks.len(), 1);
         assert_eq!(bookmarks[0].title, "New");
-
-        store.clear_history().unwrap();
-        assert!(store.recent_history(10).unwrap().is_empty());
     }
 
     #[test]
@@ -584,7 +558,7 @@ mod tests {
                 ],
             )]
         );
-        assert_eq!(store.recent_history(10).unwrap()[0].url, "https://hist.example");
+        assert_eq!(store.deduped_history(10).unwrap()[0].url, "https://hist.example");
         assert_eq!(store.list_bookmarks().unwrap()[0].url, "https://bm.example");
         assert!(store.is_shield_disabled("off.example").unwrap());
         assert!(store.is_permission_allowed("perm.example", "media").unwrap());
@@ -637,17 +611,17 @@ mod tests {
         let store = HistoryStore::open_in_memory().unwrap();
         let huge_title = "a".repeat(10_000);
         store.record_visit("https://example.com/a", &huge_title).unwrap();
-        let hist = store.recent_history(1).unwrap();
+        let hist = store.deduped_history(1).unwrap();
         assert_eq!(hist[0].title.len(), 512);
 
         let multibyte_title = "é".repeat(600);
         store.record_visit("https://example.com/mb", &multibyte_title).unwrap();
-        let hist_mb = store.recent_history(1).unwrap();
+        let hist_mb = store.deduped_history(1).unwrap();
         assert_eq!(hist_mb[0].title.chars().count(), 512);
 
         let huge_url = format!("https://example.com/{}", "x".repeat(5000));
         store.record_visit(&huge_url, "too long").unwrap();
-        assert_eq!(store.recent_history(10).unwrap().len(), 2);
+        assert_eq!(store.deduped_history(10).unwrap().len(), 2);
 
         store.add_bookmark("https://example.com/b", &huge_title).unwrap();
         let bms = store.list_bookmarks().unwrap();

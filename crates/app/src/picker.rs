@@ -97,7 +97,9 @@ impl Picker {
         {
             let items = self.items.borrow();
             for m in ranked.iter().take(MAX_PICKER_ROWS) {
-                let item = &items[m.index];
+                let Some(item) = items.get(m.index) else {
+                    continue;
+                };
                 let row = build_row(item);
                 self.list_box.append(&row);
             }

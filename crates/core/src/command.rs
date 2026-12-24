@@ -80,7 +80,8 @@ impl fmt::Display for CommandParseError {
 impl Error for CommandParseError {}
 
 pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
-    let trimmed = line.trim().strip_prefix(':').unwrap_or(line.trim()).trim();
+    let line = line.trim();
+    let trimmed = line.strip_prefix(':').unwrap_or(line).trim();
     if trimmed.is_empty() {
         return Err(CommandParseError::Empty);
     }

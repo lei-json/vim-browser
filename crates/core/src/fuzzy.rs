@@ -1,5 +1,3 @@
-use crate::config::ContainerId;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Bookmark,
@@ -20,7 +18,6 @@ pub struct PickerItem {
     pub title: String,
     pub url: String,
     pub tab_id: Option<u64>,
-    pub container: Option<ContainerId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,7 +130,6 @@ mod tests {
             title: title.to_string(),
             url: url.to_string(),
             tab_id: None,
-            container: None,
         }
     }
 

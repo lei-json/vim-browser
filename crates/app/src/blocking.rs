@@ -22,7 +22,6 @@ const ADBLOCK_CACHE_STAMP_FILENAME: &str = "engine.stamp";
 const THREAT_CACHE_DATA_FILENAME: &str = "threat-engine.dat";
 const THREAT_CACHE_STAMP_FILENAME: &str = "threat-engine.stamp";
 const RESOURCES_FILENAME: &str = "resources.json";
-const RESOURCES_COMMIT: &str = "f86113be156df2728634820d8b53fbda6d7da84f";
 const RESOURCES_URL: &str = "https://raw.githubusercontent.com/brave/adblock-resources/f86113be156df2728634820d8b53fbda6d7da84f/dist/resources.json";
 const PINNED_RESOURCES_SHA256: &str =
     "c7e90e504479d8769778798ac7dec4fd6c386956271ed7ce14355daff7ffab6a";
@@ -154,11 +153,6 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
                     errors.push(format!("{filename}: write failed ({err})"));
                     continue;
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
-                }
                 updated += 1;
             }
             Ok(out) => {
@@ -210,7 +204,6 @@ fn update_resources_bundle(filters_dir: &Path) -> Option<String> {
             if let Err(err) = write_bytes_atomic(&dest, &out.stdout) {
                 return Some(format!("{RESOURCES_FILENAME}: write failed ({err})"));
             }
-            set_unix_mode(&dest, 0o600);
             None
         }
         Ok(out) => Some(format!(
@@ -289,7 +282,6 @@ fn sha256_hex(data: &[u8]) -> String {
         h[7] = h[7].wrapping_add(hh);
     }
 
-    let _ = RESOURCES_COMMIT;
     let mut out = String::with_capacity(64);
     for word in h {
         out.push_str(&format!("{word:08x}"));
@@ -297,11 +289,13 @@ fn sha256_hex(data: &[u8]) -> String {
     out
 }
 
-fn set_unix_mode(path: &Path, mode: u32) {
+fn set_dir_unix_mode_nofollow(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()) {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
     }
     #[cfg(not(unix))]
     {
@@ -349,7 +343,16 @@ fn is_safe_threat_host(raw: &str) -> bool {
         return !ip.is_loopback() && !ip.is_private() && !ip.is_unspecified() && !ip.is_link_local();
     }
     if let Ok(ip) = raw.parse::<std::net::Ipv6Addr>() {
-        return !ip.is_loopback() && !ip.is_unspecified();
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            return !v4.is_loopback()
+                && !v4.is_private()
+                && !v4.is_unspecified()
+                && !v4.is_link_local();
+        }
+        let seg0 = ip.segments()[0];
+        let is_ula = (seg0 & 0xfe00) == 0xfc00;
+        let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+        return !ip.is_loopback() && !ip.is_unspecified() && !is_ula && !is_link_local;
     }
     // Reject single-label hosts/TLDs (e.g. `com`, `org`) so threat rules cannot brick browsing.
     let labels: Vec<&str> = raw.split('.').collect();
@@ -445,18 +448,15 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
                 }
             }
             let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
-            if !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-' || b == b':')
-            {
-                if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                    domains.insert(ip.to_string());
-                    let segs = ip.to_ipv6_mapped().segments();
-                    domains.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
-                } else if host.contains('.') && !host.starts_with('-') && !host.ends_with('-') {
-                    domains.insert(host);
-                }
+            if !is_safe_threat_host(&host) {
+                continue;
+            }
+            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                domains.insert(ip.to_string());
+                let segs = ip.to_ipv6_mapped().segments();
+                domains.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
+            } else {
+                domains.insert(host);
             }
         }
     }
@@ -525,7 +525,6 @@ pub struct FilterManager {
     store: UserContentFilterStore,
     manifest_path: PathBuf,
     manifest: RefCell<ManifestMap>,
-    manifest_seq: Cell<u64>,
     profile: bool,
     compiled: RefCell<Vec<UserContentFilter>>,
     threat_compiled: RefCell<Vec<UserContentFilter>>,
@@ -548,14 +547,13 @@ impl FilterManager {
         let prev_len = manifest.len();
         manifest.retain(|id, _| active_ids.contains(id));
         if manifest.len() != prev_len {
-            let _ = save_manifest_atomic(&manifest_path, &manifest, 0);
+            let _ = save_manifest_atomic(&manifest_path, &manifest);
         }
 
         let manager = Rc::new(Self {
             store,
             manifest_path,
             manifest: RefCell::new(manifest),
-            manifest_seq: Cell::new(1),
             profile,
             compiled: RefCell::new(Vec::new()),
             threat_compiled: RefCell::new(Vec::new()),
@@ -668,14 +666,12 @@ impl FilterManager {
             .save(&id, &bytes, None::<&gio::Cancellable>, move |result| {
                 match result {
                     Ok(filter) => {
-                        let seq = manager.manifest_seq.get();
-                        manager.manifest_seq.set(seq + 1);
                         let snapshot = {
                             let mut map = manager.manifest.borrow_mut();
                             map.insert(id_for_cb.clone(), (len, stamp));
                             map.clone()
                         };
-                        if let Err(err) = save_manifest_atomic(&manager.manifest_path, &snapshot, seq)
+                        if let Err(err) = save_manifest_atomic(&manager.manifest_path, &snapshot)
                         {
                             eprintln!("failed to update filter manifest: {err}");
                         }
@@ -828,12 +824,12 @@ fn load_manifest(path: &Path) -> ManifestMap {
         .unwrap_or_default()
 }
 
-fn save_manifest_atomic(path: &Path, map: &ManifestMap, _seq: u64) -> std::io::Result<()> {
+fn save_manifest_atomic(path: &Path, map: &ManifestMap) -> std::io::Result<()> {
     let content = format_manifest(map);
     write_bytes_atomic(path, content.as_bytes())
 }
 
-pub fn adblock_config_file_path(paths: &XdgPaths) -> Option<PathBuf> {
+fn adblock_config_file_path(paths: &XdgPaths) -> Option<PathBuf> {
     paths
         .shield_disabled_file
         .parent()
@@ -855,8 +851,6 @@ pub fn sync_adblock_config_file(
     .to_string();
     if let Err(err) = write_bytes_atomic(&path, payload.as_bytes()) {
         eprintln!("failed to sync {}: {err}", path.display());
-    } else {
-        set_unix_mode(&path, 0o600);
     }
 }
 
@@ -888,8 +882,6 @@ pub fn sync_shield_disabled_file(history: &HistoryStore, path: &Path) {
     };
     if let Err(err) = write_hosts_atomic(path, &hosts) {
         eprintln!("failed to sync {}: {err}", path.display());
-    } else {
-        set_unix_mode(path, 0o600);
     }
 }
 
@@ -903,7 +895,7 @@ fn write_hosts_atomic(path: &Path, hosts: &[String]) -> std::io::Result<()> {
 
 const SYSTEM_EXT_DIR: &str = "/usr/lib/vim-browser";
 
-pub fn find_adblock_extension_dir(paths: &XdgPaths) -> Option<PathBuf> {
+fn find_adblock_extension_dir(paths: &XdgPaths) -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
@@ -953,14 +945,14 @@ pub fn configure_web_context(
     };
     let _ = fs::create_dir_all(&paths.filters_dir);
     let _ = fs::create_dir_all(&paths.adblock_cache_dir);
-    set_unix_mode(&paths.filters_dir, 0o700);
-    set_unix_mode(&paths.adblock_cache_dir, 0o700);
+    set_dir_unix_mode_nofollow(&paths.filters_dir, 0o700);
+    set_dir_unix_mode_nofollow(&paths.adblock_cache_dir, 0o700);
     ctx.add_path_to_sandbox(&ext_dir, true);
     ctx.add_path_to_sandbox(&paths.filters_dir, true);
     ctx.add_path_to_sandbox(&paths.adblock_cache_dir, true);
     if let Some(shield_dir) = paths.shield_disabled_file.parent() {
         let _ = fs::create_dir_all(shield_dir);
-        set_unix_mode(shield_dir, 0o700);
+        set_dir_unix_mode_nofollow(shield_dir, 0o700);
         ctx.add_path_to_sandbox(shield_dir, true);
     }
     sync_adblock_config_file(paths, block_enabled, strip_cross_origin_referer);
@@ -1058,12 +1050,10 @@ fn build_named_engine_cache(
         eprintln!("[adblock-cache] failed to write {}: {err}", data_path.display());
         return;
     }
-    set_unix_mode(&data_path, 0o600);
     if let Err(err) = write_bytes_atomic(&stamp_path, stamp.as_bytes()) {
         eprintln!("[adblock-cache] failed to write {}: {err}", stamp_path.display());
         return;
     }
-    set_unix_mode(&stamp_path, 0o600);
     if profile {
         eprintln!(
             "[adblock-cache] built {} ({} bytes from {} file(s)) in {}ms",
@@ -1122,7 +1112,7 @@ fn list_abp_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String)
     (files, stamp)
 }
 
-pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
+fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
@@ -1144,10 +1134,14 @@ pub(crate) fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result
         opts.mode(0o600);
     }
     let mut file = opts.open(&tmp_path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    drop(file);
-    if let Err(err) = fs::rename(&tmp_path, path) {
+    let write_res = file
+        .write_all(content)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&tmp_path, path)
+        });
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -1335,7 +1329,11 @@ mod tests {
             "||phish.example^$all\n||ads.example^$third-party\n||path.example/evil^$all\n",
         )
         .unwrap();
-        fs::write(filters.join("urlhaus-domains.txt"), "||127.0.0.2^$all\n").unwrap();
+        fs::write(
+            filters.join("urlhaus-domains.txt"),
+            "||198.51.100.2^$all\n||127.0.0.2^$all\n",
+        )
+        .unwrap();
         fs::write(
             filters.join("ublock-badware.txt"),
             "||bad.example^$doc\n||ws-only.example^$websocket\n",
@@ -1357,8 +1355,9 @@ mod tests {
         assert!(filters_list.iter().any(|f| f.contains("phish\\.example")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("bad\\.example")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("ws-only\\.example")), "{filters_list:?}");
-        assert!(filters_list.iter().any(|f| f.contains("127\\.0\\.0\\.2")), "{filters_list:?}");
-        assert!(filters_list.iter().any(|f| f.contains("\\[::ffff:7f00:2\\]")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("198\\.51\\.100\\.2")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("\\[::ffff:c633:6402\\]")), "{filters_list:?}");
+        assert!(!filters_list.iter().any(|f| f.contains("127\\.0\\.0\\.2")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("ads\\.example")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("path\\.example")), "{filters_list:?}");
 
@@ -1370,7 +1369,7 @@ mod tests {
         std::os::unix::fs::symlink(&victim, &manifest_path).unwrap();
         let mut map = ManifestMap::new();
         map.insert("starter".to_string(), (10, "abc".to_string()));
-        save_manifest_atomic(&manifest_path, &map, 1).unwrap();
+        save_manifest_atomic(&manifest_path, &map).unwrap();
         assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched");
         #[cfg(unix)]
         {

@@ -1,5 +1,25 @@
 use browser_core::{Highlights, HintMode};
 
+const CLEAR_ROOTS_JS: &str = r#"var roots = document.querySelectorAll('[id="__browser_hints_root"]');
+  for (var r = 0; r < roots.length; r++) roots[r].remove();
+  delete window.__browser_hints;"#;
+
+const READ_HREF_JS: &str = r#"function readHref(el) {
+    if (typeof el.href === "string") return el.href;
+    if (el.href && typeof el.href.baseVal === "string") return el.href.baseVal;
+    return "";
+  }"#;
+
+const READ_TEXT_JS: &str = r#"function readText(el) {
+    var raw = "";
+    try {
+      raw = typeof el.innerText === "string" ? el.innerText : (el.textContent || "");
+    } catch (_) {
+      raw = el.textContent || "";
+    }
+    return raw.trim();
+  }"#;
+
 pub const CLEAR_HINTS_JS: &str = r#"(function() {
   try {
     var roots = document.querySelectorAll('[id="__browser_hints_root"]');
@@ -53,9 +73,7 @@ pub fn show_hints_js(mode: HintMode, highlights: &Highlights) -> String {
     format!(
         r##"(function() {{
   try {{
-  var oldRoots = document.querySelectorAll('[id="__browser_hints_root"]');
-  for (var r = 0; r < oldRoots.length; r++) oldRoots[r].remove();
-  delete window.__browser_hints;
+  {CLEAR_ROOTS_JS}
 
   var mount = document.documentElement || document.body;
   if (!mount) return "empty";
@@ -67,21 +85,8 @@ pub fn show_hints_js(mode: HintMode, highlights: &Highlights) -> String {
   var vw = window.innerWidth || document.documentElement.clientWidth || 0;
   var vh = window.innerHeight || document.documentElement.clientHeight || 0;
 
-  function readHref(el) {{
-    if (typeof el.href === "string") return el.href;
-    if (el.href && typeof el.href.baseVal === "string") return el.href.baseVal;
-    return "";
-  }}
-
-  function readText(el) {{
-    var raw = "";
-    try {{
-      raw = typeof el.innerText === "string" ? el.innerText : (el.textContent || "");
-    }} catch (_) {{
-      raw = el.textContent || "";
-    }}
-    return raw.trim();
-  }}
+  {READ_HREF_JS}
+  {READ_TEXT_JS}
 
   for (var i = 0; i < nodes.length; i++) {{
     var el = nodes[i];
@@ -167,9 +172,7 @@ pub fn show_hints_js(mode: HintMode, highlights: &Highlights) -> String {
   return "ok:" + items.length;
   }} catch (err) {{
     try {{
-      var errRoots = document.querySelectorAll('[id="__browser_hints_root"]');
-      for (var e = 0; e < errRoots.length; e++) errRoots[e].remove();
-      delete window.__browser_hints;
+      {CLEAR_ROOTS_JS}
     }} catch (_) {{}}
     return "err:" + String(err);
   }}
@@ -215,36 +218,23 @@ pub fn filter_hints_js(prefix: &str) -> String {
   }}
 
   if (matches.length === 0) {{
-    var roots = document.querySelectorAll('[id="__browser_hints_root"]');
-    for (var r = 0; r < roots.length; r++) roots[r].remove();
-    delete window.__browser_hints;
+    {CLEAR_ROOTS_JS}
     return "miss";
   }}
 
   if (matches.length === 1 && matches[0].label === prefix) {{
     var target = matches[0].el;
     var mode = state.mode || "click";
-    var rootsDone = document.querySelectorAll('[id="__browser_hints_root"]');
-    for (var d = 0; d < rootsDone.length; d++) rootsDone[d].remove();
-    delete window.__browser_hints;
+    {CLEAR_ROOTS_JS}
 
-    var href = "";
-    if (typeof target.href === "string") {{
-      href = target.href;
-    }} else if (target.href && typeof target.href.baseVal === "string") {{
-      href = target.href.baseVal;
-    }}
+    {READ_HREF_JS}
+    {READ_TEXT_JS}
+    var href = readHref(target);
     if (mode === "yank_link") {{
       return href ? ("yank:" + href) : "miss";
     }}
     if (mode === "yank_text") {{
-      var raw = "";
-      try {{
-        raw = typeof target.innerText === "string" ? target.innerText : (target.textContent || "");
-      }} catch (_) {{
-        raw = target.textContent || "";
-      }}
-      var text = raw.trim();
+      var text = readText(target);
       return text ? ("yank:" + text) : "miss";
     }}
     if (mode === "new_tab" && href) {{
@@ -271,9 +261,7 @@ pub fn filter_hints_js(prefix: &str) -> String {
   return "pending";
   }} catch (err) {{
     try {{
-      var errRoots = document.querySelectorAll('[id="__browser_hints_root"]');
-      for (var e = 0; e < errRoots.length; e++) errRoots[e].remove();
-      delete window.__browser_hints;
+      {CLEAR_ROOTS_JS}
     }} catch (_) {{}}
     return "err:" + String(err);
   }}

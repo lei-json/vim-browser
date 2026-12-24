@@ -441,7 +441,7 @@ pub fn apply_highlights(highlights: &Highlights) {
     });
 }
 
-pub fn build_highlights_css(highlights: &Highlights) -> String {
+fn build_highlights_css(highlights: &Highlights) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     let normal = highlights.resolve("Normal");
@@ -570,7 +570,6 @@ mod tests {
             title: "Docs & <Guide>".to_string(),
             url: "https://example.com/?a=1&b=2".to_string(),
             tab_id: None,
-            container: None,
         };
         let (kind, title, url) = format_picker_row_markup(&item);
         assert!(kind.contains("bookmark"));

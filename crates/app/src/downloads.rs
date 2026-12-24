@@ -252,7 +252,7 @@ fn strip_execute_bits(path: &std::path::Path) {
     }
 }
 
-pub(crate) fn is_potentially_dangerous_filename(filename: &str) -> bool {
+fn is_potentially_dangerous_filename(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
     if lower.contains(".so.") {
         return true;

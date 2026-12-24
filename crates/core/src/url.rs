@@ -362,11 +362,8 @@ fn percent_encode(input: &str) -> String {
 }
 
 fn hex_upper(nibble: u8) -> char {
-    match nibble {
-        0..=9 => (b'0' + nibble) as char,
-        10..=15 => (b'A' + (nibble - 10)) as char,
-        _ => unreachable!(),
-    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    HEX[usize::from(nibble & 0x0f)] as char
 }
 
 #[cfg(test)]

@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
-const MAX_FILENAME_CHARS: usize = 180;
-const MAX_EXTENSION_CHARS: usize = 32;
+const MAX_FILENAME_BYTES: usize = 180;
+const MAX_EXTENSION_BYTES: usize = 32;
 const FALLBACK_FILENAME: &str = "download";
 
 /// Sanitizes a server-suggested download filename into a safe single path component.
@@ -29,33 +29,37 @@ pub fn sanitize_filename(raw: &str) -> String {
         return FALLBACK_FILENAME.to_string();
     }
 
-    truncate_preserving_ext(trimmed, MAX_FILENAME_CHARS)
+    truncate_preserving_ext(trimmed, MAX_FILENAME_BYTES)
 }
 
 /// Returns a collision-free path under `dir` using a sanitized filename.
 pub fn unique_download_path(dir: &Path, suggested: &str) -> PathBuf {
     let name = sanitize_filename(suggested);
     let candidate = dir.join(&name);
-    if path_is_free(&candidate) {
+    if !path_exists(&candidate) {
         return candidate;
     }
 
     let (stem, ext) = split_stem_ext(&name);
-    for idx in 1u64.. {
+    let mut idx = 1u64;
+    loop {
         let next_name = match ext {
             Some(ext) => format!("{stem} ({idx}).{ext}"),
             None => format!("{name} ({idx})"),
         };
         let next = dir.join(next_name);
-        if path_is_free(&next) {
+        if !path_exists(&next) {
             return next;
         }
+        let Some(next_idx) = idx.checked_add(1) else {
+            return next;
+        };
+        idx = next_idx;
     }
-    unreachable!("unbounded counter exhausted")
 }
 
-fn path_is_free(path: &Path) -> bool {
-    !path.exists() && path.symlink_metadata().is_err()
+fn path_exists(path: &Path) -> bool {
+    path.symlink_metadata().is_ok()
 }
 
 fn split_stem_ext(name: &str) -> (&str, Option<&str>) {
@@ -68,25 +72,37 @@ fn split_stem_ext(name: &str) -> (&str, Option<&str>) {
     (&name[..dot], Some(&name[dot + 1..]))
 }
 
-fn truncate_preserving_ext(name: &str, max_chars: usize) -> String {
-    if name.chars().count() <= max_chars {
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = 0;
+    for (idx, ch) in s.char_indices() {
+        if idx + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    &s[..end]
+}
+
+fn truncate_preserving_ext(name: &str, max_bytes: usize) -> String {
+    if name.len() <= max_bytes {
         return name.to_string();
     }
 
     if let (stem, Some(ext)) = split_stem_ext(name) {
-        let ext_len = ext.chars().count() + 1;
-        if ext_len <= MAX_EXTENSION_CHARS && ext_len < max_chars {
-            let keep_stem = max_chars - ext_len;
-            let clipped_stem: String = stem.chars().take(keep_stem).collect();
-            let clipped_stem = clipped_stem.trim_end();
+        let ext_len = ext.len() + 1;
+        if ext_len <= MAX_EXTENSION_BYTES && ext_len < max_bytes {
+            let keep_stem = max_bytes - ext_len;
+            let clipped_stem = truncate_utf8_bytes(stem, keep_stem).trim_end();
             if !clipped_stem.is_empty() {
                 return format!("{clipped_stem}.{ext}");
             }
         }
     }
 
-    let clipped: String = name.chars().take(max_chars).collect();
-    let clipped = clipped.trim_end();
+    let clipped = truncate_utf8_bytes(name, max_bytes).trim_end();
     if clipped.is_empty() || clipped == "." || clipped == ".." {
         FALLBACK_FILENAME.to_string()
     } else {
@@ -116,8 +132,13 @@ mod tests {
 
         let long_name = format!("{}.tar.gz", "a".repeat(220));
         let sanitized = sanitize_filename(&long_name);
-        assert_eq!(sanitized.chars().count(), MAX_FILENAME_CHARS);
+        assert_eq!(sanitized.len(), MAX_FILENAME_BYTES);
         assert!(sanitized.ends_with(".gz"));
+
+        let multibyte = format!("{}.pdf", "é".repeat(180));
+        let sanitized_mb = sanitize_filename(&multibyte);
+        assert!(sanitized_mb.len() <= MAX_FILENAME_BYTES);
+        assert!(sanitized_mb.ends_with(".pdf"));
     }
 
     #[test]

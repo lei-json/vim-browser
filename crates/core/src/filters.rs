@@ -78,10 +78,14 @@ pub fn parse_origin(url: &str) -> Option<UrlOrigin> {
             None => (host_port, default_port),
         };
         let normalized = h.trim_end_matches('.').to_ascii_lowercase();
-        if !is_valid_hostname(&normalized) {
-            return None;
+        if let Some(ip) = crate::url::parse_ipv4_liberal(&normalized) {
+            (ip.to_string(), port)
+        } else {
+            if !is_valid_hostname(&normalized) {
+                return None;
+            }
+            (normalized, port)
         }
-        (normalized, port)
     };
 
     Some(UrlOrigin {
@@ -242,6 +246,14 @@ mod tests {
             origin_from_url("http://[::0001]:8080/test"),
             Some("http://[::1]:8080".to_string())
         );
+        for non_canonical in [
+            "http://127.1/a",
+            "http://0x7f000001/a",
+            "http://0177.0.0.1/a",
+            "http://2130706433/a",
+        ] {
+            assert_eq!(host_from_url(non_canonical), Some("127.0.0.1".to_string()));
+        }
         assert_eq!(
             host_from_url("http://[::ffff:7f00:1]/test"),
             Some("[::ffff:127.0.0.1]".to_string())

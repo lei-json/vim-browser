@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
+const MAX_LINK_DEPTH: usize = VALID_HIGHLIGHT_GROUPS.len();
+
 pub const VALID_HIGHLIGHT_GROUPS: &[&str] = &[
     "Normal",
     "ModeNormal",
@@ -364,7 +366,7 @@ impl Highlights {
     pub fn resolve(&self, name: &str) -> Highlight {
         let mut current = name;
         let mut seen = HashSet::new();
-        for _ in 0..8 {
+        for _ in 0..=MAX_LINK_DEPTH {
             if !seen.insert(current) {
                 break;
             }
@@ -384,7 +386,7 @@ impl Highlights {
         let mut current = target;
         let mut seen = HashSet::new();
         seen.insert(source);
-        for _ in 0..16 {
+        for _ in 0..=MAX_LINK_DEPTH {
             if !seen.insert(current) {
                 return true;
             }
@@ -474,6 +476,24 @@ mod tests {
                 }
             )
             .is_err()
+        );
+
+        // Acyclic link chains longer than 8 hops still resolve consistently.
+        let mut chain = Highlights::with_defaults();
+        for pair in VALID_HIGHLIGHT_GROUPS[..11].windows(2) {
+            chain
+                .set(
+                    pair[0],
+                    Highlight {
+                        link: Some(pair[1].to_string()),
+                        ..Highlight::default()
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            chain.resolve(VALID_HIGHLIGHT_GROUPS[0]),
+            chain.resolve(VALID_HIGHLIGHT_GROUPS[10])
         );
     }
 }

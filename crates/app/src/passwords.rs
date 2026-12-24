@@ -45,7 +45,13 @@ pub fn fetch_credentials(
     custom_cmd: Option<&str>,
 ) -> Result<PasswordEntry, String> {
     let host = host.trim();
-    if host.is_empty() || host.starts_with('-') {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.contains('/')
+        || host.contains('\\')
+        || host.contains("..")
+        || host.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
         return Err("Invalid host for password lookup".to_string());
     }
 
@@ -53,7 +59,7 @@ pub fn fetch_credentials(
         PasswordProvider::Auto => Err("No password CLI provider resolved".to_string()),
         PasswordProvider::Rbw => fetch_rbw(host),
         PasswordProvider::Pass => fetch_and_parse(
-            Command::new("pass").args(["show", host]),
+            Command::new("pass").args(["show", "--", host]),
             "pass",
             host,
         ),
@@ -64,8 +70,11 @@ pub fn fetch_credentials(
                 .ok_or_else(|| {
                     "Set b.opt.password_db to your .kdbx file path for keepassxc".to_string()
                 })?;
+            if db_path.starts_with('-') {
+                return Err("Invalid b.opt.password_db path (cannot start with '-')".to_string());
+            }
             let mut cmd = Command::new("keepassxc-cli");
-            cmd.args(["show", "-s", db_path, host]);
+            cmd.args(["show", "-s", "--", db_path, host]);
             match run_command_bounded(&mut cmd, "keepassxc-cli") {
                 Ok(stdout) => parse_credential_output(&stdout)
                     .ok_or_else(|| format!("No password found for {host}")),
@@ -81,7 +90,7 @@ pub fn fetch_credentials(
             host,
         ),
         PasswordProvider::Bw => fetch_and_parse(
-            Command::new("bw").args(["get", "password", host]),
+            Command::new("bw").args(["get", "password", "--", host]),
             "bw",
             host,
         ),
@@ -102,6 +111,68 @@ pub fn fetch_credentials(
         }
     }
 }
+
+const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
+    if (!el || el.disabled || el.readOnly) return false;
+    if (typeof el.checkVisibility === "function" && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+      return false;
+    }
+    var style = window.getComputedStyle(el);
+    var opacity = parseFloat(style.opacity || "1");
+    var clipPath = (style.clipPath || "").toLowerCase();
+    var clip = (style.clip || "").toLowerCase();
+    if (
+      style.visibility === "hidden" ||
+      style.display === "none" ||
+      isNaN(opacity) || opacity < 0.1 ||
+      style.pointerEvents === "none" ||
+      clipPath.indexOf("inset(100%") !== -1 ||
+      clipPath.indexOf("inset(50%") !== -1 ||
+      clipPath.indexOf("circle(0") !== -1 ||
+      clip.indexOf("rect(0px, 0px, 0px, 0px)") !== -1
+    ) {
+      return false;
+    }
+    var rect = el.getBoundingClientRect();
+    return (
+      rect.width >= 10 &&
+      rect.height >= 10 &&
+      rect.bottom > 0 &&
+      rect.right > 0 &&
+      rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
+      rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
+    );
+  }
+
+  function hasCrossOriginFormAction(el) {
+    if (!el || !el.form) return false;
+    var checkUrl = function(raw) {
+      if (!raw || !raw.trim()) return false;
+      try {
+        return new URL(raw, window.location.href).origin !== window.location.origin;
+      } catch (_) {
+        return true;
+      }
+    };
+    if (checkUrl(el.form.getAttribute("action"))) return true;
+    var submitters = el.form.querySelectorAll('button[formaction], input[formaction]');
+    for (var k = 0; k < submitters.length; k++) {
+      if (checkUrl(submitters[k].getAttribute("formaction"))) return true;
+    }
+    return false;
+  }
+
+  function setNativeValue(el, value) {
+    var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
+    if (desc && desc.set) {
+      desc.set.call(el, value);
+    } else {
+      el.value = value;
+    }
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+"#;
 
 /// Builds JS that fills username and/or password fields using native value
 /// setters so React/Vue-controlled inputs update cleanly.
@@ -131,50 +202,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
   var fillPass = {fill_password};
   var fillUser = {fill_user};
 
-  function isVisible(el) {{
-    if (!el || el.disabled || el.readOnly) return false;
-    if (typeof el.checkVisibility === "function" && !el.checkVisibility({{ checkOpacity: true, checkVisibilityCSS: true }})) {{
-      return false;
-    }}
-    var style = window.getComputedStyle(el);
-    var opacity = parseFloat(style.opacity || "1");
-    var clipPath = (style.clipPath || "").toLowerCase();
-    var clip = (style.clip || "").toLowerCase();
-    if (
-      style.visibility === "hidden" ||
-      style.display === "none" ||
-      isNaN(opacity) || opacity < 0.1 ||
-      style.pointerEvents === "none" ||
-      clipPath.indexOf("inset(100%") !== -1 ||
-      clipPath.indexOf("inset(50%") !== -1 ||
-      clipPath.indexOf("circle(0") !== -1 ||
-      clip.indexOf("rect(0px, 0px, 0px, 0px)") !== -1
-    ) {{
-      return false;
-    }}
-    var rect = el.getBoundingClientRect();
-    return (
-      rect.width >= 10 &&
-      rect.height >= 10 &&
-      rect.bottom > 0 &&
-      rect.right > 0 &&
-      rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
-      rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
-    );
-  }}
-
-  function hasCrossOriginFormAction(el) {{
-    if (!el || !el.form) return false;
-    var rawAction = el.form.getAttribute("action");
-    if (!rawAction || !rawAction.trim()) return false;
-    try {{
-      var resolved = new URL(rawAction, window.location.href);
-      return resolved.origin !== window.location.origin;
-    }} catch (_) {{
-      return true;
-    }}
-  }}
-
+{PASSWORD_FORM_HELPERS_JS}
   function isUsernameCandidate(el) {{
     if (!isVisible(el)) return false;
     if ((el.tagName || "").toLowerCase() !== "input") return false;
@@ -182,17 +210,6 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
     if (!rawType) return true;
     var t = rawType.toLowerCase();
     return t === "text" || t === "email" || t === "tel";
-  }}
-
-  function setNativeValue(el, value) {{
-    var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
-    if (desc && desc.set) {{
-      desc.set.call(el, value);
-    }} else {{
-      el.value = value;
-    }}
-    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
-    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
   }}
 
   function findPrecedingUser(pwInput) {{
@@ -287,48 +304,7 @@ pub fn fill_generated_password_js(password: &str) -> String {
     format!(
         r#"(function() {{
   var pw = {pass_lit};
-  function isVisible(el) {{
-    if (!el || el.disabled || el.readOnly) return false;
-    if (typeof el.checkVisibility === "function" && !el.checkVisibility({{ checkOpacity: true, checkVisibilityCSS: true }})) {{
-      return false;
-    }}
-    var style = window.getComputedStyle(el);
-    var opacity = parseFloat(style.opacity || "1");
-    var clipPath = (style.clipPath || "").toLowerCase();
-    var clip = (style.clip || "").toLowerCase();
-    if (
-      style.visibility === "hidden" ||
-      style.display === "none" ||
-      isNaN(opacity) || opacity < 0.1 ||
-      style.pointerEvents === "none" ||
-      clipPath.indexOf("inset(100%") !== -1 ||
-      clipPath.indexOf("inset(50%") !== -1 ||
-      clipPath.indexOf("circle(0") !== -1 ||
-      clip.indexOf("rect(0px, 0px, 0px, 0px)") !== -1
-    ) {{
-      return false;
-    }}
-    var rect = el.getBoundingClientRect();
-    return (
-      rect.width >= 10 &&
-      rect.height >= 10 &&
-      rect.bottom > 0 &&
-      rect.right > 0 &&
-      rect.top < (window.innerHeight || document.documentElement.clientHeight || 0) &&
-      rect.left < (window.innerWidth || document.documentElement.clientWidth || 0)
-    );
-  }}
-  function hasCrossOriginFormAction(el) {{
-    if (!el || !el.form) return false;
-    var rawAction = el.form.getAttribute("action");
-    if (!rawAction || !rawAction.trim()) return false;
-    try {{
-      var resolved = new URL(rawAction, window.location.href);
-      return resolved.origin !== window.location.origin;
-    }} catch (_) {{
-      return true;
-    }}
-  }}
+{PASSWORD_FORM_HELPERS_JS}
   var inputs = document.querySelectorAll('input[type="password"]');
   var primary = null;
   for (var i = 0; i < inputs.length; i++) {{
@@ -345,31 +321,24 @@ pub fn fill_generated_password_js(password: &str) -> String {
     pw = "";
     return "cross_origin_form";
   }}
-  var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
   var scope = primary.form ? primary.form.querySelectorAll('input[type="password"]') : [primary];
-  var filled = false;
+  var filledCount = 0;
   for (var j = 0; j < scope.length; j++) {{
     var el = scope[j];
     if (!isVisible(el) || hasCrossOriginFormAction(el)) continue;
-    if (desc && desc.set) {{
-      desc.set.call(el, pw);
-    }} else {{
-      el.value = pw;
-    }}
-    el.dispatchEvent(new Event("input", {{ bubbles: true }}));
-    el.dispatchEvent(new Event("change", {{ bubbles: true }}));
-    filled = true;
-    if (!primary.form || j >= 1) break;
+    setNativeValue(el, pw);
+    filledCount++;
+    if (!primary.form || filledCount >= 2) break;
   }}
   pw = "";
-  return filled ? "filled" : "no_form";
+  return filledCount > 0 ? "filled" : "no_form";
 }})();"#
     )
 }
 
 fn fetch_rbw(host: &str) -> Result<PasswordEntry, String> {
     let mut full_cmd = Command::new("rbw");
-    full_cmd.args(["get", "--full", host]);
+    full_cmd.args(["get", "--full", "--", host]);
     match run_command_bounded(&mut full_cmd, "rbw") {
         Ok(stdout) => {
             if let Some(entry) = parse_credential_output(&stdout) {
@@ -387,7 +356,7 @@ fn fetch_rbw(host: &str) -> Result<PasswordEntry, String> {
         }
     }
 
-    fetch_and_parse(Command::new("rbw").args(["get", host]), "rbw", host)
+    fetch_and_parse(Command::new("rbw").args(["get", "--", host]), "rbw", host)
 }
 
 fn fetch_and_parse(cmd: &mut Command, tool_name: &str, host: &str) -> Result<PasswordEntry, String> {

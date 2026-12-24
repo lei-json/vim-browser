@@ -18,7 +18,7 @@ use gtk4::{
 use crate::downloads::{DownloadItem, DownloadState};
 
 const SIDEBAR_WIDTH: i32 = 340;
-const SIDEBAR_HISTORY_LIMIT: usize = 200;
+pub const SIDEBAR_HISTORY_LIMIT: usize = 200;
 
 const CYAN: &str = "#67d9f0";
 const GREEN: &str = "#a6e32d";
@@ -253,43 +253,32 @@ impl Sidebar {
 
         match data {
             SidebarData::Bookmarks(items) => {
-                let total = items.len();
-                let filtered = filter_bookmarks(&items, query);
-                let header = if query.is_empty() {
-                    format!("bookmarks ({total})")
-                } else {
-                    format!("bookmarks ({}/{total})", filtered.len())
-                };
+                let filtered: Vec<&BookmarkEntry> = items
+                    .iter()
+                    .filter(|b| matches_query(query, &b.title, &b.url))
+                    .collect();
+                let header = format_section_header("bookmarks", filtered.len(), items.len(), query);
                 self.header_label.set_markup(&span(PURPLE, true, &header));
                 let groups = group_bookmarks_by_host(&filtered);
                 if groups.is_empty() {
-                    let msg = if query.is_empty() {
-                        "No bookmarks yet (press Ctrl+d)"
-                    } else {
-                        "No matching bookmarks"
-                    };
-                    self.append_row(
-                        &span(FG_COMMENT, false, msg),
-                        SidebarEntry::Static,
+                    self.append_empty_row(
                         &mut entries,
-                        false,
+                        query,
+                        "No bookmarks yet (press Ctrl+d)",
+                        "No matching bookmarks",
                     );
                 } else {
                     for (host, list) in groups {
                         let key = format!("b:{host}");
                         let is_collapsed = query.is_empty() && collapsed.contains(&key);
-                        let glyph = if is_collapsed { "▸" } else { "▾" };
-                        let group_markup = format!(
-                            "{} {} {}",
-                            span(FG_PUNCT, false, glyph),
-                            span(PURPLE, true, &host),
-                            span(AMBER, false, &format!("({})", list.len())),
-                        );
-                        self.append_row(
-                            &group_markup,
-                            SidebarEntry::Group { key },
+                        self.append_group_row(
                             &mut entries,
-                            true,
+                            key,
+                            is_collapsed,
+                            &host,
+                            PURPLE,
+                            list.len(),
+                            AMBER,
                         );
                         if !is_collapsed {
                             let last_idx = list.len().saturating_sub(1);
@@ -313,44 +302,33 @@ impl Sidebar {
                 }
             }
             SidebarData::History(items) => {
-                let total = items.len();
-                let filtered = filter_history(&items, query);
-                let header = if query.is_empty() {
-                    format!("history ({total})")
-                } else {
-                    format!("history ({}/{total})", filtered.len())
-                };
+                let filtered: Vec<&HistoryEntry> = items
+                    .iter()
+                    .filter(|h| matches_query(query, &h.title, &h.url))
+                    .collect();
+                let header = format_section_header("history", filtered.len(), items.len(), query);
                 self.header_label.set_markup(&span(PURPLE, true, &header));
                 let now = unix_now();
                 let groups = group_history_by_recency(&filtered, now);
                 if groups.is_empty() {
-                    let msg = if query.is_empty() {
-                        "No history yet"
-                    } else {
-                        "No matching history"
-                    };
-                    self.append_row(
-                        &span(FG_COMMENT, false, msg),
-                        SidebarEntry::Static,
+                    self.append_empty_row(
                         &mut entries,
-                        false,
+                        query,
+                        "No history yet",
+                        "No matching history",
                     );
                 } else {
                     for (bucket, list) in groups {
                         let key = format!("h:{bucket}");
                         let is_collapsed = query.is_empty() && collapsed.contains(&key);
-                        let glyph = if is_collapsed { "▸" } else { "▾" };
-                        let group_markup = format!(
-                            "{} {} {}",
-                            span(FG_PUNCT, false, glyph),
-                            span(AMBER, true, bucket),
-                            span(FG_COMMENT, false, &format!("({})", list.len())),
-                        );
-                        self.append_row(
-                            &group_markup,
-                            SidebarEntry::Group { key },
+                        self.append_group_row(
                             &mut entries,
-                            true,
+                            key,
+                            is_collapsed,
+                            bucket,
+                            AMBER,
+                            list.len(),
+                            FG_COMMENT,
                         );
                         if !is_collapsed {
                             let last_idx = list.len().saturating_sub(1);
@@ -459,13 +437,11 @@ impl Sidebar {
                 }
             }
             SidebarData::Downloads { dir, items } => {
-                let total = items.len();
-                let filtered = filter_downloads(&items, query);
-                let header = if query.is_empty() {
-                    format!("downloads ({total})")
-                } else {
-                    format!("downloads ({}/{total})", filtered.len())
-                };
+                let filtered: Vec<&DownloadItem> = items
+                    .iter()
+                    .filter(|d| matches_query(query, &d.filename, &d.dest.to_string_lossy()))
+                    .collect();
+                let header = format_section_header("downloads", filtered.len(), items.len(), query);
                 self.header_label.set_markup(&span(PURPLE, true, &header));
                 let dir_str = dir.to_string_lossy();
                 self.append_row(
@@ -480,38 +456,29 @@ impl Sidebar {
                 );
                 let groups = group_downloads_by_state(&filtered);
                 if groups.is_empty() {
-                    let msg = if query.is_empty() {
-                        "No downloads yet"
-                    } else {
-                        "No matching downloads"
-                    };
-                    self.append_row(
-                        &span(FG_COMMENT, false, msg),
-                        SidebarEntry::Static,
+                    self.append_empty_row(
                         &mut entries,
-                        false,
+                        query,
+                        "No downloads yet",
+                        "No matching downloads",
                     );
                 } else {
                     for (bucket, list) in groups {
                         let key = format!("d:{bucket}");
                         let is_collapsed = query.is_empty() && collapsed.contains(&key);
-                        let glyph = if is_collapsed { "▸" } else { "▾" };
                         let bucket_color = match bucket {
                             "active" => AMBER,
                             "finished" => GREEN,
                             _ => PINK,
                         };
-                        let group_markup = format!(
-                            "{} {} {}",
-                            span(FG_PUNCT, false, glyph),
-                            span(bucket_color, true, bucket),
-                            span(FG_COMMENT, false, &format!("({})", list.len())),
-                        );
-                        self.append_row(
-                            &group_markup,
-                            SidebarEntry::Group { key },
+                        self.append_group_row(
                             &mut entries,
-                            true,
+                            key,
+                            is_collapsed,
+                            bucket,
+                            bucket_color,
+                            list.len(),
+                            FG_COMMENT,
                         );
                         if !is_collapsed {
                             let last_idx = list.len().saturating_sub(1);
@@ -569,8 +536,36 @@ impl Sidebar {
         }
     }
 
-    pub fn history_limit() -> usize {
-        SIDEBAR_HISTORY_LIMIT
+    fn append_empty_row(
+        &self,
+        entries: &mut Vec<SidebarEntry>,
+        query: &str,
+        empty_msg: &str,
+        no_match_msg: &str,
+    ) {
+        let msg = if query.is_empty() { empty_msg } else { no_match_msg };
+        self.append_row(&span(FG_COMMENT, false, msg), SidebarEntry::Static, entries, false);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn append_group_row(
+        &self,
+        entries: &mut Vec<SidebarEntry>,
+        key: String,
+        is_collapsed: bool,
+        label: &str,
+        label_color: &str,
+        count: usize,
+        count_color: &str,
+    ) {
+        let glyph = if is_collapsed { "▸" } else { "▾" };
+        let group_markup = format!(
+            "{} {} {}",
+            span(FG_PUNCT, false, glyph),
+            span(label_color, true, label),
+            span(count_color, false, &format!("({count})")),
+        );
+        self.append_row(&group_markup, SidebarEntry::Group { key }, entries, true);
     }
 
     fn append_row(
@@ -632,32 +627,19 @@ fn display_title<'a>(title: &'a str, url: &'a str) -> &'a str {
     if trimmed.is_empty() { url } else { trimmed }
 }
 
+fn format_section_header(label: &str, filtered: usize, total: usize, query: &str) -> String {
+    if query.is_empty() {
+        format!("{label} ({total})")
+    } else {
+        format!("{label} ({filtered}/{total})")
+    }
+}
+
 fn matches_query(query: &str, primary: &str, secondary: &str) -> bool {
     if query.is_empty() {
         return true;
     }
     fuzzy_score(query, primary).is_some() || fuzzy_score(query, secondary).is_some()
-}
-
-fn filter_bookmarks<'a>(items: &'a [BookmarkEntry], query: &str) -> Vec<&'a BookmarkEntry> {
-    items
-        .iter()
-        .filter(|b| matches_query(query, &b.title, &b.url))
-        .collect()
-}
-
-fn filter_history<'a>(items: &'a [HistoryEntry], query: &str) -> Vec<&'a HistoryEntry> {
-    items
-        .iter()
-        .filter(|h| matches_query(query, &h.title, &h.url))
-        .collect()
-}
-
-fn filter_downloads<'a>(items: &'a [DownloadItem], query: &str) -> Vec<&'a DownloadItem> {
-    items
-        .iter()
-        .filter(|d| matches_query(query, &d.filename, &d.dest.to_string_lossy()))
-        .collect()
 }
 
 fn group_bookmarks_by_host<'a>(
@@ -746,7 +728,7 @@ mod tests {
 
     #[test]
     fn groups_and_filters_bookmarks_history_and_downloads() {
-        let bms = vec![
+        let bms = [
             BookmarkEntry {
                 id: 1,
                 url: "https://example.com/a".into(),
@@ -766,7 +748,10 @@ mod tests {
                 created_at: 3,
             },
         ];
-        let bm_filtered = filter_bookmarks(&bms, "rust");
+        let bm_filtered: Vec<_> = bms
+            .iter()
+            .filter(|b| matches_query("rust", &b.title, &b.url))
+            .collect();
         assert_eq!(bm_filtered.len(), 1);
         assert_eq!(bm_filtered[0].title, "Rust");
 
@@ -776,7 +761,7 @@ mod tests {
         assert_eq!(grouped.get("rust-lang.org").map(Vec::len), Some(1));
 
         let now = 1_000_000;
-        let hist = vec![
+        let hist = [
             HistoryEntry {
                 id: 1,
                 url: "https://a.example".into(),
@@ -806,9 +791,14 @@ mod tests {
         let buckets = group_history_by_recency(&hist_refs, now);
         let names: Vec<_> = buckets.iter().map(|(n, _)| *n).collect();
         assert_eq!(names, vec!["last_hour", "today", "this_week", "older"]);
-        assert_eq!(filter_history(&hist, "gam").len(), 1);
+        assert_eq!(
+            hist.iter()
+                .filter(|h| matches_query("gam", &h.title, &h.url))
+                .count(),
+            1
+        );
 
-        let dls = vec![
+        let dls = [
             DownloadItem {
                 filename: "clip.mp4".into(),
                 dest: PathBuf::from("/tmp/clip.mp4"),
@@ -825,7 +815,10 @@ mod tests {
                 state: DownloadState::Failed("network error".into()),
             },
         ];
-        let dl_filtered = filter_downloads(&dls, "pdf");
+        let dl_filtered: Vec<_> = dls
+            .iter()
+            .filter(|d| matches_query("pdf", &d.filename, &d.dest.to_string_lossy()))
+            .collect();
         assert_eq!(dl_filtered.len(), 1);
         assert_eq!(dl_filtered[0].filename, "notes.pdf");
 

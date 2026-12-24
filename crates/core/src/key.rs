@@ -42,7 +42,6 @@ pub enum Key {
     PageUp,
     PageDown,
     F(u8),
-    Named(String),
 }
 
 impl fmt::Display for Key {
@@ -64,7 +63,6 @@ impl fmt::Display for Key {
             Key::PageUp => f.write_str("PageUp"),
             Key::PageDown => f.write_str("PageDown"),
             Key::F(n) => write!(f, "F{n}"),
-            Key::Named(name) => f.write_str(name),
         }
     }
 }

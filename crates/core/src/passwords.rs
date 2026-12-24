@@ -138,7 +138,7 @@ pub fn generate_password(len: usize) -> io::Result<String> {
         out.swap(i, j);
     }
 
-    Ok(String::from_utf8(out).expect("password alphabet is pure ASCII"))
+    Ok(out.into_iter().map(char::from).collect())
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -175,7 +175,6 @@ pub fn parse_credential_output(raw: &str) -> Option<PasswordEntry> {
     let start = lines.iter().position(|line| !line.is_empty())?;
     let lines = &lines[start..];
 
-    let mut kv_user: Option<String> = None;
     let mut kv_pass_idx: Option<usize> = None;
     let mut kv_pass: Option<String> = None;
     let mut first_user: Option<String> = None;
@@ -191,12 +190,6 @@ pub fn parse_credential_output(raw: &str) -> Option<PasswordEntry> {
                     let trimmed = value.trim();
                     if !trimmed.is_empty() {
                         first_user = Some(trimmed.to_string());
-                    }
-                }
-                if kv_user.is_none() {
-                    let trimmed = value.trim();
-                    if !trimmed.is_empty() {
-                        kv_user = Some(trimmed.to_string());
                     }
                 }
             }
@@ -223,12 +216,12 @@ pub fn parse_credential_output(raw: &str) -> Option<PasswordEntry> {
             };
             is_known_credential_header_key(key)
         });
-        if kv_user.is_some() || pass_idx == 0 || preceded_by_headers {
+        if first_user.is_some() || pass_idx == 0 || preceded_by_headers {
             if pass_val.is_empty() {
                 return None;
             }
             return Some(PasswordEntry {
-                username: kv_user.unwrap_or_default(),
+                username: first_user.unwrap_or_default(),
                 password: pass_val,
             });
         }
