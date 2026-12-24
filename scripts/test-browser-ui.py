@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Drive vim-browser with real GTK key events in a disposable profile."""
+import os
+import signal
+import socket
+import sqlite3
+import struct
+import subprocess
+import tempfile
+import threading
+import time
+from contextlib import ExitStack, closing
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import websocket
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Page(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b'<title>Fixture</title><form><input name=user><input type=password></form>')
+
+    def log_message(self, *_):
+        pass
+
+
+def wait_for(predicate, description):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if predicate():
+            print("PASS", description, flush=True)
+            return
+        time.sleep(0.05)
+    raise AssertionError(description)
+
+
+def stop(process):
+    if process.poll() is not None:
+        return
+    os.killpg(process.pid, signal.SIGTERM)
+    try:
+        process.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+
+
+def run(stack, home):
+    server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    stack.callback(server.shutdown)
+    url = f"http://127.0.0.1:{server.server_port}"
+    env = dict(os.environ, HOME=str(home), GDK_BACKEND="broadway")
+    for key in ("CONFIG_HOME", "DATA_HOME", "CACHE_HOME", "DOWNLOAD_DIR", "RUNTIME_DIR"):
+        folder = home / key
+        folder.mkdir(mode=0o700)
+        env["XDG_" + key] = str(folder)
+    config = home / "CONFIG_HOME/vim-browser"
+    config.mkdir(mode=0o700)
+    (config / "init.lua").write_text(f'b.opt.home_url = "{url}/start"\nb.opt.block_enabled = false\n')
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env["BROADWAY_DISPLAY"] = ":1"
+    display = subprocess.Popen(["gtk4-broadwayd", "-a", "127.0.0.1", "-p", str(port), ":1"], env=env, start_new_session=True)
+    stack.callback(stop, display)
+    wait_for(lambda: (home / "RUNTIME_DIR/broadway2.socket").exists(), "isolated GTK display")
+    ws = stack.enter_context(closing(websocket.create_connection(
+        f"ws://127.0.0.1:{port}/socket", subprotocols=["broadway"], timeout=3)))
+    ws.send_binary(struct.pack(">6i", 12, 0, 0, 1280, 800, 1))
+    app = subprocess.Popen(["dbus-run-session", "--", ROOT / "target/debug/vim-browser"], env=env, start_new_session=True)
+    stack.callback(stop, app)
+    db = home / "DATA_HOME/vim-browser/history.sqlite3"
+    wait_for(db.exists, "profile created")
+    conn = stack.enter_context(closing(sqlite3.connect(f"file:{db}?mode=ro", uri=True)))
+
+    def rows(table):
+        return [r[0] for r in conn.execute(f"SELECT url FROM {table}")]
+
+    def keys(sequence):
+        for ch in sequence:
+            key = {"\n": 65293, "\x1b": 65307}.get(ch, ord(ch))
+            for event in (7, 8):
+                ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, 0))
+            time.sleep(.015)
+
+    wait_for(lambda: url + "/start" in rows("history"), "startup page loaded")
+    keys(f":open {url}/book\n")
+    wait_for(lambda: url + "/book" in rows("history"), ":open loaded the second page")
+    keys(":bookmark\n")
+    wait_for(lambda: rows("bookmarks") == [url + "/book"], ":bookmark saved the active URL")
+    keys(":history clear\n")
+    wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
+    keys(":q\n")
+    if app.wait(timeout=8) != 0:
+        raise AssertionError("browser exited abnormally")
+
+
+if __name__ == "__main__":
+    with ExitStack() as stack:
+        run(stack, Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT / "target"))))
