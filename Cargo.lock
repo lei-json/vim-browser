@@ -98,6 +98,7 @@ dependencies = [
 name = "browser-core"
 version = "0.1.5"
 dependencies = [
+ "libc",
  "mlua",
  "rusqlite",
 ]
