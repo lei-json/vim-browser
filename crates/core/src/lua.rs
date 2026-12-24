@@ -649,6 +649,7 @@ impl BrowserRuntime {
             ParsedCommand::Bookmark => self.push_effect(HostEffect::BookmarkPage),
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
             ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
+            ParsedCommand::ToggleSpellcheck => self.push_effect(HostEffect::ToggleSpellcheck),
             ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
             ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
             ParsedCommand::WhichKey => self.push_effect(HostEffect::ToggleWhichKey),
@@ -883,6 +884,7 @@ impl BrowserRuntime {
                     "firefox_defaults" => Value::Boolean(o.firefox_defaults),
                     "quit_shortcut" => Value::Boolean(o.quit_shortcut),
                     "auto_update_filters" => Value::Boolean(o.auto_update_filters),
+                    "spellcheck" => Value::Boolean(o.spellcheck),
                     "autoplay" => Value::Boolean(o.autoplay),
                     "js_enabled" => Value::Boolean(o.js_enabled),
                     "block_enabled" => Value::Boolean(o.block_enabled),
@@ -974,6 +976,7 @@ impl BrowserRuntime {
                     "auto_update_filters" => {
                         state.options.auto_update_filters = expect_bool(val, "auto_update_filters")?;
                     }
+                    "spellcheck" => state.options.spellcheck = expect_bool(val, "spellcheck")?,
                     "autoplay" => state.options.autoplay = expect_bool(val, "autoplay")?,
                     "js_enabled" => state.options.js_enabled = expect_bool(val, "js_enabled")?,
                     "block_enabled" => {
@@ -2021,6 +2024,24 @@ mod tests {
             (KeyHandleResult::Matched, vec![HostEffect::ToggleReader])
         );
 
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn toggles_spellcheck_and_reads_privacy_options() {
+        let paths = temp_paths("spell");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.load_lua(r#"
+            assert(not b.opt.spellcheck and not b.opt.auto_update_filters)
+            b.opt.spellcheck = true
+            b.opt.auto_update_filters = true
+            b.opt.cookie_block_hosts = {"Ads.Example"}
+            assert(b.opt.cookie_block_hosts[1] == "ads.example")
+            assert(not pcall(function() b.opt.cookie_block_hosts = {"*.example"} end))
+        "#, "options.lua").unwrap();
+        assert!(rt.options().spellcheck && rt.options().auto_update_filters);
+        assert_eq!(rt.run_command(":spell").1, vec![HostEffect::ToggleSpellcheck]);
+        assert!(rt.run_command(":spell bad").0.is_err());
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 

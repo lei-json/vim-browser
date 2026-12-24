@@ -153,6 +153,9 @@ fn main() {
         };
         let opts = runtime_ref.options();
         if !configured_ref.replace(true) {
+            if let Some(context) = webkit6::WebContext::default() {
+                context.set_spell_checking_enabled(opts.spellcheck);
+            }
             let paths = runtime_ref.paths();
             blocking::sync_shield_disabled_file(&history_ref, &paths.shield_disabled_file);
             let ext_active = blocking::configure_web_context(

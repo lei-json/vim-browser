@@ -53,6 +53,7 @@ pub enum ParsedCommand {
     Bookmark,
     Source,
     Reader,
+    ToggleSpellcheck,
     DevTools,
     Password(PasswordMode),
     WhichKey,
@@ -342,6 +343,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
+        "spell" if rest.is_empty() => Ok(ParsedCommand::ToggleSpellcheck),
+        "spell" => Err(CommandParseError::InvalidArg { cmd: "spell", detail: "expected no arguments".into() }),
         "devtools" => {
             if rest.is_empty() {
                 Ok(ParsedCommand::DevTools)

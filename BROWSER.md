@@ -88,3 +88,5 @@ The GTK4 shell implements tabs, popup routing, container badges, multi-window se
 Set `b.opt.auto_update_filters = true` to check for daily filter updates. The browser checks once a minute while a normal window has a normal tab and blocking is enabled. A failed download can retry after an hour. The default is off. Use `:shield update` for an immediate refresh.
 
 Set `b.opt.cookie_block_hosts = { "tracker.example" }` and restart to suppress outgoing HTTP cookies for exact destination hosts. List subdomains separately. This rule remains active with shields off. It does not erase cookies or stop page scripts from accessing them. Use the global `cookie_policy` for storage restrictions.
+
+`:spell` toggles WebKit spellchecking across all windows. Bind `toggle_spellcheck`, or set `b.opt.spellcheck = true` to enable it at startup and on `:source`. Install an Enchant dictionary for your language.
