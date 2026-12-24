@@ -1,6 +1,6 @@
 # Maintainer: jasonlei
 pkgname=vim-browser
-pkgver=0.1.3
+pkgver=0.1.4
 pkgrel=1
 pkgdesc="Minimal Wayland/GTK4/WebKitGTK browser with LuaJIT config and native adblocking"
 arch=('x86_64')
@@ -18,7 +18,7 @@ optdepends=(
 )
 options=('!debug')
 source=("${pkgname}-${pkgver}.tar.gz::https://github.com/lei-json/vim-browser/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('27bace2d23625d2d4e79da864cef2696d0e93f2c475f3985dbf3bbe010f87248')
+sha256sums=('6011d220b0021bda7dd4ec6c49c84e61e3a6841b91ad20e3a06f36b495bedae8')
 
 prepare() {
   cd "${srcdir}/${pkgname}-${pkgver}"
