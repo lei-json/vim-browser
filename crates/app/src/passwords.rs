@@ -144,20 +144,47 @@ const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
     );
   }
 
+  var inputFormGetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "form");
+  var buttonFormGetter = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "form");
+  var tagGetter = Object.getOwnPropertyDescriptor(Element.prototype, "tagName");
+  var getAttr = Element.prototype.getAttribute;
+  var docQueryAll = Document.prototype.querySelectorAll;
+  var elemQueryAll = Element.prototype.querySelectorAll;
+
+  function getOwnerForm(node) {
+    if (!node) return null;
+    var tag = ((tagGetter && tagGetter.get) ? tagGetter.get.call(node) : "").toUpperCase();
+    var desc = tag === "BUTTON" ? buttonFormGetter : inputFormGetter;
+    return (desc && desc.get) ? desc.get.call(node) : null;
+  }
+
+  function matchesExpectedOrigin(expectedOrigin) {
+    if (!expectedOrigin) return false;
+    try {
+      return window.location.origin !== "null" && window.location.origin === new URL(expectedOrigin).origin;
+    } catch (_) {
+      return false;
+    }
+  }
+
   function hasCrossOriginFormAction(el) {
-    if (!el || !el.form) return false;
+    var form = getOwnerForm(el);
+    if (!form) return false;
+    var baseUri = document.baseURI || window.location.href;
     var checkUrl = function(raw) {
       if (!raw || !raw.trim()) return false;
       try {
-        return new URL(raw, window.location.href).origin !== window.location.origin;
+        return new URL(raw, baseUri).origin !== window.location.origin;
       } catch (_) {
         return true;
       }
     };
-    if (checkUrl(el.form.getAttribute("action"))) return true;
-    var submitters = el.form.querySelectorAll('button[formaction], input[formaction]');
+    if (checkUrl(getAttr.call(form, "action"))) return true;
+    var submitters = docQueryAll.call(document, 'button[formaction], input[formaction]');
     for (var k = 0; k < submitters.length; k++) {
-      if (checkUrl(submitters[k].getAttribute("formaction"))) return true;
+      var sub = submitters[k];
+      if (getOwnerForm(sub) !== form) continue;
+      if (checkUrl(getAttr.call(sub, "formaction"))) return true;
     }
     return false;
   }
@@ -176,7 +203,8 @@ const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
 
 /// Builds JS that fills username and/or password fields using native value
 /// setters so React/Vue-controlled inputs update cleanly.
-pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
+pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &str) -> String {
+    let origin_lit = js_string_literal(expected_origin);
     let user_lit = js_string_literal(&entry.username);
     let pass_lit = match mode {
         PasswordMode::Fill => js_string_literal(&entry.password),
@@ -197,23 +225,31 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
 
     format!(
         r#"(function() {{
+  var expectedOrigin = {origin_lit};
   var user = {user_lit};
   var pass = {pass_lit};
   var fillPass = {fill_password};
   var fillUser = {fill_user};
 
 {PASSWORD_FORM_HELPERS_JS}
+  if (!matchesExpectedOrigin(expectedOrigin)) {{
+    user = "";
+    pass = "";
+    return "origin_changed";
+  }}
+
   function isUsernameCandidate(el) {{
     if (!isVisible(el)) return false;
     if ((el.tagName || "").toLowerCase() !== "input") return false;
-    var rawType = el.getAttribute("type");
+    var rawType = getAttr.call(el, "type");
     if (!rawType) return true;
     var t = rawType.toLowerCase();
     return t === "text" || t === "email" || t === "tel";
   }}
 
   function findPrecedingUser(pwInput) {{
-    var scope = pwInput.form ? pwInput.form.elements : document.querySelectorAll("input");
+    var pwForm = getOwnerForm(pwInput);
+    var scope = pwForm ? elemQueryAll.call(pwForm, "input") : docQueryAll.call(document, "input");
     var seenPw = false;
     for (var i = scope.length - 1; i >= 0; i--) {{
       var el = scope[i];
@@ -223,8 +259,8 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
       }}
       if (seenPw && isUsernameCandidate(el)) return el;
     }}
-    if (pwInput.form) {{
-      var all = document.querySelectorAll("input");
+    if (pwForm) {{
+      var all = docQueryAll.call(document, "input");
       seenPw = false;
       for (var j = all.length - 1; j >= 0; j--) {{
         if (all[j] === pwInput) {{
@@ -246,7 +282,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
       'input[type="text"]'
     ];
     for (var s = 0; s < selectors.length; s++) {{
-      var nodes = document.querySelectorAll(selectors[s]);
+      var nodes = docQueryAll.call(document, selectors[s]);
       for (var i = 0; i < nodes.length; i++) {{
         if (isUsernameCandidate(nodes[i])) return nodes[i];
       }}
@@ -254,7 +290,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
     return null;
   }}
 
-  var pwInputs = document.querySelectorAll('input[type="password"]');
+  var pwInputs = docQueryAll.call(document, 'input[type="password"]');
   var pwInput = null;
   for (var i = 0; i < pwInputs.length; i++) {{
     if (isVisible(pwInputs[i])) {{
@@ -299,13 +335,19 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode) -> String {
 }
 
 /// Builds JS that fills visible same-origin password inputs with a newly generated password.
-pub fn fill_generated_password_js(password: &str) -> String {
+pub fn fill_generated_password_js(password: &str, expected_origin: &str) -> String {
+    let origin_lit = js_string_literal(expected_origin);
     let pass_lit = js_string_literal(password);
     format!(
         r#"(function() {{
+  var expectedOrigin = {origin_lit};
   var pw = {pass_lit};
 {PASSWORD_FORM_HELPERS_JS}
-  var inputs = document.querySelectorAll('input[type="password"]');
+  if (!matchesExpectedOrigin(expectedOrigin)) {{
+    pw = "";
+    return "origin_changed";
+  }}
+  var inputs = docQueryAll.call(document, 'input[type="password"]');
   var primary = null;
   for (var i = 0; i < inputs.length; i++) {{
     if (isVisible(inputs[i])) {{
@@ -321,19 +363,25 @@ pub fn fill_generated_password_js(password: &str) -> String {
     pw = "";
     return "cross_origin_form";
   }}
-  var scope = primary.form ? primary.form.querySelectorAll('input[type="password"]') : [primary];
+  var primaryForm = getOwnerForm(primary);
+  var scope = primaryForm ? elemQueryAll.call(primaryForm, 'input[type="password"]') : [primary];
   var filledCount = 0;
   for (var j = 0; j < scope.length; j++) {{
     var el = scope[j];
     if (!isVisible(el) || hasCrossOriginFormAction(el)) continue;
     setNativeValue(el, pw);
     filledCount++;
-    if (!primary.form || filledCount >= 2) break;
+    if (!primaryForm || filledCount >= 2) break;
   }}
   pw = "";
   return filledCount > 0 ? "filled" : "no_form";
 }})();"#
     )
+}
+
+struct CommandFailure {
+    message: String,
+    unsupported_flag: bool,
 }
 
 fn fetch_rbw(host: &str) -> Result<PasswordEntry, String> {
@@ -346,12 +394,8 @@ fn fetch_rbw(host: &str) -> Result<PasswordEntry, String> {
             }
         }
         Err(err) => {
-            let lower = err.to_ascii_lowercase();
-            let flag_unsupported = lower.contains("unexpected argument")
-                || lower.contains("unknown")
-                || lower.contains("unrecognized");
-            if !flag_unsupported {
-                return Err(err);
+            if !err.unsupported_flag {
+                return Err(err.message);
             }
         }
     }
@@ -360,17 +404,28 @@ fn fetch_rbw(host: &str) -> Result<PasswordEntry, String> {
 }
 
 fn fetch_and_parse(cmd: &mut Command, tool_name: &str, host: &str) -> Result<PasswordEntry, String> {
-    let stdout = run_command_bounded(cmd, tool_name)?;
+    let stdout = run_command_bounded(cmd, tool_name).map_err(|err| err.message)?;
     parse_credential_output(&stdout).ok_or_else(|| format!("No password found for {host}"))
 }
 
-fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, String> {
+fn stderr_indicates_unsupported_flag(stderr_bytes: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr_bytes).to_ascii_lowercase();
+    lower.contains("unexpected argument")
+        || lower.contains("unrecognized option")
+        || lower.contains("unknown flag")
+        || lower.contains("unknown option")
+}
+
+fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, CommandFailure> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|err| format!("{tool_name} failed to start: {err}"))?;
+        .map_err(|err| CommandFailure {
+            message: format!("{tool_name} failed to start: {err}"),
+            unsupported_flag: false,
+        })?;
 
     let mut stdout_pipe = child.stdout.take();
     let mut stderr_pipe = child.stderr.take();
@@ -399,12 +454,18 @@ fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, Str
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{tool_name} timed out"));
+                return Err(CommandFailure {
+                    message: format!("{tool_name} timed out"),
+                    unsupported_flag: false,
+                });
             }
             Err(err) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!("{tool_name} wait failed: {err}"));
+                return Err(CommandFailure {
+                    message: format!("{tool_name} wait failed: {err}"),
+                    unsupported_flag: false,
+                });
             }
         }
     };
@@ -413,18 +474,10 @@ fn run_command_bounded(cmd: &mut Command, tool_name: &str) -> Result<String, Str
     let stderr_bytes = stderr_handle.join().unwrap_or_default();
 
     if !status.success() {
-        let stderr_line = String::from_utf8_lossy(&stderr_bytes)
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty())
-            .map(|line| {
-                let clipped: String = line.chars().take(120).collect();
-                clipped
-            });
-        return match stderr_line {
-            Some(msg) => Err(format!("{tool_name}: {msg}")),
-            None => Err(format!("{tool_name} exited with {status}")),
-        };
+        return Err(CommandFailure {
+            message: format!("{tool_name} exited with {status}"),
+            unsupported_flag: stderr_indicates_unsupported_flag(&stderr_bytes),
+        });
     }
 
     Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
@@ -458,8 +511,8 @@ mod tests {
             username: "alice".to_string(),
             password: "secret".to_string(),
         };
-        let fill_js = autofill_js(&entry, PasswordMode::Fill);
-        let gen_js = fill_generated_password_js("G3n!Pass12345678");
+        let fill_js = autofill_js(&entry, PasswordMode::Fill, "https://example.com:443");
+        let gen_js = fill_generated_password_js("G3n!Pass12345678", "https://example.com:443");
         for js in [&fill_js, &gen_js] {
             assert!(js.contains("checkVisibility"));
             assert!(js.contains("opacity < 0.1"));
@@ -467,6 +520,29 @@ mod tests {
             assert!(js.contains("inset(100%"));
             assert!(js.contains("hasCrossOriginFormAction"));
             assert!(js.contains("cross_origin_form"));
+            assert!(js.contains("document.baseURI"));
+            assert!(js.contains("Element.prototype.getAttribute"));
+            assert!(js.contains("getOwnerForm(sub) !== form"));
+            assert!(js.contains("matchesExpectedOrigin"));
+            assert!(js.contains("origin_changed"));
         }
+        assert!(fill_js.contains("docQueryAll.call(document, 'input[type=\"password\"]')"));
+    }
+
+    #[test]
+    fn cli_errors_do_not_leak_raw_stderr_and_flag_detection_is_narrow() {
+        assert!(stderr_indicates_unsupported_flag(b"error: unexpected argument '--full'"));
+        assert!(stderr_indicates_unsupported_flag(b"unrecognized option '--full'"));
+        assert!(!stderr_indicates_unsupported_flag(b"unknown entry for host"));
+        let err = match run_command_bounded(
+            Command::new("sh").args(["-c", "echo super-secret-leak >&2; exit 1"]),
+            "test-cli",
+        ) {
+            Ok(_) => panic!("expected command failure"),
+            Err(err) => err,
+        };
+        assert!(!err.message.contains("super-secret-leak"));
+        assert!(err.message.contains("test-cli exited with"));
+        assert!(!err.unsupported_flag);
     }
 }

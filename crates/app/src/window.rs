@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -1910,7 +1910,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 if url.is_empty() {
                     set_status(&state.borrow(), "No URL to copy");
                 } else {
-                    win.clipboard().set_text(&url);
+                    set_clipboard_text(&win.clipboard(), &url);
                     set_status(&state.borrow(), &format!("Copied {url}"));
                 }
             }
@@ -2321,7 +2321,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::Notify(msg) => set_status(&state.borrow(), &msg),
             HostEffect::ClipboardSet(text) => {
                 let win = state.borrow().window.clone();
-                win.clipboard().set_text(&text);
+                set_clipboard_text(&win.clipboard(), &text);
                 set_status(&state.borrow(), "Copied to clipboard");
             }
             HostEffect::SwitchContainer(cid) => {
@@ -2947,7 +2947,7 @@ fn handle_hint_filter_result(
         }
     };
     if let Some((win, text)) = yank_payload {
-        win.clipboard().set_text(&sanitize_display_text(&text));
+        set_clipboard_text(&win.clipboard(), &sanitize_display_text(&text));
     }
     if let Some(wv) = clear_wv {
         clear_hints_on_webview(&wv);
@@ -3257,22 +3257,28 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| t.url.clone());
                 let secure = is_secure_for_autofill(&live_url);
-                (t.web_view.clone(), js_on, secure)
+                let expected_origin = origin_from_url(&live_url);
+                (t.web_view.clone(), js_on, secure, expected_origin)
             });
             (st.window.clone(), tab_info)
         };
         let clipboard = win.clipboard();
-        let script = passwords::fill_generated_password_js(&generated);
-        if let Some((wv, true, true)) = tab_info {
+        if let Some((wv, true, true, Some(expected_origin))) = tab_info {
+            let script = passwords::fill_generated_password_js(&generated, &expected_origin);
             let state_ref = Rc::clone(state);
             eval_isolated_js(&wv, &script, move |res| {
                     let result = res.ok().map(|v| v.to_str().to_string());
-                    if result.as_deref() == Some("cross_origin_form") {
+                    if matches!(
+                        result.as_deref(),
+                        Some("cross_origin_form" | "origin_changed")
+                    ) {
                         if let Ok(st) = state_ref.try_borrow() {
-                            set_status(
-                                &st,
-                                "Blocked generated password fill on cross-origin form action",
-                            );
+                            let msg = if result.as_deref() == Some("origin_changed") {
+                                "Blocked generated password fill: page origin changed"
+                            } else {
+                                "Blocked generated password fill on cross-origin form action"
+                            };
+                            set_status(&st, msg);
                         }
                         return;
                     }
@@ -3289,7 +3295,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         } else {
             copy_secret_with_auto_clear(clipboard, generated);
             if let Ok(st) = state.try_borrow() {
-                if matches!(tab_info, Some((_, _, false))) {
+                if matches!(tab_info, Some((_, _, false, _))) {
                     set_status(
                         &st,
                         "Generated password copied (skipped fill on non-HTTPS page)",
@@ -3430,7 +3436,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                         }
                         return glib::ControlFlow::Break;
                     }
-                    let script = passwords::autofill_js(&entry, mode);
+                    let script = passwords::autofill_js(&entry, mode, &expected_origin);
                     let cb_state = Rc::clone(&state_ref);
                     let cb_host = host.clone();
                     eval_isolated_js(&wv, &script, move |res| {
@@ -3441,6 +3447,14 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
                                     }
                                     Some("filled") => {
                                         set_status(&st, &format!("Filled login for {cb_host}"));
+                                    }
+                                    Some("origin_changed") => {
+                                        set_status(
+                                            &st,
+                                            &format!(
+                                                "Blocked autofill for {cb_host}: page origin changed"
+                                            ),
+                                        );
                                     }
                                     Some("cross_origin_form") => {
                                         set_status(
@@ -3468,17 +3482,30 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
     });
 }
 
+static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
+
+fn set_clipboard_text(clipboard: &gtk4::gdk::Clipboard, text: &str) {
+    CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed);
+    clipboard.set_text(text);
+}
+
 fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) {
-    clipboard.set_text(&secret);
+    let copy_gen = CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    let secret_bytes = glib::Bytes::from_owned(secret.into_bytes());
+    let utf8_provider =
+        gtk4::gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &secret_bytes);
+    let plain_provider = gtk4::gdk::ContentProvider::for_bytes("text/plain", &secret_bytes);
+    let hint_provider = gtk4::gdk::ContentProvider::for_bytes(
+        "x-kde-passwordManagerHint",
+        &glib::Bytes::from_static(b"secret"),
+    );
+    let provider =
+        gtk4::gdk::ContentProvider::new_union(&[utf8_provider, plain_provider, hint_provider]);
+    let _ = clipboard.set_content(Some(&provider));
     glib::timeout_add_local_once(Duration::from_secs(30), move || {
-        let cb = clipboard.clone();
-        clipboard.read_text_async(None::<&gio::Cancellable>, move |res| {
-            if let Ok(Some(current)) = res
-                && current.as_str() == secret
-            {
-                cb.set_text("");
-            }
-        });
+        if clipboard.is_local() && CLIPBOARD_GEN.load(Ordering::Relaxed) == copy_gen {
+            let _ = clipboard.set_content(None::<&gtk4::gdk::ContentProvider>);
+        }
     });
 }
 
@@ -4000,7 +4027,7 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
         }
         SidebarEntry::CopyText(text) => {
             let win = state.borrow().window.clone();
-            win.clipboard().set_text(&text);
+            set_clipboard_text(&win.clipboard(), &text);
             set_status(&state.borrow(), &format!("Copied {text}"));
         }
         SidebarEntry::PasswordAction(mode) => {
