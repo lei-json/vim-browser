@@ -2,6 +2,27 @@
 
 All notable changes to `vim-browser` are documented in this file.
 
+## [0.1.5] - 2026-12-24
+
+### Fixed
+
+- Reload non-builtin Lua modules under `lua/` cleanly on `:source` / `:reload-config`, snapshotting and restoring `package.loaded` atomically on error.
+- Fix deterministic `RefCell` `BorrowMutError` panic when pressing `<Esc>` with text in the sidebar search box.
+- Fix broken HTTPS-downgrade redirect loop guard in `connect_decide_policy` and remove the duplicate unsafe-scheme check.
+- Fix popup counter leaks and stale tab chrome on `connect_create`, and prune `redirect_rewrites` on tab close.
+- Isolate private-tab JavaScript permissions in `js_enabled_for_url` using `private_permissions` instead of regular SQLite `site_permissions`, and re-evaluate JS settings across navigations when global `js_enabled = true`.
+- Fix dead cross-origin `Referer` stripping on top-level document navigations in `adblock-ext`, guard `g_signal_connect_data` against returning `0`, wrap `destroy_closure` in `catch_unwind`, and stop re-reading malformed runtime config JSON on every request.
+- Cap regular file reads in `adblock-ext` (rejecting symlinks/FIFOs), check `symlink_metadata` before directory `chmod`, and remove leaked temp files on `write_bytes_atomic` write/sync errors.
+- Apply `is_safe_threat_host` in `build_threat_ws_specs` and reject IPv6 ULA, link-local, and IPv4-mapped local/private addresses.
+- Add `--` separators and host/`db_path` guards in CLI password lookups, check `formaction` on submit buttons/inputs, and fix `fill_generated_password_js` breaking on index instead of filled count.
+- Canonicalize non-standard IPv4 literals in `filters::parse_origin`, fix download filename capping to 180 UTF-8 bytes, fix SQLite `LIMIT -1` wrap, unify highlight link depth, preserve user keymaps on `firefox_defaults`/`quit_shortcut` toggles, clear pending chords on `b.mode.set` and `del`, validate `b.tab.focus(0)`, and avoid collapsing non-contiguous Alt tab digits in `which-key`.
+- Move `adblock-ext` cross-origin permission guards onto `Geolocation.prototype`, `MediaDevices.prototype`, and `Clipboard.prototype`, and pin `adblock = "=0.13.11"`.
+
+### Changed
+
+- Remove dead code (`Action::OpenUrl`, `Key::Named`, `PickerItem.container`, `BindingId`, `BrowserRuntime::eval_for_test`, `CommandEntry._desc`, `HistoryStore::recent_history`, `HistoryStore::clear_history`, legacy TSV `parse_user_data`, `FilterManager.manifest_seq`, `RESOURCES_COMMIT`, unreachable permission arms, and redundant post-rename `chmod` calls).
+- Collapse repeated helpers in `window.rs`, `sidebar.rs`, `hints.rs`, `link_find.rs`, `passwords.rs`, and `adblock-ext`.
+
 ## [0.1.4] - 2026-12-24
 
 ### Added
