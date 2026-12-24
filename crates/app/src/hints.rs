@@ -28,15 +28,16 @@ pub fn show_hints_js(mode: HintMode) -> String {
             r#"pre, code, p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, figcaption, dt, dd, a[href], button, [role="button"]"#
         }
     };
-    let (badge_bg, badge_fg, badge_radius) = match mode {
-        HintMode::Click | HintMode::NewTab => ("#ffd43b", "#111", "2px"),
-        HintMode::YankText => ("#67d9f0", "#000", "0"),
-        HintMode::YankLink => ("#a6e32d", "#000", "0"),
+    let (badge_bg, badge_fg, badge_border, badge_radius) = match mode {
+        HintMode::Click | HintMode::NewTab => ("#000000", "#f2f2f2", "1px solid #f2f2f2", "0"),
+        HintMode::YankText => ("#67d9f0", "#000000", "1px solid #000000", "0"),
+        HintMode::YankLink => ("#a6e32d", "#000000", "1px solid #000000", "0"),
     };
     let mode_lit = js_string_literal(mode_name);
     let selector_lit = js_string_literal(selector);
     let bg_lit = js_string_literal(badge_bg);
     let fg_lit = js_string_literal(badge_fg);
+    let border_lit = js_string_literal(badge_border);
     let radius_lit = js_string_literal(badge_radius);
     format!(
         r##"(function() {{
@@ -139,10 +140,12 @@ pub fn show_hints_js(mode: HintMode) -> String {
     badge.style.pointerEvents = "none";
     badge.style.background = {bg_lit};
     badge.style.color = {fg_lit};
-    badge.style.font = "bold 11px/1.2 monospace";
+    badge.style.font = "bold 11px/1.25 \"JetBrainsMono Nerd Font Mono\", \"JetBrainsMono Nerd Font\", ui-monospace, monospace";
+    badge.style.letterSpacing = "0.04em";
     badge.style.padding = "1px 4px";
-    badge.style.border = "1px solid #111";
+    badge.style.border = {border_lit};
     badge.style.borderRadius = {radius_lit};
+    badge.style.boxShadow = "0 2px 6px rgba(0, 0, 0, 0.5)";
     badge.textContent = label.toUpperCase();
     root.appendChild(badge);
     items.push({{ label: label, el: entry.el, badge: badge }});
@@ -186,7 +189,7 @@ pub fn filter_hints_js(prefix: &str) -> String {
       while (item.badge.firstChild) item.badge.removeChild(item.badge.firstChild);
       if (prefix.length > 0) {{
         var done = document.createElement("span");
-        done.style.opacity = "0.45";
+        done.style.opacity = "0.4";
         done.textContent = prefix.toUpperCase();
         var rest = document.createElement("span");
         rest.textContent = item.label.slice(prefix.length).toUpperCase();
@@ -300,10 +303,15 @@ mod tests {
     fn generates_distinct_mode_scripts_for_click_and_yank_hints() {
         let click = show_hints_js(HintMode::Click);
         assert!(click.contains(r#"var mode = "click""#));
-        assert!(click.contains("#ffd43b"));
+        assert!(click.contains("#000000"));
+        assert!(click.contains("#f2f2f2"));
+        assert!(click.contains("1px solid #f2f2f2"));
+        assert!(click.contains("boxShadow"));
+        assert!(!click.contains("#ffd43b"));
 
         let new_tab = show_hints_js(HintMode::NewTab);
         assert!(new_tab.contains(r#"var mode = "new_tab""#));
+        assert!(new_tab.contains("#000000"));
 
         let yank_text = show_hints_js(HintMode::YankText);
         assert!(yank_text.contains(r#"var mode = "yank_text""#));
