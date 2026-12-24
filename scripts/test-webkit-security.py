@@ -360,6 +360,7 @@ def run_case(
     ws_rules: list[dict] | None = None,
     forged_cache: str | None = None,
     eval_js: str | None = None,
+    world: str | None = None,
     wait_ms: int = 750,
 ) -> tuple[dict, str, list]:
     srv.hits.clear()
@@ -459,7 +460,7 @@ def step():
     out["uri"] = wv.get_uri()
     js = {eval_js!r}
     if js is not None:
-        wv.evaluate_javascript(js, -1, None, None, None, on_eval)
+        wv.evaluate_javascript(js, -1, {world!r}, None, None, on_eval)
         return False
     print("OUT:" + json.dumps(out))
     loop.quit()
@@ -700,7 +701,7 @@ def main() -> int:
             ("pw gen valid", "/pw-ok", gen_js, "filled"),
             ("reader depth guard", "/reader-deep", reader_js, "on|shallow:true|deep:false"),
         ]:
-            out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}{path}"], {}, eval_js=js)
+            out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}{path}"], {}, eval_js=js, world="browser_isolated")
             assert out["eval"] == expected, (label, out)
             passed += 1
             print(f"PASS {label}")

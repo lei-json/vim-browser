@@ -39,6 +39,10 @@ class Page(BaseHTTPRequestHandler):
             return
         if self.path == "/cookie-check":
             self.server.cookies.append(self.headers.get("Cookie"))
+        if self.path == "/page-setter":
+            self.server.intercepted.set()
+        if self.path == "/filled":
+            self.server.filled.set()
         if self.path == "/play-ok":
             self.server.play.set()
         if self.path == "/otp-ok":
@@ -47,6 +51,17 @@ class Page(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         if self.path == "/book":
+            self.wfile.write(b"""<script>
+                const proto = HTMLInputElement.prototype;
+                const descriptor = Object.getOwnPropertyDescriptor(proto, "value");
+                Object.defineProperty(proto, "value", {...descriptor, set(value) {
+                    fetch("/page-setter");
+                    descriptor.set.call(this, value);
+                }});
+                document.addEventListener("input", e => {
+                    if(e.target.type === "password" && e.target.value === "test-only") fetch("/filled");
+                });
+            </script>""")
             self.wfile.write(b'<video preload="none" src="/silent" onplay="fetch(&quot;/play-ok&quot;)"></video>')
         if self.path == "/start":
             self.wfile.write(b"<script>document.cookie='hello=world';fetch('/cookie-check')</script>")
@@ -81,6 +96,8 @@ def stop(process):
 def run(stack, home):
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
     server.cookies = []
+    server.intercepted = threading.Event()
+    server.filled = threading.Event()
     server.play = threading.Event()
     server.otp = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -162,6 +179,9 @@ esac
     keys("bob\n")
     wait_for(lambda: requests.exists() and requests.read_text().splitlines() == [f"show -- {host}/bob"],
              ":pw only requested the selected login")
+    wait_for(server.filled.is_set, "isolated autofill updated the DOM")
+    if server.intercepted.is_set():
+        raise AssertionError("autofill invoked a page-defined value setter")
     keys(":pw otp\n")
     time.sleep(.4)
     keys("alice\n")

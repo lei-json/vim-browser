@@ -4711,8 +4711,8 @@ where
 {
     wv.evaluate_javascript(
         script,
-        None,
         Some(ISOLATED_JS_WORLD),
+        None,
         None::<&gio::Cancellable>,
         callback,
     );
