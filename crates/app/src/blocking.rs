@@ -673,6 +673,7 @@ struct PendingThreatBatch {
 }
 
 pub struct FilterManager {
+    cookie_filter: Option<UserContentFilter>,
     store: UserContentFilterStore,
     manifest_path: PathBuf,
     manifest: RefCell<ManifestMap>,
@@ -688,10 +689,20 @@ pub struct FilterManager {
 }
 
 impl FilterManager {
-    pub fn new(paths: &XdgPaths) -> Rc<Self> {
+    pub fn new(paths: &XdgPaths, hosts: &[String]) -> Result<Rc<Self>, glib::Error> {
         let _ = fs::create_dir_all(&paths.filter_store_dir);
         let store_path = paths.filter_store_dir.to_string_lossy().into_owned();
         let store = UserContentFilterStore::new(&store_path);
+        let cookie_filter = if hosts.is_empty() {
+            None
+        } else {
+            let rules: Vec<_> = hosts.iter().map(|host| serde_json::json!({
+                "trigger": {"url-filter": format!(r"^https?://{}\.?[:/]", host.replace('.', r"\."))},
+                "action": {"type": "block-cookies"},
+            })).collect();
+            let source = glib::Bytes::from_owned(serde_json::to_vec(&rules).unwrap());
+            Some(glib::MainContext::default().block_on(store.save_future("cookie-policy", &source))?)
+        };
         let manifest_path = paths.filter_store_dir.join(MANIFEST_FILENAME);
         let profile = env::var("BROWSER_PROFILE").is_ok_and(|v| v == "1");
 
@@ -704,6 +715,7 @@ impl FilterManager {
         });
 
         let manager = Rc::new(Self {
+            cookie_filter,
             store,
             manifest_path,
             manifest: RefCell::new(manifest),
@@ -733,7 +745,7 @@ impl FilterManager {
             }
         }
 
-        manager
+        Ok(manager)
     }
 
     pub fn reload_threat_ws_filters(self: &Rc<Self>, filters_dir: &Path) {
@@ -780,6 +792,9 @@ impl FilterManager {
 
     pub fn apply_to_ucm(&self, ucm: &UserContentManager, enabled: bool) {
         ucm.remove_all_filters();
+        if let Some(filter) = &self.cookie_filter {
+            ucm.add_filter(filter);
+        }
         let threat = self.threat_compiled.borrow().clone();
         for filter in &threat {
             ucm.add_filter(filter);

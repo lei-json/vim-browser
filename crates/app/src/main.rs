@@ -136,7 +136,17 @@ fn main() {
             if let Some(existing) = slot.as_ref() {
                 Rc::clone(existing)
             } else {
-                let created = blocking::FilterManager::new(&runtime_ref.paths());
+                let created = match blocking::FilterManager::new(
+                    &runtime_ref.paths(),
+                    &runtime_ref.options().cookie_block_hosts,
+                ) {
+                    Ok(manager) => manager,
+                    Err(err) => {
+                        eprintln!("Cannot install cookie policy: {err}");
+                        app.quit();
+                        return;
+                    }
+                };
                 *slot = Some(Rc::clone(&created));
                 created
             }

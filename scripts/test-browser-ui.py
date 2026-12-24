@@ -20,11 +20,15 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/cookie-check":
+            self.server.cookies.append(self.headers.get("Cookie"))
         if self.path == "/otp-ok":
             self.server.otp.set()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/start":
+            self.wfile.write(b"<script>document.cookie='hello=world';fetch('/cookie-check')</script>")
         self.wfile.write(b'<title>Fixture</title><form><input name=user value=carol><input type=password value=fixture-secret><input autocomplete=one-time-code '
                           b'oninput="if(this.value===&quot;012345&quot;)fetch(&quot;/otp-ok&quot;)"></form>')
 
@@ -55,6 +59,7 @@ def stop(process):
 
 def run(stack, home):
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
+    server.cookies = []
     server.otp = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
@@ -66,7 +71,7 @@ def run(stack, home):
         env["XDG_" + key] = str(folder)
     config = home / "CONFIG_HOME/vim-browser"
     config.mkdir(mode=0o700)
-    (config / "init.lua").write_text(f'b.opt.home_url = "{url}/start"\nb.opt.search_url_template = "{url}/search?q={{query}}"\nb.opt.block_enabled = false\n')
+    (config / "init.lua").write_text(f'b.opt.home_url = "{url}/start"\nb.opt.search_url_template = "{url}/search?q={{query}}"\nb.opt.cookie_block_hosts = {{"127.0.0.1"}}\nb.opt.block_enabled = false\n')
     store = home / "store"
     host = f"127.0.0.1:{server.server_port}"
     (store / host).mkdir(parents=True)
@@ -115,6 +120,7 @@ esac
             time.sleep(.015)
 
     wait_for(lambda: url + "/start" in rows("history"), "startup page loaded")
+    wait_for(lambda: server.cookies == [None], "cookie policy works on the first page with shields off")
     keys(f":open {url}/book\n")
     wait_for(lambda: url + "/book" in rows("history"), ":open loaded the second page")
     keys(":bookmark\n")

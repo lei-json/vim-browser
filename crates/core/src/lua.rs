@@ -888,6 +888,7 @@ impl BrowserRuntime {
                     "block_enabled" => Value::Boolean(o.block_enabled),
                     "strip_tracking" => Value::Boolean(o.strip_tracking),
                     "https_only" => Value::Boolean(o.https_only),
+                    "cookie_block_hosts" => Value::Table(lua.create_sequence_from(o.cookie_block_hosts.clone())?),
                     "cookie_policy" => Value::String(lua.create_string(o.cookie_policy.as_str())?),
                     "webrtc_enabled" => Value::Boolean(o.webrtc_enabled),
                     "media_stream_enabled" => Value::Boolean(o.media_stream_enabled),
@@ -983,6 +984,28 @@ impl BrowserRuntime {
                     }
                     "https_only" => {
                         state.options.https_only = expect_bool(val, "https_only")?;
+                    }
+                    "cookie_block_hosts" => {
+                        let Value::Table(table) = val else {
+                            return Err(mlua::Error::external("cookie_block_hosts expects a list"));
+                        };
+                        let mut hosts = Vec::new();
+                        for pair in table.pairs::<Value, Value>() {
+                            let (Value::Integer(index), Value::String(raw)) = pair? else {
+                                return Err(mlua::Error::external("expected a list of cookie hosts"));
+                            };
+                            let host = raw.to_str()?.to_ascii_lowercase();
+                            if !(1..=256).contains(&index) || host.len() > 253 ||
+                                host.split('.').any(|label| label.is_empty() || label.len() > 63
+                                    || label.starts_with('-') || label.ends_with('-')
+                                    || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+                            {
+                                return Err(mlua::Error::external("invalid cookie host or list index"));
+                            }
+                            hosts.push((index, host));
+                        }
+                        hosts.sort_unstable();
+                        state.options.cookie_block_hosts = hosts.into_iter().map(|(_, host)| host).collect();
                     }
                     "cookie_policy" => {
                         let raw = expect_string(val, "cookie_policy")?;
