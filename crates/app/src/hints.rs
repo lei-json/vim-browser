@@ -1,4 +1,4 @@
-use browser_core::HintMode;
+use browser_core::{Highlights, HintMode};
 
 pub const CLEAR_HINTS_JS: &str = r#"(function() {
   try {
@@ -12,12 +12,12 @@ pub const CLEAR_HINTS_JS: &str = r#"(function() {
 /// Builds JS that renders prefix-free home-row hint badges over visible
 /// target elements in the viewport for `mode` and returns `"ok:<count>"`,
 /// `"empty"`, or `"err:<message>"`.
-pub fn show_hints_js(mode: HintMode) -> String {
-    let mode_name = match mode {
-        HintMode::Click => "click",
-        HintMode::NewTab => "new_tab",
-        HintMode::YankText => "yank_text",
-        HintMode::YankLink => "yank_link",
+pub fn show_hints_js(mode: HintMode, highlights: &Highlights) -> String {
+    let (mode_name, group_name) = match mode {
+        HintMode::Click => ("click", "HintClick"),
+        HintMode::NewTab => ("new_tab", "HintNewTab"),
+        HintMode::YankText => ("yank_text", "HintYankText"),
+        HintMode::YankLink => ("yank_link", "HintYankLink"),
     };
     let selector = match mode {
         HintMode::Click | HintMode::NewTab => {
@@ -28,17 +28,28 @@ pub fn show_hints_js(mode: HintMode) -> String {
             r#"pre, code, p, h1, h2, h3, h4, h5, h6, li, blockquote, td, th, figcaption, dt, dd, a[href], button, [role="button"]"#
         }
     };
-    let (badge_bg, badge_fg, badge_border, badge_radius) = match mode {
-        HintMode::Click | HintMode::NewTab => ("#000000", "#f2f2f2", "1px solid #f2f2f2", "0"),
-        HintMode::YankText => ("#67d9f0", "#000000", "1px solid #000000", "0"),
-        HintMode::YankLink => ("#a6e32d", "#000000", "1px solid #000000", "0"),
+    let hl = highlights.resolve(group_name);
+    let badge_bg = hl.bg.as_deref().unwrap_or("#000000");
+    let badge_fg = hl.fg.as_deref().unwrap_or("#f2f2f2");
+    let badge_border = match hl.border.as_deref() {
+        Some(color) => format!("1px solid {color}"),
+        None => "none".to_string(),
     };
+    let badge_radius = format!("{}px", hl.radius.unwrap_or(0));
+    let badge_weight = if hl.bold.unwrap_or(true) { "bold" } else { "normal" };
+    let badge_size = hl.font_size.unwrap_or(11);
+    let badge_family = hl
+        .font_family
+        .as_deref()
+        .unwrap_or("JetBrainsMono Nerd Font Mono, JetBrainsMono Nerd Font, ui-monospace, monospace");
+    let badge_font = format!("{badge_weight} {badge_size}px/1.25 {badge_family}");
     let mode_lit = js_string_literal(mode_name);
     let selector_lit = js_string_literal(selector);
     let bg_lit = js_string_literal(badge_bg);
     let fg_lit = js_string_literal(badge_fg);
-    let border_lit = js_string_literal(badge_border);
-    let radius_lit = js_string_literal(badge_radius);
+    let border_lit = js_string_literal(&badge_border);
+    let radius_lit = js_string_literal(&badge_radius);
+    let font_lit = js_string_literal(&badge_font);
     format!(
         r##"(function() {{
   try {{
@@ -140,7 +151,7 @@ pub fn show_hints_js(mode: HintMode) -> String {
     badge.style.pointerEvents = "none";
     badge.style.background = {bg_lit};
     badge.style.color = {fg_lit};
-    badge.style.font = "bold 11px/1.25 \"JetBrainsMono Nerd Font Mono\", \"JetBrainsMono Nerd Font\", ui-monospace, monospace";
+    badge.style.font = {font_lit};
     badge.style.letterSpacing = "0.04em";
     badge.style.padding = "1px 4px";
     badge.style.border = {border_lit};
@@ -301,7 +312,8 @@ mod tests {
 
     #[test]
     fn generates_distinct_mode_scripts_for_click_and_yank_hints() {
-        let click = show_hints_js(HintMode::Click);
+        let mut hls = Highlights::with_defaults();
+        let click = show_hints_js(HintMode::Click, &hls);
         assert!(click.contains(r#"var mode = "click""#));
         assert!(click.contains("#000000"));
         assert!(click.contains("#f2f2f2"));
@@ -309,18 +321,35 @@ mod tests {
         assert!(click.contains("boxShadow"));
         assert!(!click.contains("#ffd43b"));
 
-        let new_tab = show_hints_js(HintMode::NewTab);
+        let new_tab = show_hints_js(HintMode::NewTab, &hls);
         assert!(new_tab.contains(r#"var mode = "new_tab""#));
         assert!(new_tab.contains("#000000"));
 
-        let yank_text = show_hints_js(HintMode::YankText);
+        let yank_text = show_hints_js(HintMode::YankText, &hls);
         assert!(yank_text.contains(r#"var mode = "yank_text""#));
         assert!(yank_text.contains("#67d9f0"));
         assert!(yank_text.contains("blockquote"));
         assert!(yank_text.contains("pre, code, p"));
 
-        let yank_link = show_hints_js(HintMode::YankLink);
+        let yank_link = show_hints_js(HintMode::YankLink, &hls);
         assert!(yank_link.contains(r#"var mode = "yank_link""#));
         assert!(yank_link.contains("#a6e32d"));
+
+        hls.set(
+            "HintClick",
+            browser_core::Highlight {
+                bg: Some("#fa2573".to_string()),
+                fg: Some("#ffffff".to_string()),
+                radius: Some(3),
+                font_size: Some(13),
+                ..browser_core::Highlight::default()
+            },
+        )
+        .unwrap();
+        let custom = show_hints_js(HintMode::NewTab, &hls);
+        assert!(custom.contains("#fa2573"));
+        assert!(custom.contains("#ffffff"));
+        assert!(custom.contains("3px"));
+        assert!(custom.contains("13px/1.25"));
     }
 }

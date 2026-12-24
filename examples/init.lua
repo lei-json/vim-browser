@@ -17,6 +17,22 @@
 -- b.opt.password_db = "/path/to/vault.kdbx"       -- required for keepassxc
 -- b.opt.password_command = "my-pw-tool \"$BROWSER_HOST\"" -- required for custom
 
+-- Neovim-style highlight groups (hot-reloaded on :source; hints update live).
+-- Fields: fg, bg, border (#rgb/#rrggbb/#rrggbbaa), bold (bool), radius (0..24),
+--         font_size (8..32), font_family (string), link (another group name).
+-- Groups: Normal, ModeNormal, ModeInsert, ModeCommand, ModeFind, ModeHint,
+--         ModePassthrough, StatusLine, TabLine, TabLineSel, ContainerPill,
+--         ShieldOff, CommandPrefix, FindPrefix, HintClick, HintNewTab,
+--         HintYankText, HintYankLink, LinkFindMatch, LinkFindActive.
+-- b.set_hl("HintClick", { fg = "#f2f2f2", bg = "#000000", border = "#f2f2f2", radius = 0, bold = true, font_size = 11 })
+-- b.set_hl("HintNewTab", { link = "HintClick" })
+-- b.set_hl("HintYankText", { fg = "#000000", bg = "#67d9f0", border = "#000000" })
+-- b.set_hl("HintYankLink", { fg = "#000000", bg = "#a6e32d", border = "#000000" })
+-- b.set_hl("LinkFindMatch", { fg = "#f2f2f2", bg = "#000000", border = "#67d9f0" })
+-- b.set_hl("TabLineSel", { fg = "#f2f2f2", bg = "#1a1a1a", border = "#67d9f0" })
+-- b.set_hl("ModeNormal", { fg = "#000000", bg = "#67d9f0" })
+-- b.set_hl("Normal", { font_size = 14 })
+
 -- Open the inline fuzzy picker (tabs, bookmarks, history).
 -- b.keymap.set("n", "<Leader>p", function()
 --     b.picker.open("all")

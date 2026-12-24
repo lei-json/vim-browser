@@ -2504,6 +2504,8 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 match rt.reload() {
                     Ok(extra) => {
                         let opts = rt.options();
+                        let hls = rt.highlights();
+                        theme::apply_highlights(&hls);
                         let next_block = opts.block_enabled;
                         let next_strip = opts.strip_cross_origin_referer;
                         {
@@ -2996,7 +2998,8 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
     clear_link_find_if_active(state);
     picker.close();
 
-    let script = hints::show_hints_js(mode);
+    let hls = state.borrow().runtime.highlights();
+    let script = hints::show_hints_js(mode, &hls);
     let state_ref = Rc::clone(state);
     let wv_cb = wv.clone();
     wv.evaluate_javascript(
@@ -3416,7 +3419,8 @@ fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_p
             clear_link_find_on_webview(&wv);
             return;
         }
-        let script = link_find::find_links_js(&query);
+        let hls = state.borrow().runtime.highlights();
+        let script = link_find::find_links_js(&query, &hls);
         let state_ref = Rc::clone(state);
         wv.evaluate_javascript(
             &script,
@@ -3462,7 +3466,8 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
         return;
     };
     if links_only {
-        let script = link_find::step_link_find_js(delta);
+        let hls = state.borrow().runtime.highlights();
+        let script = link_find::step_link_find_js(delta, &hls);
         wv.evaluate_javascript(
             &script,
             None,

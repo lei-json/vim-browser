@@ -91,7 +91,7 @@ fn main() {
     let restored_ref = Rc::clone(&session_restored);
     let configured_ref = Rc::clone(&web_context_configured);
     app.connect_activate(move |app| {
-        theme::install();
+        theme::install(&runtime_ref.highlights());
         let filter_mgr = {
             let mut slot = filters_ref.borrow_mut();
             if let Some(existing) = slot.as_ref() {

@@ -1,3 +1,4 @@
+use browser_core::Highlights;
 use crate::hints::js_string_literal;
 
 pub const CLEAR_LINK_FIND_JS: &str = r#"(function() {
@@ -68,8 +69,22 @@ pub const FOLLOW_LINK_FIND_JS: &str = r#"(function() {
 
 /// Highlights visible `a[href]` elements whose trimmed text matches `query`
 /// case-insensitively and returns `"count:<n>"`.
-pub fn find_links_js(query: &str) -> String {
+pub fn find_links_js(query: &str, highlights: &Highlights) -> String {
     let query_lit = js_string_literal(query.trim());
+    let m = highlights.resolve("LinkFindMatch");
+    let a = highlights.resolve("LinkFindActive");
+    let match_bg = js_string_literal(m.bg.as_deref().unwrap_or("#ffe066"));
+    let match_fg = js_string_literal(m.fg.as_deref().unwrap_or("#111111"));
+    let match_outline = js_string_literal(&format!(
+        "1px solid {}",
+        m.border.as_deref().unwrap_or("#d97706")
+    ));
+    let active_bg = js_string_literal(a.bg.as_deref().unwrap_or("#ff922b"));
+    let active_fg = js_string_literal(a.fg.as_deref().unwrap_or("#111111"));
+    let active_outline = js_string_literal(&format!(
+        "2px solid {}",
+        a.border.as_deref().unwrap_or("#c2410c")
+    ));
     format!(
         r##"(function() {{
   function clearAll() {{
@@ -116,17 +131,17 @@ pub fn find_links_js(query: &str) -> String {
     el.setAttribute("data-browser-orig-bg", el.style.backgroundColor || "");
     el.setAttribute("data-browser-orig-color", el.style.color || "");
     el.setAttribute("data-browser-orig-outline", el.style.outline || "");
-    el.style.backgroundColor = "#ffe066";
-    el.style.color = "#111";
-    el.style.outline = "1px solid #d97706";
+    el.style.backgroundColor = {match_bg};
+    el.style.color = {match_fg};
+    el.style.outline = {match_outline};
     matches.push(el);
   }}
 
   if (matches.length === 0) return "count:0";
   var active = matches[0];
-  active.style.backgroundColor = "#ff922b";
-  active.style.color = "#111";
-  active.style.outline = "2px solid #c2410c";
+  active.style.backgroundColor = {active_bg};
+  active.style.color = {active_fg};
+  active.style.outline = {active_outline};
   active.scrollIntoView({{ block: "center", inline: "nearest" }});
   window.__browser_link_find = {{ matches: matches, index: 0 }};
   return "count:" + matches.length;
@@ -136,7 +151,21 @@ pub fn find_links_js(query: &str) -> String {
 
 /// Moves the active link-find highlight by `delta` (wrapping modulo count) and
 /// returns `"ok"` or `"empty"`.
-pub fn step_link_find_js(delta: i32) -> String {
+pub fn step_link_find_js(delta: i32, highlights: &Highlights) -> String {
+    let m = highlights.resolve("LinkFindMatch");
+    let a = highlights.resolve("LinkFindActive");
+    let match_bg = js_string_literal(m.bg.as_deref().unwrap_or("#ffe066"));
+    let match_fg = js_string_literal(m.fg.as_deref().unwrap_or("#111111"));
+    let match_outline = js_string_literal(&format!(
+        "1px solid {}",
+        m.border.as_deref().unwrap_or("#d97706")
+    ));
+    let active_bg = js_string_literal(a.bg.as_deref().unwrap_or("#ff922b"));
+    let active_fg = js_string_literal(a.fg.as_deref().unwrap_or("#111111"));
+    let active_outline = js_string_literal(&format!(
+        "2px solid {}",
+        a.border.as_deref().unwrap_or("#c2410c")
+    ));
     format!(
         r##"(function() {{
   var state = window.__browser_link_find;
@@ -146,17 +175,17 @@ pub fn step_link_find_js(delta: i32) -> String {
   var len = state.matches.length;
   var prev = state.matches[state.index];
   if (prev && prev.style) {{
-    prev.style.backgroundColor = "#ffe066";
-    prev.style.color = "#111";
-    prev.style.outline = "1px solid #d97706";
+    prev.style.backgroundColor = {match_bg};
+    prev.style.color = {match_fg};
+    prev.style.outline = {match_outline};
   }}
   var nextIdx = ((state.index + ({delta} % len)) + len) % len;
   state.index = nextIdx;
   var active = state.matches[nextIdx];
   if (!active || !active.style) return "empty";
-  active.style.backgroundColor = "#ff922b";
-  active.style.color = "#111";
-  active.style.outline = "2px solid #c2410c";
+  active.style.backgroundColor = {active_bg};
+  active.style.color = {active_fg};
+  active.style.outline = {active_outline};
   active.scrollIntoView({{ block: "center", inline: "nearest" }});
   return "ok";
 }})();"##

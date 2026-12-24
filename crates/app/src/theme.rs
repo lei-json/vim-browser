@@ -1,7 +1,13 @@
-use browser_core::{Mode, PickerItem, PickerKind};
+use std::cell::RefCell;
+
+use browser_core::{Highlights, Mode, PickerItem, PickerKind};
 use gtk4::gdk::Display;
 use gtk4::glib::markup_escape_text;
 use gtk4::{CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION, Settings};
+
+thread_local! {
+    static HIGHLIGHT_PROVIDER: RefCell<Option<CssProvider>> = const { RefCell::new(None) };
+}
 
 // Palette matched to ~/.config/kitty/kitty-themes/Mathias.conf and
 // ~/.config/nvim/lua/plugins/colorscheme.lua.
@@ -400,20 +406,101 @@ pub fn mode_css_class(mode: Mode) -> &'static str {
     }
 }
 
-pub fn install() {
+pub fn install(highlights: &Highlights) {
     if let Some(settings) = Settings::default() {
         prefer_dark_theme(&settings);
         settings.set_gtk_error_bell(false);
     }
     if let Some(display) = Display::default() {
-        let provider = CssProvider::new();
-        provider.load_from_data(APP_CSS);
+        let base_provider = CssProvider::new();
+        base_provider.load_from_data(APP_CSS);
         gtk4::style_context_add_provider_for_display(
             &display,
-            &provider,
+            &base_provider,
             STYLE_PROVIDER_PRIORITY_APPLICATION,
         );
+        let hl_provider = CssProvider::new();
+        hl_provider.load_from_data(&build_highlights_css(highlights));
+        gtk4::style_context_add_provider_for_display(
+            &display,
+            &hl_provider,
+            STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+        );
+        HIGHLIGHT_PROVIDER.with(|slot| {
+            *slot.borrow_mut() = Some(hl_provider);
+        });
     }
+}
+
+pub fn apply_highlights(highlights: &Highlights) {
+    let css = build_highlights_css(highlights);
+    HIGHLIGHT_PROVIDER.with(|slot| {
+        if let Some(provider) = slot.borrow().as_ref() {
+            provider.load_from_data(&css);
+        }
+    });
+}
+
+pub fn build_highlights_css(highlights: &Highlights) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let normal = highlights.resolve("Normal");
+    if normal.font_family.is_some() || normal.font_size.is_some() {
+        out.push_str("* {\n");
+        if let Some(ref fam) = normal.font_family {
+            let _ = writeln!(out, "  font-family: {fam};");
+        }
+        if let Some(size) = normal.font_size {
+            let _ = writeln!(out, "  font-size: {size}px;");
+        }
+        out.push_str("}\n");
+    }
+    if normal.bg.is_some() || normal.fg.is_some() {
+        out.push_str("window, window.nvim-window, window.nvim-dialog, headerbar, stack, box.root-box, scrolledwindow, scrolledwindow.nvim-scroll, viewport {\n");
+        if let Some(ref bg) = normal.bg {
+            let _ = writeln!(out, "  background-color: {bg};");
+        }
+        if let Some(ref fg) = normal.fg {
+            let _ = writeln!(out, "  color: {fg};");
+        }
+        out.push_str("}\n");
+    }
+
+    let push_rule = |out: &mut String, selector: &str, group: &str, border_prop: &str| {
+        let hl = highlights.resolve(group);
+        let _ = writeln!(out, "{selector} {{");
+        if let Some(ref fg) = hl.fg {
+            let _ = writeln!(out, "  color: {fg};");
+        }
+        if let Some(ref bg) = hl.bg {
+            let _ = writeln!(out, "  background-color: {bg};");
+        }
+        if let Some(ref border) = hl.border {
+            let _ = writeln!(out, "  {border_prop}: {border};");
+        }
+        if let Some(bold) = hl.bold {
+            let _ = writeln!(out, "  font-weight: {};", if bold { "bold" } else { "normal" });
+        }
+        if let Some(radius) = hl.radius {
+            let _ = writeln!(out, "  border-radius: {radius}px;");
+        }
+        out.push_str("}\n");
+    };
+
+    push_rule(&mut out, ".mode-normal", "ModeNormal", "border-color");
+    push_rule(&mut out, ".mode-insert", "ModeInsert", "border-color");
+    push_rule(&mut out, ".mode-command", "ModeCommand", "border-color");
+    push_rule(&mut out, ".mode-find", "ModeFind", "border-color");
+    push_rule(&mut out, ".mode-hint", "ModeHint", "border-color");
+    push_rule(&mut out, ".mode-passthrough", "ModePassthrough", "border-color");
+    push_rule(&mut out, ".status-row, .status-line, .status-buffer", "StatusLine", "border-color");
+    push_rule(&mut out, "button.ws-tab", "TabLine", "border-bottom-color");
+    push_rule(&mut out, "button.ws-tab.ws-tab-active", "TabLineSel", "border-bottom-color");
+    push_rule(&mut out, ".container-pill", "ContainerPill", "border-color");
+    push_rule(&mut out, ".shield-pill-off", "ShieldOff", "border-color");
+    push_rule(&mut out, ".command-prefix", "CommandPrefix", "border-color");
+    push_rule(&mut out, ".find-prefix", "FindPrefix", "border-color");
+    out
 }
 
 fn prefer_dark_theme(settings: &Settings) {
@@ -489,5 +576,31 @@ mod tests {
         assert!(kind.contains("bookmark"));
         assert!(title.contains("Docs &amp; &lt;Guide&gt;"));
         assert!(url.unwrap().contains("a=1&amp;b=2"));
+    }
+
+    #[test]
+    fn builds_css_overrides_from_highlights() {
+        let mut hls = Highlights::with_defaults();
+        hls.set(
+            "ModeNormal",
+            browser_core::Highlight {
+                bg: Some("#f2f2f2".to_string()),
+                fg: Some("#000000".to_string()),
+                ..browser_core::Highlight::default()
+            },
+        )
+        .unwrap();
+        hls.set(
+            "TabLineSel",
+            browser_core::Highlight {
+                border: Some("#fa2573".to_string()),
+                ..browser_core::Highlight::default()
+            },
+        )
+        .unwrap();
+        let css = build_highlights_css(&hls);
+        assert!(css.contains(".mode-normal {"));
+        assert!(css.contains("background-color: #f2f2f2;"));
+        assert!(css.contains("border-bottom-color: #fa2573;"));
     }
 }
