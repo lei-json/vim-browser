@@ -214,6 +214,10 @@ esac
     keys("\t\n")
     wait_for(lambda: requests.read_text().splitlines()[-1] == f"insert --multiline --force -- {host}/carol",
              "confirmed update only targeted the existing account")
+    keys(":bookmarkbar\n")
+    keys("o")
+    wait_for(lambda: rows("history").count(url + "/book") == 2, "bookmark bar opened its selected page")
+    keys(":bookmarkbar\n")
     keys(f":open {url}/sample.pdf\n")
     wait_for(lambda: url + "/sample.pdf" in rows("history"), "inline PDF completed navigation")
     if list((home / "DOWNLOAD_DIR").iterdir()):
