@@ -7,7 +7,7 @@ use std::rc::Rc;
 use browser_core::unique_download_path;
 use webkit6::NetworkSession;
 
-type StatusListener = Rc<dyn Fn(&str)>;
+type StatusListener = Rc<dyn Fn(bool, &str)>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DownloadState {
@@ -21,7 +21,6 @@ pub struct DownloadItem {
     pub filename: String,
     pub dest: PathBuf,
     pub state: DownloadState,
-    pub private: bool,
 }
 
 enum DownloadStatus {
@@ -64,7 +63,7 @@ impl DownloadTracker {
 
     pub fn add_listener<F>(&self, callback: F) -> u64
     where
-        F: Fn(&str) + 'static,
+        F: Fn(bool, &str) + 'static,
     {
         let id = self.next_listener_id.get();
         self.next_listener_id.set(id + 1);
@@ -120,7 +119,7 @@ impl DownloadTracker {
                     }
 
                     dl.set_destination(&dest_str);
-                    tracker.notify(&format!("Downloading {filename}"));
+                    tracker.notify(private, &format!("Downloading {filename}"));
                     true
                 });
             }
@@ -147,7 +146,7 @@ impl DownloadTracker {
                         })
                     };
                     if let Some(filename) = update {
-                        tracker.notify(&format!("Downloading {filename} ({pct}%)"));
+                        tracker.notify(private, &format!("Downloading {filename} ({pct}%)"));
                     }
                 });
             }
@@ -166,11 +165,14 @@ impl DownloadTracker {
                     if let Some((filename, dest)) = info {
                         strip_execute_bits(&dest);
                         if is_potentially_dangerous_filename(&filename) {
-                            tracker.notify(&format!(
-                                "Downloaded {filename} (WARNING: executable/script file)"
-                            ));
+                            tracker.notify(
+                                private,
+                                &format!(
+                                    "Downloaded {filename} (WARNING: executable/script file)"
+                                ),
+                            );
                         } else {
-                            tracker.notify(&format!("Downloaded {filename}"));
+                            tracker.notify(private, &format!("Downloaded {filename}"));
                         }
                     }
                 });
@@ -180,15 +182,16 @@ impl DownloadTracker {
                 let tracker = Rc::clone(&tracker);
                 download.connect_failed(move |_, err| {
                     let msg = err.message().to_string();
-                    let filename = {
+                    let info = {
                         let mut entries = tracker.entries.borrow_mut();
                         entries.iter_mut().find(|e| e.id == id).map(|entry| {
                             entry.status = DownloadStatus::Failed(msg.clone());
-                            entry.filename.clone()
+                            (entry.filename.clone(), entry.dest.clone())
                         })
                     };
-                    if let Some(filename) = filename {
-                        tracker.notify(&format!("Download failed ({filename}): {msg}"));
+                    if let Some((filename, dest)) = info {
+                        strip_execute_bits(&dest);
+                        tracker.notify(private, &format!("Download failed ({filename}): {msg}"));
                     }
                 });
             }
@@ -217,13 +220,12 @@ impl DownloadTracker {
                     filename: entry.filename.clone(),
                     dest: entry.dest.clone(),
                     state,
-                    private: entry.private,
                 }
             })
             .collect()
     }
 
-    fn notify(&self, message: &str) {
+    fn notify(&self, private: bool, message: &str) {
         let listeners: Vec<_> = self
             .listeners
             .borrow()
@@ -231,7 +233,7 @@ impl DownloadTracker {
             .map(|(_, cb)| Rc::clone(cb))
             .collect();
         for cb in listeners {
-            cb(message);
+            cb(private, message);
         }
     }
 }

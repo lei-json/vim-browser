@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::time::{Duration, Instant};
 
@@ -10,8 +10,8 @@ use browser_core::{
     BrowserRuntime, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore, HostEffect, Key,
     KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem, PickerKind,
     PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
-    origin_from_url, parse_origin, resolve_input, sanitize_navigation_url, suggest_save_filename,
-    unique_download_path,
+    origin_from_url, parse_origin, resolve_input, sanitize_navigation_url, set_unix_mode_nofollow,
+    suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
@@ -199,6 +199,7 @@ struct BrowserState {
     private_permissions: HashSet<(String, String)>,
     redirect_rewrites: HashMap<u64, VecDeque<(String, Instant)>>,
     popup_tabs: HashSet<u64>,
+    popup_counts: HashMap<u64, u32>,
     global_popups: u32,
     inspector_open: HashMap<u64, bool>,
     chrome_fullscreen: bool,
@@ -417,6 +418,7 @@ pub fn open_window(
         private_permissions: HashSet::new(),
         redirect_rewrites: HashMap::new(),
         popup_tabs: HashSet::new(),
+        popup_counts: HashMap::new(),
         global_popups: 0,
         inspector_open: HashMap::new(),
         chrome_fullscreen: false,
@@ -458,7 +460,7 @@ pub fn open_window(
     // and refresh the downloads sidebar when open.
     {
         let weak_state = Rc::downgrade(&state);
-        let listener_id = downloads.add_listener(move |msg| {
+        let listener_id = downloads.add_listener(move |private, msg| {
             let Some(state_rc) = weak_state.upgrade() else {
                 return;
             };
@@ -466,6 +468,11 @@ pub fn open_window(
                 let Ok(st) = state_rc.try_borrow() else {
                     return;
                 };
+                let is_private_view = st.window_private
+                    || st.tabs.get(st.active_index).is_some_and(|t| t.private);
+                if private && !is_private_view {
+                    return;
+                }
                 set_status(&st, msg);
                 st.sidebar.is_visible() && st.sidebar.active_kind() == Some(SidebarKind::Downloads)
             };
@@ -1056,11 +1063,11 @@ pub fn open_window(
     window.present();
 }
 
-const ENABLED_WEBKIT_FEATURES: &[&str] = &["GlobalPrivacyControlEnabled"];
+const ENABLED_WEBKIT_FEATURES: &[&str] = &["GlobalPrivacyControl"];
 const DISABLED_WEBKIT_FEATURES: &[&str] = &[
-    "SpeculationRulesPrefetchEnabled",
-    "PrivateClickMeasurementEnabled",
-    "SKAttributionEnabled",
+    "SpeculationRulesPrefetch",
+    "PrivateClickMeasurement",
+    "SKAttribution",
 ];
 
 fn set_js_enabled_on_settings(settings: &webkit6::Settings, enabled: bool) {
@@ -1171,6 +1178,22 @@ fn clear_website_data_async(app: &Application, sessions: Vec<NetworkSession>, qu
     });
 }
 
+fn is_permission_granted(
+    history: &HistoryStore,
+    private_permissions: &HashSet<(String, String)>,
+    is_private: bool,
+    origin: &str,
+    kind: PermissionKind,
+) -> bool {
+    if is_private {
+        private_permissions.contains(&(origin.to_string(), kind.as_str().to_string()))
+    } else {
+        history
+            .is_permission_allowed(origin, kind.as_str())
+            .unwrap_or(false)
+    }
+}
+
 fn js_enabled_for_url(
     opts: &browser_core::Options,
     history: &HistoryStore,
@@ -1182,13 +1205,13 @@ fn js_enabled_for_url(
         return true;
     }
     origin_from_url(url).is_some_and(|origin| {
-        if is_private {
-            private_permissions.contains(&(origin, "javascript".to_string()))
-        } else {
-            history
-                .is_permission_allowed(&origin, "javascript")
-                .unwrap_or(false)
-        }
+        is_permission_granted(
+            history,
+            private_permissions,
+            is_private,
+            &origin,
+            PermissionKind::JavaScript,
+        )
     })
 }
 
@@ -1224,20 +1247,7 @@ fn clear_unopened_container_dirs(
 }
 
 fn set_dir_private(path: &std::path::Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path)
-            && meta.is_dir()
-            && !meta.file_type().is_symlink()
-        {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = path;
-    }
+    let _ = set_unix_mode_nofollow(path, 0o700);
 }
 
 fn session_for(
@@ -1288,7 +1298,7 @@ fn add_tab(
     container: Option<ContainerId>,
     private: bool,
 ) {
-    let _ = add_tab_with_options(state, url, container, private, true, false);
+    add_tab_with_options(state, url, container, private, true, None);
 }
 
 fn add_tab_with_options(
@@ -1297,8 +1307,8 @@ fn add_tab_with_options(
     container: Option<ContainerId>,
     private: bool,
     focus: bool,
-    track_popup: bool,
-) -> bool {
+    popup_opener: Option<u64>,
+) {
     if focus {
         clear_link_find_if_active(state);
     }
@@ -1315,13 +1325,17 @@ fn add_tab_with_options(
         tab_private,
     ) = {
         let mut st = state.borrow_mut();
-        if track_popup && st.global_popups >= MAX_POPUPS_GLOBAL {
-            set_status(&st, "Blocked excessive popup");
-            return false;
+        if let Some(opener_id) = popup_opener {
+            let per_tab = st.popup_counts.get(&opener_id).copied().unwrap_or(0);
+            if per_tab >= MAX_POPUPS_PER_TAB || st.global_popups >= MAX_POPUPS_GLOBAL {
+                set_status(&st, "Blocked excessive popup");
+                return;
+            }
+            st.popup_counts.insert(opener_id, per_tab.saturating_add(1));
         }
         let tab_id = st.next_tab_id;
         st.next_tab_id += 1;
-        if track_popup {
+        if popup_opener.is_some() {
             st.global_popups = st.global_popups.saturating_add(1);
             st.popup_tabs.insert(tab_id);
         }
@@ -1381,7 +1395,7 @@ fn add_tab_with_options(
                     sanitize_display_text(&raw_target)
                 ),
             );
-        } else if track_popup && !focus {
+        } else if popup_opener.is_some() && !focus {
             set_status(&st, "Opened popup in background (no user gesture)");
         }
         (
@@ -1411,7 +1425,6 @@ fn add_tab_with_options(
     }
     refresh_sidebar_if_open(state);
     persist_session(state);
-    true
 }
 
 fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &WebView) {
@@ -1565,14 +1578,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     }
     {
         let state = Rc::clone(state);
-        let popup_count = Rc::new(Cell::new(0u32));
         web_view.connect_create(move |parent_wv, nav_action| {
-            let count = popup_count.get();
-            let global_ok = state
-                .try_borrow()
-                .ok()
-                .is_some_and(|st| st.global_popups < MAX_POPUPS_GLOBAL);
-            if count >= MAX_POPUPS_PER_TAB || !global_ok {
+            let can_open = state.try_borrow().ok().is_some_and(|st| {
+                let per_tab = st.popup_counts.get(&tab_id).copied().unwrap_or(0);
+                per_tab < MAX_POPUPS_PER_TAB && st.global_popups < MAX_POPUPS_GLOBAL
+            });
+            if !can_open {
                 if let Ok(st) = state.try_borrow() {
                     set_status(&st, "Blocked excessive popup");
                 }
@@ -1607,7 +1618,8 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let Ok(mut st) = state.try_borrow_mut() else {
                     return None;
                 };
-                if st.global_popups >= MAX_POPUPS_GLOBAL {
+                let per_tab = st.popup_counts.get(&tab_id).copied().unwrap_or(0);
+                if per_tab >= MAX_POPUPS_PER_TAB || st.global_popups >= MAX_POPUPS_GLOBAL {
                     set_status(&st, "Blocked excessive popup");
                     return None;
                 }
@@ -1619,7 +1631,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     .unwrap_or_else(|| (st.active_container.clone(), st.window_private));
                 let new_tab_id = st.next_tab_id;
                 st.next_tab_id += 1;
-                popup_count.set(count + 1);
+                st.popup_counts.insert(tab_id, per_tab.saturating_add(1));
                 st.global_popups = st.global_popups.saturating_add(1);
                 st.popup_tabs.insert(new_tab_id);
                 let opts = st.runtime.options();
@@ -1713,32 +1725,24 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 return true;
             };
             let origin = permission_request_origin(wv, req);
-            let (history, is_private, private_allowed) = match state.try_borrow() {
-                Ok(st) => {
-                    let priv_tab = st
+            let allowed = origin.as_deref().is_some_and(|origin| {
+                state.try_borrow().is_ok_and(|st| {
+                    let is_private = st
                         .tabs
                         .iter()
                         .find(|t| t.id == tab_id)
                         .is_some_and(|t| t.private)
                         || st.window_private;
-                    let priv_ok = origin.as_ref().is_some_and(|o| {
-                        st.private_permissions
-                            .contains(&(o.clone(), kind.as_str().to_string()))
-                    });
-                    (Some(Rc::clone(&st.history)), priv_tab, priv_ok)
-                }
-                Err(_) => (None, true, false),
-            };
-            if is_private {
-                if private_allowed {
-                    req.allow();
-                    return true;
-                }
-            } else if let (Some(origin), Some(history)) = (origin.as_deref(), history.as_ref())
-                && history
-                    .is_permission_allowed(origin, kind.as_str())
-                    .unwrap_or(false)
-            {
+                    is_permission_granted(
+                        &st.history,
+                        &st.private_permissions,
+                        is_private,
+                        origin,
+                        kind,
+                    )
+                })
+            });
+            if allowed {
                 req.allow();
                 return true;
             }
@@ -1756,32 +1760,27 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     }
     {
         let state = Rc::clone(state);
-        web_view.connect_query_permission_state(move |wv, query| {
+        web_view.connect_query_permission_state(move |_wv, query| {
             let kind = query.name().and_then(|n| classify_permission_query_name(&n));
-            let origin = match query.security_origin() {
-                Some(sec_origin) => origin_from_url(&sec_origin.to_str()),
-                None => wv.uri().and_then(|u| origin_from_url(&u)),
-            };
+            let origin = query
+                .security_origin()
+                .and_then(|sec_origin| origin_from_url(&sec_origin.to_str()));
             let allowed = if let (Some(kind), Some(origin)) = (kind, origin.as_deref()) {
-                match state.try_borrow() {
-                    Ok(st) => {
-                        let is_private = st
-                            .tabs
-                            .iter()
-                            .find(|t| t.id == tab_id)
-                            .is_some_and(|t| t.private)
-                            || st.window_private;
-                        if is_private {
-                            st.private_permissions
-                                .contains(&(origin.to_string(), kind.as_str().to_string()))
-                        } else {
-                            st.history
-                                .is_permission_allowed(origin, kind.as_str())
-                                .unwrap_or(false)
-                        }
-                    }
-                    Err(_) => false,
-                }
+                state.try_borrow().is_ok_and(|st| {
+                    let is_private = st
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.private)
+                        || st.window_private;
+                    is_permission_granted(
+                        &st.history,
+                        &st.private_permissions,
+                        is_private,
+                        origin,
+                        kind,
+                    )
+                })
             } else {
                 false
             };
@@ -1891,13 +1890,13 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     decision.ignore();
                     let state_ref = Rc::clone(&state);
                     glib::idle_add_local_once(move || {
-                        let _ = add_tab_with_options(
+                        add_tab_with_options(
                             &state_ref,
                             Some(target),
                             tab_container,
                             tab_private,
                             is_gesture,
-                            true,
+                            Some(tab_id),
                         );
                     });
                     true
@@ -2610,12 +2609,14 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         }
         st.inspector_open.remove(&removed.id);
         st.redirect_rewrites.remove(&removed.id);
+        st.popup_counts.remove(&removed.id);
         if st.popup_tabs.remove(&removed.id) {
             st.global_popups = st.global_popups.saturating_sub(1);
         }
         if removed.private && !st.window_private && !st.tabs.iter().any(|t| t.private) {
             st.ephemeral_session = None;
             st.private_permissions.clear();
+            st.last_blocked_permission = None;
         }
         let stack = st.stack.clone();
         let close_window = if st.tabs.is_empty() {
@@ -3715,15 +3716,11 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
     });
 }
 
-static CLIPBOARD_GEN: AtomicU64 = AtomicU64::new(0);
-
 fn set_clipboard_text(clipboard: &gtk4::gdk::Clipboard, text: &str) {
-    CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed);
     clipboard.set_text(text);
 }
 
 fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) {
-    let copy_gen = CLIPBOARD_GEN.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let secret_bytes = glib::Bytes::from_owned(secret.into_bytes());
     let utf8_provider =
         gtk4::gdk::ContentProvider::for_bytes("text/plain;charset=utf-8", &secret_bytes);
@@ -3734,9 +3731,13 @@ fn copy_secret_with_auto_clear(clipboard: gtk4::gdk::Clipboard, secret: String) 
     );
     let provider =
         gtk4::gdk::ContentProvider::new_union(&[utf8_provider, plain_provider, hint_provider]);
+    let weak_provider = provider.downgrade();
     let _ = clipboard.set_content(Some(&provider));
     glib::timeout_add_local_once(Duration::from_secs(30), move || {
-        if clipboard.is_local() && CLIPBOARD_GEN.load(Ordering::Relaxed) == copy_gen {
+        if clipboard.is_local()
+            && let Some(orig) = weak_provider.upgrade()
+            && clipboard.content().as_ref() == Some(&orig)
+        {
             let _ = clipboard.set_content(None::<&gtk4::gdk::ContentProvider>);
         }
     });
@@ -4543,25 +4544,32 @@ fn decide_policy_outcome(
     if should_block_navigation(previous_url, target_url) {
         return PolicyDecisionOutcome::BlockUnsafeScheme;
     }
-    if is_new_window {
-        return if sanitized_url == target_url {
-            PolicyDecisionOutcome::Allow
-        } else {
-            PolicyDecisionOutcome::OpenSanitizedNewTab(sanitized_url.to_string())
-        };
-    }
     if matches!(
         nav_type,
         NavigationType::FormSubmitted | NavigationType::FormResubmitted
     ) && is_post
     {
         if https_only
-            && sanitized_url != target_url
-            && target_url.to_ascii_lowercase().starts_with("http://")
+            && target_url
+                .trim_start()
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"http://"))
+            && sanitized_url
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
         {
             return PolicyDecisionOutcome::BlockPlaintextPost;
         }
         return PolicyDecisionOutcome::Allow;
+    }
+    if is_new_window {
+        return if sanitized_url == target_url {
+            PolicyDecisionOutcome::Allow
+        } else {
+            PolicyDecisionOutcome::OpenSanitizedNewTab(sanitized_url.to_string())
+        };
     }
     if has_frame_name {
         return PolicyDecisionOutcome::Allow;
@@ -4748,6 +4756,48 @@ mod tests {
                 "http://127.0.0.1:8080/",
                 "http://127.0.0.1:8080/login",
                 "http://127.0.0.1:8080/login",
+                false,
+                false,
+                NavigationType::FormSubmitted,
+                true,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::Allow
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                " http://other.example/login",
+                "https://other.example/login",
+                false,
+                false,
+                NavigationType::FormSubmitted,
+                true,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::BlockPlaintextPost
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                "http://other.example/login",
+                "https://other.example/login",
+                true,
+                false,
+                NavigationType::FormSubmitted,
+                true,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::BlockPlaintextPost
+        );
+        assert_eq!(
+            decide_policy_outcome(
+                "http://localhost/",
+                "http://localhost/submit?utm_source=x",
+                "http://localhost/submit",
                 false,
                 false,
                 NavigationType::FormSubmitted,

@@ -61,13 +61,15 @@ enum SandboxDecision {
     Refuse,
 }
 
-fn check_sandbox_env(env_val: Option<&str>, has_override_flag: bool) -> SandboxDecision {
-    let Some(val) = env_val else {
+fn check_sandbox_env(env_val: Option<&std::ffi::OsStr>, has_override_flag: bool) -> SandboxDecision {
+    let Some(raw) = env_val else {
         return SandboxDecision::Enabled;
     };
-    let trimmed = val.trim();
-    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
-        return SandboxDecision::Enabled;
+    if let Some(val) = raw.to_str() {
+        let trimmed = val.trim();
+        if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+            return SandboxDecision::Enabled;
+        }
     }
     if has_override_flag {
         SandboxDecision::AllowWithWarning
@@ -77,7 +79,7 @@ fn check_sandbox_env(env_val: Option<&str>, has_override_flag: bool) -> SandboxD
 }
 
 fn main() {
-    let env_val = std::env::var(NO_SANDBOX_ENV).ok();
+    let env_val = std::env::var_os(NO_SANDBOX_ENV);
     let has_override_flag = std::env::args_os().any(|arg| arg == NO_SANDBOX_FLAG);
     match check_sandbox_env(env_val.as_deref(), has_override_flag) {
         SandboxDecision::Enabled => {}
@@ -211,17 +213,34 @@ mod tests {
 
     #[test]
     fn refuses_no_sandbox_env_without_explicit_flag() {
+        use std::ffi::OsStr;
         assert_eq!(check_sandbox_env(None, false), SandboxDecision::Enabled);
-        assert_eq!(check_sandbox_env(Some(""), false), SandboxDecision::Enabled);
-        assert_eq!(check_sandbox_env(Some("0"), false), SandboxDecision::Enabled);
-        assert_eq!(check_sandbox_env(Some("false"), false), SandboxDecision::Enabled);
-        assert_eq!(check_sandbox_env(Some("FALSE"), false), SandboxDecision::Enabled);
-        assert_eq!(check_sandbox_env(Some("1"), false), SandboxDecision::Refuse);
-        assert_eq!(check_sandbox_env(Some("true"), false), SandboxDecision::Refuse);
+        assert_eq!(check_sandbox_env(Some(OsStr::new("")), false), SandboxDecision::Enabled);
+        assert_eq!(check_sandbox_env(Some(OsStr::new("0")), false), SandboxDecision::Enabled);
         assert_eq!(
-            check_sandbox_env(Some("1"), true),
+            check_sandbox_env(Some(OsStr::new("false")), false),
+            SandboxDecision::Enabled
+        );
+        assert_eq!(
+            check_sandbox_env(Some(OsStr::new("FALSE")), false),
+            SandboxDecision::Enabled
+        );
+        assert_eq!(check_sandbox_env(Some(OsStr::new("1")), false), SandboxDecision::Refuse);
+        assert_eq!(check_sandbox_env(Some(OsStr::new("true")), false), SandboxDecision::Refuse);
+        assert_eq!(
+            check_sandbox_env(Some(OsStr::new("1")), true),
             SandboxDecision::AllowWithWarning
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let invalid = OsStr::from_bytes(b"\xff\xfe");
+            assert_eq!(check_sandbox_env(Some(invalid), false), SandboxDecision::Refuse);
+            assert_eq!(
+                check_sandbox_env(Some(invalid), true),
+                SandboxDecision::AllowWithWarning
+            );
+        }
     }
 
     #[test]

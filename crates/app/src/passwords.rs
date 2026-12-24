@@ -146,10 +146,11 @@ const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
 
   var inputFormGetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "form");
   var buttonFormGetter = Object.getOwnPropertyDescriptor(HTMLButtonElement.prototype, "form");
+  var inputValueGetterSetter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value");
   var tagGetter = Object.getOwnPropertyDescriptor(Element.prototype, "tagName");
+  var baseUriGetter = Object.getOwnPropertyDescriptor(Node.prototype, "baseURI");
   var getAttr = Element.prototype.getAttribute;
   var docQueryAll = Document.prototype.querySelectorAll;
-  var elemQueryAll = Element.prototype.querySelectorAll;
 
   function getOwnerForm(node) {
     if (!node) return null;
@@ -170,9 +171,11 @@ const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
   function hasCrossOriginFormAction(el) {
     var form = getOwnerForm(el);
     if (!form) return false;
-    var baseUri = document.baseURI || window.location.href;
+    var baseUri = ((baseUriGetter && baseUriGetter.get) ? baseUriGetter.get.call(document) : "") || window.location.href;
     var checkUrl = function(raw) {
-      if (!raw || !raw.trim()) return false;
+      if (raw === null || raw === undefined) return false;
+      var asciiTrimmed = raw.replace(/^[\t\n\f\r ]+|[\t\n\f\r ]+$/g, "");
+      if (asciiTrimmed === "") return false;
       try {
         return new URL(raw, baseUri).origin !== window.location.origin;
       } catch (_) {
@@ -190,9 +193,8 @@ const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
   }
 
   function setNativeValue(el, value) {
-    var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
-    if (desc && desc.set) {
-      desc.set.call(el, value);
+    if (inputValueGetterSetter && inputValueGetterSetter.set) {
+      inputValueGetterSetter.set.call(el, value);
     } else {
       el.value = value;
     }
@@ -240,7 +242,8 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
 
   function isUsernameCandidate(el) {{
     if (!isVisible(el)) return false;
-    if ((el.tagName || "").toLowerCase() !== "input") return false;
+    var tag = ((tagGetter && tagGetter.get) ? tagGetter.get.call(el) : "").toLowerCase();
+    if (tag !== "input") return false;
     var rawType = getAttr.call(el, "type");
     if (!rawType) return true;
     var t = rawType.toLowerCase();
@@ -249,26 +252,25 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
 
   function findPrecedingUser(pwInput) {{
     var pwForm = getOwnerForm(pwInput);
-    var scope = pwForm ? elemQueryAll.call(pwForm, "input") : docQueryAll.call(document, "input");
+    var all = docQueryAll.call(document, "input");
+    if (pwForm) {{
+      var seenInForm = false;
+      for (var i = all.length - 1; i >= 0; i--) {{
+        var el = all[i];
+        if (el === pwInput) {{
+          seenInForm = true;
+          continue;
+        }}
+        if (seenInForm && getOwnerForm(el) === pwForm && isUsernameCandidate(el)) return el;
+      }}
+    }}
     var seenPw = false;
-    for (var i = scope.length - 1; i >= 0; i--) {{
-      var el = scope[i];
-      if (el === pwInput) {{
+    for (var j = all.length - 1; j >= 0; j--) {{
+      if (all[j] === pwInput) {{
         seenPw = true;
         continue;
       }}
-      if (seenPw && isUsernameCandidate(el)) return el;
-    }}
-    if (pwForm) {{
-      var all = docQueryAll.call(document, "input");
-      seenPw = false;
-      for (var j = all.length - 1; j >= 0; j--) {{
-        if (all[j] === pwInput) {{
-          seenPw = true;
-          continue;
-        }}
-        if (seenPw && isUsernameCandidate(all[j])) return all[j];
-      }}
+      if (seenPw && isUsernameCandidate(all[j])) return all[j];
     }}
     return null;
   }}
@@ -364,7 +366,15 @@ pub fn fill_generated_password_js(password: &str, expected_origin: &str) -> Stri
     return "cross_origin_form";
   }}
   var primaryForm = getOwnerForm(primary);
-  var scope = primaryForm ? elemQueryAll.call(primaryForm, 'input[type="password"]') : [primary];
+  var scope = [];
+  if (primaryForm) {{
+    var allPw = docQueryAll.call(document, 'input[type="password"]');
+    for (var i = 0; i < allPw.length; i++) {{
+      if (getOwnerForm(allPw[i]) === primaryForm) scope.push(allPw[i]);
+    }}
+  }} else {{
+    scope.push(primary);
+  }}
   var filledCount = 0;
   for (var j = 0; j < scope.length; j++) {{
     var el = scope[j];
@@ -520,11 +530,14 @@ mod tests {
             assert!(js.contains("inset(100%"));
             assert!(js.contains("hasCrossOriginFormAction"));
             assert!(js.contains("cross_origin_form"));
-            assert!(js.contains("document.baseURI"));
+            assert!(js.contains("Node.prototype, \"baseURI\""));
+            assert!(js.contains("baseUriGetter.get.call(document)"));
             assert!(js.contains("Element.prototype.getAttribute"));
             assert!(js.contains("getOwnerForm(sub) !== form"));
             assert!(js.contains("matchesExpectedOrigin"));
             assert!(js.contains("origin_changed"));
+            assert!(js.contains("HTMLInputElement.prototype, \"value\""));
+            assert!(!js.contains("elemQueryAll"));
         }
         assert!(fill_js.contains("docQueryAll.call(document, 'input[type=\"password\"]')"));
     }

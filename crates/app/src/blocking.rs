@@ -8,7 +8,10 @@ use std::time::{Instant, UNIX_EPOCH};
 
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
-use browser_core::{HistoryStore, STARTER_FILTERS_JSON, XdgPaths};
+use browser_core::{
+    HistoryStore, STARTER_FILTERS_JSON, XdgPaths, current_euid, is_trusted_unix_dir_mode,
+    is_trusted_unix_mode, set_unix_mode_nofollow,
+};
 use gtk4::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager, WebContext};
 
@@ -41,7 +44,7 @@ const SKIP_HOSTS: &[&str] = &[
     "ip6-localhost",
     "ip6-loopback",
 ];
-const FILTER_MAX_BYTES: &str = "20971520";
+const FILTER_MAX_BYTES: u64 = 20_971_520;
 static TMP_FILE_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 struct FilterSourceSpec {
@@ -109,13 +112,32 @@ pub struct FilterUpdateReport {
     pub errors: Vec<String>,
 }
 
-/// Downloads official HTTPS-only ABP/uBlock/malware filter lists using `curl`,
-/// validates each response before atomically replacing existing files (`0600`),
-/// and rebuilds the serialized adblock engine cache.
-fn fetch_https_bytes(url: &str, max_bytes: &str) -> Result<Vec<u8>, String> {
+fn read_regular_file_capped(path: &Path, max_bytes: u64) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max_bytes {
+        return None;
+    }
+    Some(buf)
+}
+
+fn fetch_https_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
     use std::io::Read as _;
     use std::process::Stdio;
-    let limit = max_bytes.parse::<u64>().unwrap_or(16 * 1024 * 1024);
+    let max_bytes_str = max_bytes.to_string();
     let mut child = std::process::Command::new("curl")
         .args([
             "-q",
@@ -126,11 +148,11 @@ fn fetch_https_bytes(url: &str, max_bytes: &str) -> Result<Vec<u8>, String> {
             "--tlsv1.2",
             "--connect-timeout",
             "10",
-            "-fsSL",
+            "-fsL",
             "--max-time",
             "30",
             "--max-filesize",
-            max_bytes,
+            &max_bytes_str,
             "--",
             url,
         ])
@@ -140,28 +162,39 @@ fn fetch_https_bytes(url: &str, max_bytes: &str) -> Result<Vec<u8>, String> {
         .spawn()
         .map_err(|err| format!("failed to run curl ({err})"))?;
     let mut buf = Vec::new();
-    let read_res = child
-        .stdout
-        .take()
-        .ok_or_else(|| "curl stdout unavailable".to_string())?
-        .take(limit + 1)
-        .read_to_end(&mut buf);
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err("curl stdout unavailable".to_string());
+    };
+    let read_res = stdout.take(max_bytes + 1).read_to_end(&mut buf);
     let status = child
         .wait()
         .map_err(|err| format!("failed waiting for curl ({err})"))?;
+    if buf.len() as u64 > max_bytes {
+        return Err("response exceeded maximum size".to_string());
+    }
     if !status.success() {
         return Err(format!("curl exited with {status}"));
     }
     read_res.map_err(|err| format!("failed reading curl output ({err})"))?;
-    if buf.len() as u64 > limit {
-        return Err("response exceeded maximum size".to_string());
-    }
     Ok(buf)
 }
 
+enum ResourceUpdate {
+    Updated,
+    UpToDate,
+    Failed(String),
+}
+
+/// Downloads official HTTPS-only ABP/uBlock/malware filter lists using `curl`,
+/// validates each response before atomically replacing existing files (`0600`),
+/// and rebuilds the serialized adblock engine cache.
 pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdateReport {
     let _ = fs::create_dir_all(filters_dir);
     let _ = fs::create_dir_all(cache_dir);
+    let _ = set_unix_mode_nofollow(filters_dir, 0o700);
+    let _ = set_unix_mode_nofollow(cache_dir, 0o700);
 
     let mut updated = 0usize;
     let mut errors = Vec::new();
@@ -194,10 +227,10 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
         }
     }
 
-    if let Some(err) = update_resources_bundle(filters_dir) {
-        errors.push(err);
-    } else {
-        updated += 1;
+    match update_resources_bundle(filters_dir) {
+        ResourceUpdate::Updated => updated += 1,
+        ResourceUpdate::UpToDate => {}
+        ResourceUpdate::Failed(err) => errors.push(err),
     }
 
     if updated > 0 {
@@ -210,24 +243,26 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
     }
 }
 
-fn update_resources_bundle(filters_dir: &Path) -> Option<String> {
+fn update_resources_bundle(filters_dir: &Path) -> ResourceUpdate {
     let dest = filters_dir.join(RESOURCES_FILENAME);
-    if let Ok(existing) = fs::read(&dest)
+    if let Some(existing) = read_regular_file_capped(&dest, FILTER_MAX_BYTES)
         && looks_like_resources_json(&existing)
     {
-        return None;
+        return ResourceUpdate::UpToDate;
     }
     match fetch_https_bytes(RESOURCES_URL, FILTER_MAX_BYTES) {
         Ok(bytes) => {
             if !looks_like_resources_json(&bytes) {
-                return Some(format!("{RESOURCES_FILENAME}: invalid resource bundle"));
+                return ResourceUpdate::Failed(format!(
+                    "{RESOURCES_FILENAME}: invalid resource bundle"
+                ));
             }
             if let Err(err) = write_bytes_atomic(&dest, &bytes) {
-                return Some(format!("{RESOURCES_FILENAME}: write failed ({err})"));
+                return ResourceUpdate::Failed(format!("{RESOURCES_FILENAME}: write failed ({err})"));
             }
-            None
+            ResourceUpdate::Updated
         }
-        Err(err) => Some(format!("{RESOURCES_FILENAME}: {err}")),
+        Err(err) => ResourceUpdate::Failed(format!("{RESOURCES_FILENAME}: {err}")),
     }
 }
 
@@ -304,20 +339,6 @@ fn sha256_hex(data: &[u8]) -> String {
         out.push_str(&format!("{word:08x}"));
     }
     out
-}
-
-fn set_dir_unix_mode_nofollow(path: &Path, mode: u32) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_dir()) {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, mode);
-    }
 }
 
 fn convert_hosts_list_to_abp(bytes: &[u8]) -> Option<Vec<u8>> {
@@ -423,6 +444,24 @@ fn looks_like_filter_list(bytes: &[u8]) -> bool {
     lines >= 100 && rule_lines >= 10
 }
 
+fn push_threat_host(out: &mut Vec<String>, host: &str) {
+    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+        out.push(ip.to_string());
+        let segs = ip.to_ipv6_mapped().segments();
+        out.push(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
+    } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+        if let Some(v4) = ip.to_ipv4_mapped() {
+            out.push(v4.to_string());
+            let segs = v4.to_ipv6_mapped().segments();
+            out.push(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
+        } else {
+            out.push(format!("[{ip}]"));
+        }
+    } else {
+        out.push(host.to_string());
+    }
+}
+
 fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
     let files: Vec<PathBuf> = THREAT_FILTER_FILENAMES
         .iter()
@@ -434,8 +473,10 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
     }
     // Hash into a single token because manifest.tsv uses `\t` and `\n` delimiters.
     let stamp = fnv1a_64_hex(stamp_for_files(&files).as_bytes());
-    let mut domains = std::collections::BTreeSet::new();
-    let mut excluded = HashSet::new();
+    let mut blocks: Vec<(String, Vec<String>, bool)> = Vec::new();
+    let mut block_badfilters: HashSet<(String, Vec<String>)> = HashSet::new();
+    let mut exceptions: Vec<(String, Vec<String>)> = Vec::new();
+    let mut exc_badfilters: HashSet<(String, Vec<String>)> = HashSet::new();
     for path in &files {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
@@ -454,7 +495,9 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
             };
             let opts_lower = opts.to_ascii_lowercase();
             let mut is_badfilter = false;
-            // Skip scoped allow/third-party-only rules; keep empty, $all, $doc, $document, $websocket, $badfilter.
+            let mut is_important = false;
+            let mut norm_opts: Vec<String> = Vec::new();
+            // Skip scoped allow/third-party-only rules; keep empty, $all, $doc, $document, $websocket, $important, $badfilter.
             if !opts_lower.is_empty() {
                 let Some(opt_str) = opts_lower.strip_prefix('$') else {
                     continue;
@@ -463,7 +506,14 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
                 for o in opt_str.split(',').map(str::trim) {
                     match o {
                         "badfilter" => is_badfilter = true,
-                        "all" | "doc" | "document" | "websocket" | "important" => {}
+                        "important" => {
+                            is_important = true;
+                            norm_opts.push("important".to_string());
+                        }
+                        "all" | "doc" | "document" | "websocket" => {
+                            let canonical = if o == "doc" { "document" } else { o };
+                            norm_opts.push(canonical.to_string());
+                        }
                         _ => ok = false,
                     }
                 }
@@ -471,34 +521,44 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
                     continue;
                 }
             }
+            norm_opts.sort();
+            norm_opts.dedup();
             let host = host_raw.trim().trim_end_matches('.').to_ascii_lowercase();
             if !is_safe_threat_host(&host) {
                 continue;
             }
-            if is_exception || is_badfilter {
-                if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                    excluded.insert(ip.to_string());
-                    let segs = ip.to_ipv6_mapped().segments();
-                    excluded.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
-                } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-                    excluded.insert(format!("[{ip}]"));
+            let mut forms = Vec::with_capacity(2);
+            push_threat_host(&mut forms, &host);
+            for form in forms {
+                if is_exception {
+                    if is_badfilter {
+                        exc_badfilters.insert((form, norm_opts.clone()));
+                    } else {
+                        exceptions.push((form, norm_opts.clone()));
+                    }
+                } else if is_badfilter {
+                    block_badfilters.insert((form, norm_opts.clone()));
                 } else {
-                    excluded.insert(host);
+                    blocks.push((form, norm_opts.clone(), is_important));
                 }
-                continue;
-            }
-            if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-                domains.insert(ip.to_string());
-                let segs = ip.to_ipv6_mapped().segments();
-                domains.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
-            } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
-                domains.insert(format!("[{ip}]"));
-            } else {
-                domains.insert(host);
             }
         }
     }
-    domains.retain(|d| !excluded.contains(d));
+    let excluded_hosts: HashSet<String> = exceptions
+        .into_iter()
+        .filter(|entry| !exc_badfilters.contains(entry))
+        .map(|(h, _)| h)
+        .collect();
+    let mut domains = std::collections::BTreeSet::new();
+    for (host, opts, is_important) in blocks {
+        if block_badfilters.contains(&(host.clone(), opts)) {
+            continue;
+        }
+        if !is_important && excluded_hosts.contains(&host) {
+            continue;
+        }
+        domains.insert(host);
+    }
     if domains.is_empty() {
         return Vec::new();
     }
@@ -560,10 +620,37 @@ struct FilterSpec {
 /// so warm launches call `store.load(...)` without reading or recompiling unchanged JSON.
 /// Callers must not hold a `RefCell` borrow of `BrowserState` when calling
 /// `apply_to_ucm`, because WebKit may dispatch signals synchronously.
+fn prune_stale_ids<F>(
+    store: &UserContentFilterStore,
+    manifest_path: &Path,
+    manifest: &mut ManifestMap,
+    mut is_stale: F,
+) where
+    F: FnMut(&str) -> bool,
+{
+    let stale: Vec<String> = manifest
+        .keys()
+        .filter(|id| is_stale(id))
+        .cloned()
+        .collect();
+    if stale.is_empty() {
+        return;
+    }
+    for id in &stale {
+        manifest.remove(id);
+        store.remove(id, None::<&gio::Cancellable>, |_| {});
+    }
+    let _ = save_manifest_atomic(manifest_path, manifest);
+}
+
 struct PendingThreatBatch {
+    seq: u64,
     remaining: usize,
+    expected: usize,
+    failed: bool,
     active_ids: HashSet<String>,
     staged: Vec<UserContentFilter>,
+    manifest_entries: Vec<(String, u64, String)>,
 }
 
 pub struct FilterManager {
@@ -573,6 +660,7 @@ pub struct FilterManager {
     profile: bool,
     generation: Cell<u64>,
     extension_active: Cell<bool>,
+    threat_batch_seq: Cell<u64>,
     compiled: RefCell<Vec<UserContentFilter>>,
     threat_compiled: RefCell<Vec<UserContentFilter>>,
     threat_batch: RefCell<Option<PendingThreatBatch>>,
@@ -592,18 +680,9 @@ impl FilterManager {
         let mut specs = discover_filters(paths);
         specs.extend(build_threat_ws_specs(&paths.filters_dir));
         let active_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
-        let stale_ids: Vec<String> = manifest
-            .keys()
-            .filter(|id| !active_ids.contains(*id))
-            .cloned()
-            .collect();
-        if !stale_ids.is_empty() {
-            for id in &stale_ids {
-                manifest.remove(id);
-                store.remove(id, None::<&gio::Cancellable>, |_| {});
-            }
-            let _ = save_manifest_atomic(&manifest_path, &manifest);
-        }
+        prune_stale_ids(&store, &manifest_path, &mut manifest, |id| {
+            !active_ids.contains(id)
+        });
 
         let manager = Rc::new(Self {
             store,
@@ -612,6 +691,7 @@ impl FilterManager {
             profile,
             generation: Cell::new(0),
             extension_active: Cell::new(true),
+            threat_batch_seq: Cell::new(0),
             compiled: RefCell::new(Vec::new()),
             threat_compiled: RefCell::new(Vec::new()),
             threat_batch: RefCell::new(None),
@@ -619,16 +699,18 @@ impl FilterManager {
             next_listener_id: Cell::new(1),
         });
 
+        let init_threat_seq = manager.threat_batch_seq.get();
         for spec in specs {
             let cache_hit = manager
                 .manifest
                 .borrow()
                 .get(&spec.id)
                 .is_some_and(|(len, stamp)| *len == spec.len && stamp == &spec.stamp);
+            let threat_seq = spec.is_threat.then_some(init_threat_seq);
             if cache_hit {
-                manager.load_cached_filter(spec);
+                manager.load_cached_filter(spec, threat_seq);
             } else {
-                manager.compile_filter_from_source(spec, false);
+                manager.compile_filter_from_source(spec, None, threat_seq);
             }
         }
 
@@ -636,6 +718,8 @@ impl FilterManager {
     }
 
     pub fn reload_threat_ws_filters(self: &Rc<Self>, filters_dir: &Path) {
+        let next_seq = self.threat_batch_seq.get().wrapping_add(1);
+        self.threat_batch_seq.set(next_seq);
         let specs = build_threat_ws_specs(filters_dir);
         let active_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
         if specs.is_empty() {
@@ -646,12 +730,16 @@ impl FilterManager {
             return;
         }
         *self.threat_batch.borrow_mut() = Some(PendingThreatBatch {
+            seq: next_seq,
             remaining: specs.len(),
+            expected: specs.len(),
+            failed: false,
             active_ids,
             staged: Vec::with_capacity(specs.len()),
+            manifest_entries: Vec::with_capacity(specs.len()),
         });
         for spec in specs {
-            self.compile_filter_from_source(spec, true);
+            self.compile_filter_from_source(spec, Some(next_seq), Some(next_seq));
         }
     }
 
@@ -698,7 +786,7 @@ impl FilterManager {
         self.extension_active.get()
     }
 
-    fn load_cached_filter(self: &Rc<Self>, spec: FilterSpec) {
+    fn load_cached_filter(self: &Rc<Self>, spec: FilterSpec, threat_seq: Option<u64>) {
         let manager = Rc::clone(self);
         let id = spec.id.clone();
         let is_threat = spec.is_threat;
@@ -706,6 +794,11 @@ impl FilterManager {
         self.store
             .load(&id, None::<&gio::Cancellable>, move |result| match result {
                 Ok(filter) => {
+                    if let Some(seq) = threat_seq
+                        && seq != manager.threat_batch_seq.get()
+                    {
+                        return;
+                    }
                     if manager.profile {
                         eprintln!(
                             "[filters] {} loaded in {}ms",
@@ -716,12 +809,22 @@ impl FilterManager {
                     manager.publish_filter(filter, is_threat);
                 }
                 Err(_) => {
-                    manager.compile_filter_from_source(spec, false);
+                    if let Some(seq) = threat_seq
+                        && seq != manager.threat_batch_seq.get()
+                    {
+                        return;
+                    }
+                    manager.compile_filter_from_source(spec, None, threat_seq);
                 }
             });
     }
 
-    fn compile_filter_from_source(self: &Rc<Self>, spec: FilterSpec, staged_threat: bool) {
+    fn compile_filter_from_source(
+        self: &Rc<Self>,
+        spec: FilterSpec,
+        staged_threat_seq: Option<u64>,
+        threat_seq: Option<u64>,
+    ) {
         let bytes = match &spec.source {
             FilterSource::Static(raw) => glib::Bytes::from_static(raw),
             FilterSource::Owned(raw) => glib::Bytes::from_owned(raw.clone()),
@@ -729,8 +832,8 @@ impl FilterManager {
                 Ok(raw) => glib::Bytes::from_owned(raw),
                 Err(err) => {
                     eprintln!("failed to read content filter {}: {err}", path.display());
-                    if staged_threat {
-                        self.finish_staged_threat(None);
+                    if let Some(seq) = staged_threat_seq {
+                        self.finish_staged_threat(seq, None);
                     }
                     return;
                 }
@@ -746,17 +849,13 @@ impl FilterManager {
         let started = Instant::now();
         self.store
             .save(&id, &bytes, None::<&gio::Cancellable>, move |result| {
+                if let Some(seq) = threat_seq
+                    && seq != manager.threat_batch_seq.get()
+                {
+                    return;
+                }
                 match result {
                     Ok(filter) => {
-                        let snapshot = {
-                            let mut map = manager.manifest.borrow_mut();
-                            map.insert(id_for_cb.clone(), (len, stamp));
-                            map.clone()
-                        };
-                        if let Err(err) = save_manifest_atomic(&manager.manifest_path, &snapshot)
-                        {
-                            eprintln!("failed to update filter manifest: {err}");
-                        }
                         if manager.profile {
                             eprintln!(
                                 "[filters] {} compiled in {}ms",
@@ -764,30 +863,48 @@ impl FilterManager {
                                 started.elapsed().as_millis()
                             );
                         }
-                        if staged_threat {
-                            manager.finish_staged_threat(Some(filter));
+                        if let Some(seq) = staged_threat_seq {
+                            manager.finish_staged_threat(seq, Some((filter, id_for_cb, len, stamp)));
                         } else {
+                            let snapshot = {
+                                let mut map = manager.manifest.borrow_mut();
+                                map.insert(id_for_cb, (len, stamp));
+                                map.clone()
+                            };
+                            if let Err(err) =
+                                save_manifest_atomic(&manager.manifest_path, &snapshot)
+                            {
+                                eprintln!("failed to update filter manifest: {err}");
+                            }
                             manager.publish_filter(filter, is_threat);
                         }
                     }
                     Err(err) => {
                         eprintln!("failed to compile content filter '{id_for_cb}': {err}");
-                        if staged_threat {
-                            manager.finish_staged_threat(None);
+                        if let Some(seq) = staged_threat_seq {
+                            manager.finish_staged_threat(seq, None);
                         }
                     }
                 }
             });
     }
 
-    fn finish_staged_threat(&self, filter: Option<UserContentFilter>) {
+    fn finish_staged_threat(
+        &self,
+        seq: u64,
+        item: Option<(UserContentFilter, String, u64, String)>,
+    ) {
         let ready = {
             let mut slot = self.threat_batch.borrow_mut();
-            let Some(batch) = slot.as_mut() else {
+            let Some(batch) = slot.as_mut().filter(|b| b.seq == seq) else {
                 return;
             };
-            if let Some(f) = filter {
-                batch.staged.push(f);
+            match item {
+                Some((f, id, len, stamp)) => {
+                    batch.staged.push(f);
+                    batch.manifest_entries.push((id, len, stamp));
+                }
+                None => batch.failed = true,
             }
             batch.remaining = batch.remaining.saturating_sub(1);
             if batch.remaining == 0 {
@@ -799,32 +916,29 @@ impl FilterManager {
         let Some(batch) = ready else {
             return;
         };
-        if !batch.staged.is_empty() {
-            *self.threat_compiled.borrow_mut() = batch.staged;
-            self.prune_stale_threat_ids(&batch.active_ids);
-            self.bump_and_notify();
+        if batch.failed || batch.staged.len() != batch.expected || batch.staged.is_empty() {
+            eprintln!("[filters] aborted incomplete threat-WS reload ({}/{})", batch.staged.len(), batch.expected);
+            return;
         }
+        {
+            let mut map = self.manifest.borrow_mut();
+            for (id, len, stamp) in batch.manifest_entries {
+                map.insert(id, (len, stamp));
+            }
+            if let Err(err) = save_manifest_atomic(&self.manifest_path, &map) {
+                eprintln!("failed to update filter manifest: {err}");
+            }
+        }
+        *self.threat_compiled.borrow_mut() = batch.staged;
+        self.prune_stale_threat_ids(&batch.active_ids);
+        self.bump_and_notify();
     }
 
     fn prune_stale_threat_ids(&self, active_ids: &HashSet<String>) {
-        let stale: Vec<String> = {
-            let mut map = self.manifest.borrow_mut();
-            let stale: Vec<String> = map
-                .keys()
-                .filter(|id| id.starts_with("threat-ws-") && !active_ids.contains(*id))
-                .cloned()
-                .collect();
-            for id in &stale {
-                map.remove(id);
-            }
-            if !stale.is_empty() {
-                let _ = save_manifest_atomic(&self.manifest_path, &map);
-            }
-            stale
-        };
-        for id in stale {
-            self.store.remove(&id, None::<&gio::Cancellable>, |_| {});
-        }
+        let mut map = self.manifest.borrow_mut();
+        prune_stale_ids(&self.store, &self.manifest_path, &mut map, |id| {
+            id.starts_with("threat-ws-") && !active_ids.contains(id)
+        });
     }
 
     fn publish_filter(&self, filter: UserContentFilter, is_threat: bool) {
@@ -1038,15 +1152,7 @@ const SYSTEM_EXT_DIR: &str = "/usr/lib/vim-browser";
 const ALLOW_USER_EXT_ENV: &str = "BROWSER_ALLOW_USER_EXTENSION";
 
 #[cfg(unix)]
-fn current_euid() -> Option<u32> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
-    let uid_line = status.lines().find(|line| line.starts_with("Uid:"))?;
-    uid_line.split_whitespace().nth(2)?.parse::<u32>().ok()
-}
-
-#[cfg(unix)]
 fn is_trusted_extension_dir(dir: &Path, lib_name: &str, euid: u32) -> bool {
-    use std::os::unix::fs::MetadataExt;
     let Ok(dir_meta) = fs::symlink_metadata(dir) else {
         return false;
     };
@@ -1054,14 +1160,15 @@ fn is_trusted_extension_dir(dir: &Path, lib_name: &str, euid: u32) -> bool {
     let Ok(so_meta) = fs::symlink_metadata(&so_path) else {
         return false;
     };
-    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+    if !dir_meta.is_dir() {
         eprintln!(
             "[security warning] skipping {lib_name} in {}: directory is missing or a symlink",
             dir.display()
         );
         return false;
     }
-    if (dir_meta.uid() != 0 && dir_meta.uid() != euid) || (dir_meta.mode() & 0o022 != 0) {
+    if !is_trusted_unix_mode(&dir_meta, euid) {
+        use std::os::unix::fs::MetadataExt;
         eprintln!(
             "[security warning] skipping {lib_name} in {}: unsafe directory owner or permissions ({:o})",
             dir.display(),
@@ -1069,14 +1176,31 @@ fn is_trusted_extension_dir(dir: &Path, lib_name: &str, euid: u32) -> bool {
         );
         return false;
     }
-    if !so_meta.is_file() || so_meta.file_type().is_symlink() {
+    for ancestor in dir.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(ancestor) else {
+            return false;
+        };
+        if !meta.is_dir() || !is_trusted_unix_dir_mode(&meta, euid) {
+            eprintln!(
+                "[security warning] skipping {lib_name} in {}: unsafe ancestor directory {}",
+                dir.display(),
+                ancestor.display()
+            );
+            return false;
+        }
+    }
+    if !so_meta.is_file() {
         eprintln!(
             "[security warning] skipping {}: not a regular non-symlink file",
             so_path.display()
         );
         return false;
     }
-    if (so_meta.uid() != 0 && so_meta.uid() != euid) || (so_meta.mode() & 0o022 != 0) {
+    if !is_trusted_unix_mode(&so_meta, euid) {
+        use std::os::unix::fs::MetadataExt;
         eprintln!(
             "[security warning] skipping {}: unsafe file owner or permissions ({:o})",
             so_path.display(),
@@ -1084,12 +1208,31 @@ fn is_trusted_extension_dir(dir: &Path, lib_name: &str, euid: u32) -> bool {
         );
         return false;
     }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_so = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e == "so");
+        if !is_so {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || !is_trusted_unix_mode(&meta, euid) {
+            eprintln!(
+                "[security warning] skipping extension dir {}: untrusted sibling {}",
+                dir.display(),
+                path.display()
+            );
+            return false;
+        }
+    }
     true
-}
-
-#[cfg(not(unix))]
-fn current_euid() -> Option<u32> {
-    Some(0)
 }
 
 #[cfg(not(unix))]
@@ -1102,7 +1245,7 @@ fn find_adblock_extension_dir(paths: &XdgPaths) -> Option<PathBuf> {
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let allow_user_ext = env::var(ALLOW_USER_EXT_ENV).is_ok_and(|v| v == "1");
-    let euid = current_euid()?;
+    let euid = current_euid().unwrap_or(0);
     find_adblock_extension_dir_in(
         paths,
         exe_dir.as_deref(),
@@ -1157,14 +1300,14 @@ pub fn configure_web_context(
     };
     let _ = fs::create_dir_all(&paths.filters_dir);
     let _ = fs::create_dir_all(&paths.adblock_cache_dir);
-    set_dir_unix_mode_nofollow(&paths.filters_dir, 0o700);
-    set_dir_unix_mode_nofollow(&paths.adblock_cache_dir, 0o700);
+    let _ = set_unix_mode_nofollow(&paths.filters_dir, 0o700);
+    let _ = set_unix_mode_nofollow(&paths.adblock_cache_dir, 0o700);
     ctx.add_path_to_sandbox(&ext_dir, true);
     ctx.add_path_to_sandbox(&paths.filters_dir, true);
     ctx.add_path_to_sandbox(&paths.adblock_cache_dir, true);
     if let Some(shield_dir) = paths.shield_disabled_file.parent() {
         let _ = fs::create_dir_all(shield_dir);
-        set_dir_unix_mode_nofollow(shield_dir, 0o700);
+        let _ = set_unix_mode_nofollow(shield_dir, 0o700);
         ctx.add_path_to_sandbox(shield_dir, true);
     }
     sync_adblock_config_file(paths, block_enabled, strip_cross_origin_referer);
@@ -1611,7 +1754,24 @@ mod tests {
 
         fs::write(
             filters.join("phishing-filter.txt"),
-            "||phish.example^$all\n||ads.example^$third-party\n||path.example/evil^$all\n||allowed.example^$all\n@@||allowed.example^$all\n||badfilt.example^$all\n||badfilt.example^$badfilter\n||2001:db8::1^$all\n",
+            concat!(
+                "||phish.example^$all\n",
+                "||ads.example^$third-party\n",
+                "||path.example/evil^$all\n",
+                "||allowed.example^$all\n",
+                "@@||allowed.example^$all\n",
+                "||exc-canceled.example^$all\n",
+                "@@||exc-canceled.example^$all\n",
+                "@@||exc-canceled.example^$all,badfilter\n",
+                "||imp.example^$all,important\n",
+                "@@||imp.example^$all\n",
+                "||badfilt.example^$all\n",
+                "||badfilt.example^$all,badfilter\n",
+                "||badfilt-mismatch.example^$all\n",
+                "||badfilt-mismatch.example^$doc,badfilter\n",
+                "||2001:db8::1^$all\n",
+                "||::ffff:198.51.100.3^$all\n",
+            ),
         )
         .unwrap();
         fs::write(
@@ -1644,6 +1804,11 @@ mod tests {
         assert!(filters_list.iter().any(|f| f.contains("ws-only\\.example")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("198\\.51\\.100\\.2")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("\\[::ffff:c633:6402\\]")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("198\\.51\\.100\\.3")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("\\[::ffff:c633:6403\\]")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("exc-canceled\\.example")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("imp\\.example")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("badfilt-mismatch\\.example")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("\\[2001:db8::1\\]")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("allowed\\.example")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("badfilt\\.example")), "{filters_list:?}");
