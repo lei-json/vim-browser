@@ -803,16 +803,19 @@ mod tests {
                 filename: "clip.mp4".into(),
                 dest: PathBuf::from("/tmp/clip.mp4"),
                 state: DownloadState::Active(42),
+                private: false,
             },
             DownloadItem {
                 filename: "notes.pdf".into(),
                 dest: PathBuf::from("/tmp/notes.pdf"),
                 state: DownloadState::Finished,
+                private: false,
             },
             DownloadItem {
                 filename: "bad.zip".into(),
                 dest: PathBuf::from("/tmp/bad.zip"),
                 state: DownloadState::Failed("network error".into()),
+                private: false,
             },
         ];
         let dl_filtered: Vec<_> = dls

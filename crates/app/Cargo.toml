@@ -13,5 +13,6 @@ path = "src/main.rs"
 adblock.workspace = true
 browser-core.workspace = true
 gtk4.workspace = true
+libc = "0.2"
 serde_json.workspace = true
 webkit6.workspace = true

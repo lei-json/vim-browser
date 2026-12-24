@@ -76,8 +76,9 @@ impl SessionCoordinator {
         self.all_sessions.borrow_mut().insert(container, session);
     }
 
-    fn all_sessions(&self) -> Vec<NetworkSession> {
-        self.all_sessions.borrow().values().cloned().collect()
+    fn all_session_entries(&self) -> (HashSet<ContainerId>, Vec<NetworkSession>) {
+        let map = self.all_sessions.borrow();
+        (map.keys().cloned().collect(), map.values().cloned().collect())
     }
 
     pub fn seed_next_window_id(&self, max_existing: i64) {
@@ -490,19 +491,23 @@ pub fn open_window(
                 )
             };
             if !window_private {
-                if session_coord.should_delete_on_close() {
+                let (opts, app, paths) = {
+                    let st = state.borrow();
+                    (st.runtime.options(), st.app.clone(), st.runtime.paths())
+                };
+                if !opts.restore_session || opts.clear_data_on_exit {
+                    let _ = history.clear_session();
+                } else if session_coord.should_delete_on_close() {
                     let _ = history.delete_window_session(window_id);
                 } else {
                     persist_session(&state);
                 }
-                if session_coord.should_clear_data_on_close() {
-                    let (clear_on_exit, app) = {
-                        let st = state.borrow();
-                        (st.runtime.options().clear_data_on_exit, st.app.clone())
-                    };
-                    if clear_on_exit {
-                        clear_website_data_async(&app, session_coord.all_sessions(), false);
-                    }
+                if session_coord.should_clear_data_on_close() && opts.clear_data_on_exit {
+                    let _ = history.clear_history();
+                    let _ = history.clear_session();
+                    let (opened, sessions) = session_coord.all_session_entries();
+                    clear_unopened_container_dirs(&paths, &opened);
+                    clear_website_data_async(&app, sessions, false);
                 }
                 session_coord.unregister_normal_window(window_id);
             }
@@ -1097,7 +1102,10 @@ fn clear_website_data_async(app: &Application, sessions: Vec<NetworkSession>, qu
             webkit6::WebsiteDataTypes::ALL,
             glib::TimeSpan::from_seconds(0),
             None::<&gio::Cancellable>,
-            move |_| {
+            move |res| {
+                if let Err(err) = res {
+                    eprintln!("[privacy warning] failed to clear website data: {err}");
+                }
                 let _ = tx.send(());
             },
         );
@@ -1148,11 +1156,47 @@ fn js_enabled_for_url(
     })
 }
 
+fn clear_unopened_container_dirs(
+    paths: &browser_core::XdgPaths,
+    opened: &HashSet<ContainerId>,
+) {
+    for root in [
+        paths.data_dir.join("containers"),
+        paths.cache_dir.join("containers"),
+    ] {
+        let Ok(entries) = fs::read_dir(&root) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() || ft.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(cid) = ContainerId::new(&name) else {
+                continue;
+            };
+            if !opened.contains(&cid) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
 fn set_dir_private(path: &std::path::Path) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_dir()
+            && !meta.file_type().is_symlink()
+        {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
     }
     #[cfg(not(unix))]
     {
@@ -1177,9 +1221,18 @@ fn session_for(
     if let Some(existing) = st.sessions.get(container) {
         return (existing.clone(), false);
     }
-    let dirs = st.runtime.paths().container_dirs(container);
+    let paths = st.runtime.paths();
+    let dirs = paths.container_dirs(container);
     let _ = fs::create_dir_all(&dirs.data_dir);
     let _ = fs::create_dir_all(&dirs.cache_dir);
+    set_dir_private(&paths.data_dir);
+    set_dir_private(&paths.cache_dir);
+    if let Some(parent) = dirs.data_dir.parent() {
+        set_dir_private(parent);
+    }
+    if let Some(parent) = dirs.cache_dir.parent() {
+        set_dir_private(parent);
+    }
     set_dir_private(&dirs.data_dir);
     set_dir_private(&dirs.cache_dir);
     let data = dirs.data_dir.to_string_lossy().into_owned();
@@ -1222,6 +1275,7 @@ fn add_tab_with_options(
         is_new_session,
         shield_enabled,
         target_url,
+        tab_private,
     ) = {
         let mut st = state.borrow_mut();
         if track_popup && st.global_popups >= MAX_POPUPS_GLOBAL {
@@ -1303,11 +1357,12 @@ fn add_tab_with_options(
             is_new_session,
             shield_enabled,
             target_url,
+            tab_private,
         )
     };
 
     if is_new_session {
-        downloads.hook_session(&session);
+        downloads.hook_session(&session, tab_private);
     }
     filters.apply_to_ucm(&ucm, shield_enabled);
     wire_tab_signals(state, tab_id, &web_view);
@@ -1889,20 +1944,30 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 win.close();
             }
             HostEffect::Quit => {
-                let (session_coord, app, clear_on_exit) = {
+                let (session_coord, app, history, paths, opts) = {
                     let st = state.borrow();
                     (
                         Rc::clone(&st.session_coord),
                         st.app.clone(),
-                        st.runtime.options().clear_data_on_exit,
+                        Rc::clone(&st.history),
+                        st.runtime.paths(),
+                        st.runtime.options(),
                     )
                 };
                 session_coord.mark_quitting();
-                if !clear_on_exit {
-                    session_coord.persist_all_normal_windows();
+                if !opts.clear_data_on_exit {
+                    if opts.restore_session {
+                        session_coord.persist_all_normal_windows();
+                    } else {
+                        let _ = history.clear_session();
+                    }
                     app.quit();
                 } else {
-                    clear_website_data_async(&app, session_coord.all_sessions(), true);
+                    let _ = history.clear_history();
+                    let _ = history.clear_session();
+                    let (opened, sessions) = session_coord.all_session_entries();
+                    clear_unopened_container_dirs(&paths, &opened);
+                    clear_website_data_async(&app, sessions, true);
                 }
             }
             HostEffect::Back => {
@@ -1981,20 +2046,20 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         }
                         return;
                     }
-                    let (target, cur_url) = {
+                    let (target, cur_url, tab_private) = {
                         let Ok(st) = state_ref.try_borrow() else {
                             return;
                         };
                         let opts = st.runtime.options();
                         let resolved = resolve_input(trimmed, &opts.search_url_template);
-                        let cur = st
-                            .tabs
-                            .get(st.active_index)
-                            .map(|t| t.url.clone())
-                            .unwrap_or_default();
+                        let active = st.tabs.get(st.active_index);
+                        let cur = active.map(|t| t.url.clone()).unwrap_or_default();
+                        let priv_flag =
+                            st.window_private || active.is_some_and(|t| t.private);
                         (
                             sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only),
                             cur,
+                            priv_flag,
                         )
                     };
                     if should_block_navigation(&cur_url, &target) {
@@ -2011,7 +2076,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     }
                     if new_tab {
                         if state_ref.try_borrow().is_ok() {
-                            add_tab(&state_ref, Some(target), None, false);
+                            add_tab(&state_ref, Some(target), None, tab_private);
                         }
                     } else if let Some(wv) = state_ref
                         .try_borrow()
@@ -2440,6 +2505,10 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         if st.popup_tabs.remove(&removed.id) {
             st.global_popups = st.global_popups.saturating_sub(1);
         }
+        if removed.private && !st.window_private && !st.tabs.iter().any(|t| t.private) {
+            st.ephemeral_session = None;
+            st.private_permissions.clear();
+        }
         let stack = st.stack.clone();
         let close_window = if st.tabs.is_empty() {
             Some(st.window.clone())
@@ -2689,14 +2758,12 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
             }
         }
         Some(PickerTarget::Url(url)) => {
-            let (sanitized, cur_url) = {
+            let (sanitized, cur_url, tab_private) = {
                 let st = state.borrow();
-                let cur = st
-                    .tabs
-                    .get(st.active_index)
-                    .map(|t| t.url.clone())
-                    .unwrap_or_default();
-                (sanitize_for_runtime(&st.runtime, &url), cur)
+                let active = st.tabs.get(st.active_index);
+                let cur = active.map(|t| t.url.clone()).unwrap_or_default();
+                let priv_flag = st.window_private || active.is_some_and(|t| t.private);
+                (sanitize_for_runtime(&st.runtime, &url), cur, priv_flag)
             };
             if should_block_navigation(&cur_url, &sanitized) {
                 set_status(
@@ -2709,7 +2776,7 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
                 return;
             }
             if new_tab {
-                add_tab(state, Some(sanitized), None, false);
+                add_tab(state, Some(sanitized), None, tab_private);
             } else if let Some(wv) = active_webview(state) {
                 wv.load_uri(&sanitized);
                 wv.grab_focus();
@@ -3045,7 +3112,7 @@ fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> 
 fn persist_session(state: &Rc<RefCell<BrowserState>>) {
     let (history, window_id, tabs) = {
         let st = state.borrow();
-        if st.window_private || st.restoring_session {
+        if st.window_private || st.restoring_session || !st.runtime.options().restore_session {
             return;
         }
         let tabs: Vec<SessionTab> = st
@@ -4168,22 +4235,28 @@ fn refresh_sidebar_if_open(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bool) {
-    let (sidebar, history, downloads, runtime, active_url) = {
+    let (sidebar, history, downloads, runtime, active_url, include_private_downloads) = {
         let st = state.borrow();
-        let url = st
-            .tabs
-            .get(st.active_index)
-            .map(|t| t.url.clone())
-            .unwrap_or_default();
+        let active = st.tabs.get(st.active_index);
+        let url = active.map(|t| t.url.clone()).unwrap_or_default();
+        let is_private = st.window_private || active.is_some_and(|t| t.private);
         (
             Rc::clone(&st.sidebar),
             Rc::clone(&st.history),
             Rc::clone(&st.downloads),
             Rc::clone(&st.runtime),
             url,
+            is_private,
         )
     };
-    let data = load_sidebar_data(&history, &downloads, &runtime, &active_url, kind);
+    let data = load_sidebar_data(
+        &history,
+        &downloads,
+        &runtime,
+        &active_url,
+        include_private_downloads,
+        kind,
+    );
     if show {
         sidebar.show(kind, data);
     } else {
@@ -4196,6 +4269,7 @@ fn load_sidebar_data(
     downloads: &DownloadTracker,
     runtime: &BrowserRuntime,
     active_url: &str,
+    include_private_downloads: bool,
     kind: SidebarKind,
 ) -> SidebarData {
     match kind {
@@ -4224,7 +4298,7 @@ fn load_sidebar_data(
         }
         SidebarKind::Downloads => SidebarData::Downloads {
             dir: downloads.downloads_dir(),
-            items: downloads.snapshot(),
+            items: downloads.snapshot(include_private_downloads),
         },
     }
 }

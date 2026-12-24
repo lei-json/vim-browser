@@ -89,6 +89,7 @@ dependencies = [
  "adblock",
  "browser-core",
  "gtk4",
+ "libc",
  "serde_json",
  "webkit6",
 ]

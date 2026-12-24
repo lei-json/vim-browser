@@ -21,6 +21,7 @@ pub struct DownloadItem {
     pub filename: String,
     pub dest: PathBuf,
     pub state: DownloadState,
+    pub private: bool,
 }
 
 enum DownloadStatus {
@@ -35,6 +36,7 @@ struct DownloadEntry {
     dest: PathBuf,
     status: DownloadStatus,
     last_pct: u8,
+    private: bool,
 }
 
 /// Tracks active and completed WebKit downloads across all network sessions.
@@ -76,7 +78,7 @@ impl DownloadTracker {
             .retain(|(entry_id, _)| *entry_id != id);
     }
 
-    pub fn hook_session(self: &Rc<Self>, session: &NetworkSession) {
+    pub fn hook_session(self: &Rc<Self>, session: &NetworkSession, private: bool) {
         let tracker = Rc::clone(self);
         session.connect_download_started(move |_, download| {
             let id = tracker.next_id.get();
@@ -87,6 +89,7 @@ impl DownloadTracker {
                 dest: tracker.downloads_dir.clone(),
                 status: DownloadStatus::Active(0.0),
                 last_pct: 0,
+                private,
             });
 
             {
@@ -196,11 +199,12 @@ impl DownloadTracker {
         self.downloads_dir.clone()
     }
 
-    pub fn snapshot(&self) -> Vec<DownloadItem> {
+    pub fn snapshot(&self, include_private: bool) -> Vec<DownloadItem> {
         let entries = self.entries.borrow();
         entries
             .iter()
             .rev()
+            .filter(|entry| include_private || !entry.private)
             .map(|entry| {
                 let state = match &entry.status {
                     DownloadStatus::Active(progress) => {
@@ -213,6 +217,7 @@ impl DownloadTracker {
                     filename: entry.filename.clone(),
                     dest: entry.dest.clone(),
                     state,
+                    private: entry.private,
                 }
             })
             .collect()
@@ -234,16 +239,24 @@ impl DownloadTracker {
 fn strip_execute_bits(path: &std::path::Path) {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if let Ok(meta) = fs::symlink_metadata(path) {
-            if meta.file_type().is_symlink() {
-                return;
-            }
-            let mode = meta.permissions().mode();
-            let safe = mode & !0o111;
-            if safe != mode {
-                let _ = fs::set_permissions(path, fs::Permissions::from_mode(safe));
-            }
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let Ok(file) = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        else {
+            return;
+        };
+        let Ok(meta) = file.metadata() else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+        let mode = meta.permissions().mode();
+        let safe = mode & !0o7111;
+        if safe != mode {
+            let _ = file.set_permissions(fs::Permissions::from_mode(safe));
         }
     }
     #[cfg(not(unix))]
@@ -359,9 +372,9 @@ mod tests {
 
         let regular = base.join("script.sh");
         fs::write(&regular, b"#!/bin/sh\necho hi\n").unwrap();
-        fs::set_permissions(&regular, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&regular, fs::Permissions::from_mode(0o6755)).unwrap();
         strip_execute_bits(&regular);
-        assert_eq!(fs::metadata(&regular).unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(fs::metadata(&regular).unwrap().permissions().mode() & 0o7111, 0);
 
         let target = base.join("target.sh");
         fs::write(&target, b"#!/bin/sh\n").unwrap();

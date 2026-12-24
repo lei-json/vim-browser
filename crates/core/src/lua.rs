@@ -1,8 +1,11 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::io::Read;
+use std::path::Path;
 use std::rc::Rc;
 
+use mlua::chunk::ChunkMode;
 use mlua::{Function, Lua, Result as LuaResult, Table, Value};
 
 use crate::action::{Action, HostEffect, parse_action_name};
@@ -18,6 +21,80 @@ use crate::url::resolve_input;
 
 const LIVE_CALLBACKS_KEY: &str = "browser.live_callbacks";
 const STAGED_CALLBACKS_KEY: &str = "browser.staged_callbacks";
+const MAX_INIT_LUA_BYTES: u64 = 1_048_576;
+
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let uid_line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    uid_line.split_whitespace().nth(2)?.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn is_trusted_lua_path(path: &Path) -> Result<bool, String> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    let Some(euid) = current_euid() else {
+        return Ok(false);
+    };
+    Ok(!((meta.uid() != 0 && meta.uid() != euid) || (meta.mode() & 0o022 != 0)))
+}
+
+#[cfg(not(unix))]
+fn is_trusted_lua_path(_path: &Path) -> Result<bool, String> {
+    Ok(true)
+}
+
+fn read_trusted_lua_file(path: &Path) -> Result<String, String> {
+    let meta = fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if !is_trusted_lua_path(path)? {
+        return Err(format!(
+            "refusing to load {}: unsafe owner or group/world-writable permissions",
+            path.display()
+        ));
+    }
+    let file = fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut buf = Vec::new();
+    file.take(MAX_INIT_LUA_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if buf.len() as u64 > MAX_INIT_LUA_BYTES {
+        return Err(format!(
+            "refusing to load {}: exceeds {} bytes",
+            path.display(),
+            MAX_INIT_LUA_BYTES
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("failed to read {}: {e}", path.display()))
+}
+
+fn sanitize_package_path(raw: &str) -> String {
+    raw.split(';')
+        .filter(|entry| {
+            !entry.is_empty()
+                && entry.starts_with('/')
+                && !entry.bytes().any(|b| b < 0x20 || b == 0x7f)
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+fn is_safe_lua_search_dir(dir: &Path) -> bool {
+    let dir_str = dir.to_string_lossy();
+    if dir_str.contains(';')
+        || dir_str.contains('?')
+        || dir_str.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if !dir.exists() {
+        return false;
+    }
+    is_trusted_lua_path(dir).unwrap_or(false)
+}
 
 fn capture_builtin_modules(package: &Table) -> LuaResult<HashSet<String>> {
     let mut names = HashSet::new();
@@ -130,7 +207,9 @@ impl BrowserRuntime {
     pub fn new(paths: XdgPaths) -> LuaResult<Self> {
         let lua = Lua::new();
         let package: Table = lua.globals().get("package")?;
-        let base_package_path = package.get::<String>("path")?;
+        let raw_package_path = package.get::<String>("path")?;
+        let base_package_path = sanitize_package_path(&raw_package_path);
+        package.set("cpath", "")?;
         let builtin_modules = capture_builtin_modules(&package)?;
 
         let live_callbacks = lua.create_table()?;
@@ -197,8 +276,7 @@ impl BrowserRuntime {
     pub fn reload(&self) -> Result<Vec<HostEffect>, String> {
         let init_path = self.inner.borrow().paths.init_lua.clone();
         if init_path.is_file() {
-            let src = fs::read_to_string(&init_path)
-                .map_err(|e| format!("failed to read {}: {e}", init_path.display()))?;
+            let src = read_trusted_lua_file(&init_path)?;
             let chunk_name = init_path.to_string_lossy().into_owned();
             self.load_lua(&src, &chunk_name)?;
         } else {
@@ -240,7 +318,12 @@ impl BrowserRuntime {
             std::mem::take(&mut inner.effects)
         };
 
-        let result = self.lua.load(src).set_name(chunk_name).exec();
+        let result = self
+            .lua
+            .load(src)
+            .set_name(chunk_name)
+            .set_mode(ChunkMode::Text)
+            .exec();
 
         match result {
             Ok(()) => {
@@ -499,13 +582,19 @@ impl BrowserRuntime {
         let dirs = self.inner.borrow().paths.lua_search_dirs();
         let mut segments = Vec::new();
         for dir in dirs {
+            if !is_safe_lua_search_dir(&dir) {
+                continue;
+            }
             let dir_str = dir.to_string_lossy();
             segments.push(format!("{dir_str}/?.lua"));
             segments.push(format!("{dir_str}/?/init.lua"));
         }
-        segments.push(self.base_package_path.clone());
+        if !self.base_package_path.is_empty() {
+            segments.push(self.base_package_path.clone());
+        }
         let package: Table = self.lua.globals().get("package")?;
         package.set("path", segments.join(";"))?;
+        package.set("cpath", "")?;
         Ok(())
     }
 
@@ -1937,5 +2026,61 @@ mod tests {
         assert_eq!(rt.inner.borrow().live.next_callback_id, next_before);
 
         let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
+    }
+
+    #[test]
+    fn hardens_lua_package_paths_chunk_mode_and_init_file_checks() {
+        let base = std::env::temp_dir().join(format!(
+            "browser-core-lua-sec-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let paths = XdgPaths::from_base_dirs(
+            base.join("config"),
+            base.join("data"),
+            base.join("cache"),
+        );
+        fs::create_dir_all(&paths.config_dir).unwrap();
+        let bad_dir = paths.config_dir.join("a;b?c");
+        fs::create_dir_all(&bad_dir).unwrap();
+        assert!(!is_safe_lua_search_dir(&bad_dir));
+        assert_eq!(
+            sanitize_package_path("./?.lua;?.lua;/usr/share/lua/5.1/?.lua;;"),
+            "/usr/share/lua/5.1/?.lua"
+        );
+
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        let pkg: Table = rt.lua.globals().get("package").unwrap();
+        let path: String = pkg.get("path").unwrap();
+        let cpath: String = pkg.get("cpath").unwrap();
+        assert!(!path.split(';').any(|p| p.starts_with("./") || p == "?.lua"));
+        assert_eq!(cpath, "");
+
+        // Bytecode chunks are rejected.
+        assert!(rt.load_lua("\x1bLJ\x01\x00bad", "bc.lua").is_err());
+
+        // Symlinked init.lua to a safe dotfiles path still loads.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let real_init = base.join("dotfiles-init.lua");
+            fs::write(&real_init, "b.opt.home_url = 'https://dot.example/'\n").unwrap();
+            fs::set_permissions(&real_init, fs::Permissions::from_mode(0o600)).unwrap();
+            std::os::unix::fs::symlink(&real_init, &paths.init_lua).unwrap();
+            rt.reload().unwrap();
+            assert_eq!(rt.options().home_url, "https://dot.example/");
+
+            // World-writable target is rejected.
+            fs::set_permissions(&real_init, fs::Permissions::from_mode(0o666)).unwrap();
+            assert!(rt.reload().is_err());
+
+            // Oversized init.lua is rejected.
+            fs::set_permissions(&real_init, fs::Permissions::from_mode(0o600)).unwrap();
+            let oversized = "--".to_string() + &"a".repeat((MAX_INIT_LUA_BYTES + 16) as usize);
+            fs::write(&real_init, oversized).unwrap();
+            assert!(rt.reload().is_err());
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

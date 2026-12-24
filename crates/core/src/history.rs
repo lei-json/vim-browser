@@ -10,7 +10,11 @@ fn set_unix_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && !meta.file_type().is_symlink()
+        {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+        }
     }
     #[cfg(not(unix))]
     {
@@ -53,7 +57,11 @@ impl HistoryStore {
             set_unix_mode(parent, 0o700);
         }
         let conn = Connection::open(path)?;
-        conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
+        conn.execute_batch(
+            "PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+        )?;
+        let store = Self { conn };
+        store.init_schema()?;
         set_unix_mode(path, 0o600);
         for suffix in ["-wal", "-shm"] {
             let sidecar = path.with_file_name(format!(
@@ -62,18 +70,16 @@ impl HistoryStore {
                     .and_then(|n| n.to_str())
                     .unwrap_or("history.sqlite3")
             ));
-            if sidecar.exists() {
+            if sidecar.symlink_metadata().is_ok() {
                 set_unix_mode(&sidecar, 0o600);
             }
         }
-        let store = Self { conn };
-        store.init_schema()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL;")?;
         let store = Self { conn };
         store.init_schema()?;
         Ok(store)
@@ -377,6 +383,11 @@ impl HistoryStore {
         self.conn.execute("DELETE FROM session_tabs", [])?;
         Ok(())
     }
+
+    pub fn clear_history(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM history", [])?;
+        Ok(())
+    }
 }
 
 fn unix_now() -> i64 {
@@ -405,6 +416,15 @@ mod tests {
         let bookmarks = store.list_bookmarks().unwrap();
         assert_eq!(bookmarks.len(), 1);
         assert_eq!(bookmarks[0].title, "New");
+
+        let secure_delete: i64 = store
+            .conn
+            .query_row("PRAGMA secure_delete", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(secure_delete, 1);
+        store.clear_history().unwrap();
+        assert!(store.deduped_history(10).unwrap().is_empty());
+        assert_eq!(store.list_bookmarks().unwrap().len(), 1);
     }
 
     #[test]
