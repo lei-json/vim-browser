@@ -112,6 +112,53 @@ pub struct FilterUpdateReport {
 /// Downloads official HTTPS-only ABP/uBlock/malware filter lists using `curl`,
 /// validates each response before atomically replacing existing files (`0600`),
 /// and rebuilds the serialized adblock engine cache.
+fn fetch_https_bytes(url: &str, max_bytes: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    use std::process::Stdio;
+    let limit = max_bytes.parse::<u64>().unwrap_or(16 * 1024 * 1024);
+    let mut child = std::process::Command::new("curl")
+        .args([
+            "-q",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "10",
+            "-fsSL",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            max_bytes,
+            "--",
+            url,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|err| format!("failed to run curl ({err})"))?;
+    let mut buf = Vec::new();
+    let read_res = child
+        .stdout
+        .take()
+        .ok_or_else(|| "curl stdout unavailable".to_string())?
+        .take(limit + 1)
+        .read_to_end(&mut buf);
+    let status = child
+        .wait()
+        .map_err(|err| format!("failed waiting for curl ({err})"))?;
+    if !status.success() {
+        return Err(format!("curl exited with {status}"));
+    }
+    read_res.map_err(|err| format!("failed reading curl output ({err})"))?;
+    if buf.len() as u64 > limit {
+        return Err("response exceeded maximum size".to_string());
+    }
+    Ok(buf)
+}
+
 pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdateReport {
     let _ = fs::create_dir_all(filters_dir);
     let _ = fs::create_dir_all(cache_dir);
@@ -120,30 +167,16 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
     let mut errors = Vec::new();
     for source in FILTER_SOURCES {
         let filename = source.filename;
-        let output = std::process::Command::new("curl")
-            .args([
-                "-q",
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "-fsSL",
-                "--max-time",
-                "30",
-                "--max-filesize",
-                FILTER_MAX_BYTES,
-                source.url,
-            ])
-            .output();
-        match output {
-            Ok(out) if out.status.success() => {
+        match fetch_https_bytes(source.url, FILTER_MAX_BYTES) {
+            Ok(raw) => {
                 let bytes = if source.hosts_list {
-                    let Some(converted) = convert_hosts_list_to_abp(&out.stdout) else {
+                    let Some(converted) = convert_hosts_list_to_abp(&raw) else {
                         errors.push(format!("{filename}: invalid domain blocklist"));
                         continue;
                     };
                     converted
-                } else if looks_like_filter_list(&out.stdout) {
-                    out.stdout
+                } else if looks_like_filter_list(&raw) {
+                    raw
                 } else {
                     errors.push(format!("{filename}: invalid filter content"));
                     continue;
@@ -155,11 +188,8 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
                 }
                 updated += 1;
             }
-            Ok(out) => {
-                errors.push(format!("{filename}: curl exited with {}", out.status));
-            }
             Err(err) => {
-                errors.push(format!("{filename}: failed to run curl ({err})"));
+                errors.push(format!("{filename}: {err}"));
             }
         }
     }
@@ -181,36 +211,23 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
 }
 
 fn update_resources_bundle(filters_dir: &Path) -> Option<String> {
-    let output = std::process::Command::new("curl")
-        .args([
-            "-q",
-            "--proto",
-            "=https",
-            "--tlsv1.2",
-            "-fsSL",
-            "--max-time",
-            "30",
-            "--max-filesize",
-            FILTER_MAX_BYTES,
-            RESOURCES_URL,
-        ])
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            if !looks_like_resources_json(&out.stdout) {
+    let dest = filters_dir.join(RESOURCES_FILENAME);
+    if let Ok(existing) = fs::read(&dest)
+        && looks_like_resources_json(&existing)
+    {
+        return None;
+    }
+    match fetch_https_bytes(RESOURCES_URL, FILTER_MAX_BYTES) {
+        Ok(bytes) => {
+            if !looks_like_resources_json(&bytes) {
                 return Some(format!("{RESOURCES_FILENAME}: invalid resource bundle"));
             }
-            let dest = filters_dir.join(RESOURCES_FILENAME);
-            if let Err(err) = write_bytes_atomic(&dest, &out.stdout) {
+            if let Err(err) = write_bytes_atomic(&dest, &bytes) {
                 return Some(format!("{RESOURCES_FILENAME}: write failed ({err})"));
             }
             None
         }
-        Ok(out) => Some(format!(
-            "{RESOURCES_FILENAME}: curl exited with {}",
-            out.status
-        )),
-        Err(err) => Some(format!("{RESOURCES_FILENAME}: failed to run curl ({err})")),
+        Err(err) => Some(format!("{RESOURCES_FILENAME}: {err}")),
     }
 }
 
@@ -393,9 +410,7 @@ fn looks_like_filter_list(bytes: &[u8]) -> bool {
             continue;
         }
         if trimmed.starts_with("||")
-            || trimmed.starts_with("@@||")
             || trimmed.contains("##")
-            || trimmed.contains("#@#")
             || trimmed.contains("#?#")
             || (trimmed.starts_with('/') && trimmed.len() > 2 && trimmed[1..].contains('/'))
         {
@@ -417,32 +432,41 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
     if files.is_empty() {
         return Vec::new();
     }
-    let stamp = stamp_for_files(&files);
+    // Hash into a single token because manifest.tsv uses `\t` and `\n` delimiters.
+    let stamp = fnv1a_64_hex(stamp_for_files(&files).as_bytes());
     let mut domains = std::collections::BTreeSet::new();
+    let mut excluded = HashSet::new();
     for path in &files {
         let Ok(content) = fs::read_to_string(path) else {
             continue;
         };
         for raw in content.lines() {
             let line = raw.trim();
-            if !line.starts_with("||") {
-                continue;
-            }
-            let Some(after) = line.strip_prefix("||") else {
+            let (is_exception, body) = if let Some(rest) = line.strip_prefix("@@||") {
+                (true, rest)
+            } else if let Some(rest) = line.strip_prefix("||") {
+                (false, rest)
+            } else {
                 continue;
             };
-            let Some((host_raw, opts)) = after.split_once('^') else {
+            let Some((host_raw, opts)) = body.split_once('^') else {
                 continue;
             };
             let opts_lower = opts.to_ascii_lowercase();
-            // Skip scoped allow/third-party-only rules; keep empty, $all, $doc, $document, $websocket.
+            let mut is_badfilter = false;
+            // Skip scoped allow/third-party-only rules; keep empty, $all, $doc, $document, $websocket, $badfilter.
             if !opts_lower.is_empty() {
                 let Some(opt_str) = opts_lower.strip_prefix('$') else {
                     continue;
                 };
-                let ok = opt_str
-                    .split(',')
-                    .all(|o| matches!(o.trim(), "all" | "doc" | "document" | "websocket" | "important"));
+                let mut ok = true;
+                for o in opt_str.split(',').map(str::trim) {
+                    match o {
+                        "badfilter" => is_badfilter = true,
+                        "all" | "doc" | "document" | "websocket" | "important" => {}
+                        _ => ok = false,
+                    }
+                }
                 if !ok {
                     continue;
                 }
@@ -451,15 +475,30 @@ fn build_threat_ws_specs(filters_dir: &Path) -> Vec<FilterSpec> {
             if !is_safe_threat_host(&host) {
                 continue;
             }
+            if is_exception || is_badfilter {
+                if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
+                    excluded.insert(ip.to_string());
+                    let segs = ip.to_ipv6_mapped().segments();
+                    excluded.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
+                } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                    excluded.insert(format!("[{ip}]"));
+                } else {
+                    excluded.insert(host);
+                }
+                continue;
+            }
             if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
                 domains.insert(ip.to_string());
                 let segs = ip.to_ipv6_mapped().segments();
                 domains.insert(format!("[::ffff:{:x}:{:x}]", segs[6], segs[7]));
+            } else if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                domains.insert(format!("[{ip}]"));
             } else {
                 domains.insert(host);
             }
         }
     }
+    domains.retain(|d| !excluded.contains(d));
     if domains.is_empty() {
         return Vec::new();
     }
@@ -521,13 +560,21 @@ struct FilterSpec {
 /// so warm launches call `store.load(...)` without reading or recompiling unchanged JSON.
 /// Callers must not hold a `RefCell` borrow of `BrowserState` when calling
 /// `apply_to_ucm`, because WebKit may dispatch signals synchronously.
+struct PendingThreatBatch {
+    remaining: usize,
+    active_ids: HashSet<String>,
+    staged: Vec<UserContentFilter>,
+}
+
 pub struct FilterManager {
     store: UserContentFilterStore,
     manifest_path: PathBuf,
     manifest: RefCell<ManifestMap>,
     profile: bool,
+    generation: Cell<u64>,
     compiled: RefCell<Vec<UserContentFilter>>,
     threat_compiled: RefCell<Vec<UserContentFilter>>,
+    threat_batch: RefCell<Option<PendingThreatBatch>>,
     listeners: RefCell<Vec<(u64, FilterReadyListener)>>,
     next_listener_id: Cell<u64>,
 }
@@ -544,9 +591,16 @@ impl FilterManager {
         let mut specs = discover_filters(paths);
         specs.extend(build_threat_ws_specs(&paths.filters_dir));
         let active_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
-        let prev_len = manifest.len();
-        manifest.retain(|id, _| active_ids.contains(id));
-        if manifest.len() != prev_len {
+        let stale_ids: Vec<String> = manifest
+            .keys()
+            .filter(|id| !active_ids.contains(*id))
+            .cloned()
+            .collect();
+        if !stale_ids.is_empty() {
+            for id in &stale_ids {
+                manifest.remove(id);
+                store.remove(id, None::<&gio::Cancellable>, |_| {});
+            }
             let _ = save_manifest_atomic(&manifest_path, &manifest);
         }
 
@@ -555,8 +609,10 @@ impl FilterManager {
             manifest_path,
             manifest: RefCell::new(manifest),
             profile,
+            generation: Cell::new(0),
             compiled: RefCell::new(Vec::new()),
             threat_compiled: RefCell::new(Vec::new()),
+            threat_batch: RefCell::new(None),
             listeners: RefCell::new(Vec::new()),
             next_listener_id: Cell::new(1),
         });
@@ -570,7 +626,7 @@ impl FilterManager {
             if cache_hit {
                 manager.load_cached_filter(spec);
             } else {
-                manager.compile_filter_from_source(spec);
+                manager.compile_filter_from_source(spec, false);
             }
         }
 
@@ -578,9 +634,22 @@ impl FilterManager {
     }
 
     pub fn reload_threat_ws_filters(self: &Rc<Self>, filters_dir: &Path) {
-        self.threat_compiled.borrow_mut().clear();
-        for spec in build_threat_ws_specs(filters_dir) {
-            self.compile_filter_from_source(spec);
+        let specs = build_threat_ws_specs(filters_dir);
+        let active_ids: HashSet<String> = specs.iter().map(|s| s.id.clone()).collect();
+        if specs.is_empty() {
+            self.threat_batch.borrow_mut().take();
+            self.threat_compiled.borrow_mut().clear();
+            self.prune_stale_threat_ids(&active_ids);
+            self.bump_and_notify();
+            return;
+        }
+        *self.threat_batch.borrow_mut() = Some(PendingThreatBatch {
+            remaining: specs.len(),
+            active_ids,
+            staged: Vec::with_capacity(specs.len()),
+        });
+        for spec in specs {
+            self.compile_filter_from_source(spec, true);
         }
     }
 
@@ -615,8 +684,8 @@ impl FilterManager {
         }
     }
 
-    pub fn filter_count(&self) -> usize {
-        self.compiled.borrow().len() + self.threat_compiled.borrow().len()
+    pub fn generation(&self) -> u64 {
+        self.generation.get()
     }
 
     fn load_cached_filter(self: &Rc<Self>, spec: FilterSpec) {
@@ -637,12 +706,12 @@ impl FilterManager {
                     manager.publish_filter(filter, is_threat);
                 }
                 Err(_) => {
-                    manager.compile_filter_from_source(spec);
+                    manager.compile_filter_from_source(spec, false);
                 }
             });
     }
 
-    fn compile_filter_from_source(self: &Rc<Self>, spec: FilterSpec) {
+    fn compile_filter_from_source(self: &Rc<Self>, spec: FilterSpec, staged_threat: bool) {
         let bytes = match &spec.source {
             FilterSource::Static(raw) => glib::Bytes::from_static(raw),
             FilterSource::Owned(raw) => glib::Bytes::from_owned(raw.clone()),
@@ -650,6 +719,9 @@ impl FilterManager {
                 Ok(raw) => glib::Bytes::from_owned(raw),
                 Err(err) => {
                     eprintln!("failed to read content filter {}: {err}", path.display());
+                    if staged_threat {
+                        self.finish_staged_threat(None);
+                    }
                     return;
                 }
             },
@@ -682,13 +754,67 @@ impl FilterManager {
                                 started.elapsed().as_millis()
                             );
                         }
-                        manager.publish_filter(filter, is_threat);
+                        if staged_threat {
+                            manager.finish_staged_threat(Some(filter));
+                        } else {
+                            manager.publish_filter(filter, is_threat);
+                        }
                     }
                     Err(err) => {
                         eprintln!("failed to compile content filter '{id_for_cb}': {err}");
+                        if staged_threat {
+                            manager.finish_staged_threat(None);
+                        }
                     }
                 }
             });
+    }
+
+    fn finish_staged_threat(&self, filter: Option<UserContentFilter>) {
+        let ready = {
+            let mut slot = self.threat_batch.borrow_mut();
+            let Some(batch) = slot.as_mut() else {
+                return;
+            };
+            if let Some(f) = filter {
+                batch.staged.push(f);
+            }
+            batch.remaining = batch.remaining.saturating_sub(1);
+            if batch.remaining == 0 {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        let Some(batch) = ready else {
+            return;
+        };
+        if !batch.staged.is_empty() {
+            *self.threat_compiled.borrow_mut() = batch.staged;
+            self.prune_stale_threat_ids(&batch.active_ids);
+            self.bump_and_notify();
+        }
+    }
+
+    fn prune_stale_threat_ids(&self, active_ids: &HashSet<String>) {
+        let stale: Vec<String> = {
+            let mut map = self.manifest.borrow_mut();
+            let stale: Vec<String> = map
+                .keys()
+                .filter(|id| id.starts_with("threat-ws-") && !active_ids.contains(*id))
+                .cloned()
+                .collect();
+            for id in &stale {
+                map.remove(id);
+            }
+            if !stale.is_empty() {
+                let _ = save_manifest_atomic(&self.manifest_path, &map);
+            }
+            stale
+        };
+        for id in stale {
+            self.store.remove(&id, None::<&gio::Cancellable>, |_| {});
+        }
     }
 
     fn publish_filter(&self, filter: UserContentFilter, is_threat: bool) {
@@ -697,6 +823,11 @@ impl FilterManager {
         } else {
             self.compiled.borrow_mut().push(filter);
         }
+        self.bump_and_notify();
+    }
+
+    fn bump_and_notify(&self) {
+        self.generation.set(self.generation.get().wrapping_add(1));
         let listeners: Vec<_> = self
             .listeners
             .borrow()
@@ -1326,7 +1457,7 @@ mod tests {
 
         fs::write(
             filters.join("phishing-filter.txt"),
-            "||phish.example^$all\n||ads.example^$third-party\n||path.example/evil^$all\n",
+            "||phish.example^$all\n||ads.example^$third-party\n||path.example/evil^$all\n||allowed.example^$all\n@@||allowed.example^$all\n||badfilt.example^$all\n||badfilt.example^$badfilter\n||2001:db8::1^$all\n",
         )
         .unwrap();
         fs::write(
@@ -1343,6 +1474,8 @@ mod tests {
         let specs = build_threat_ws_specs(&filters);
         assert_eq!(specs.len(), 1);
         assert!(specs[0].is_threat);
+        assert!(!specs[0].stamp.contains('\t'));
+        assert!(!specs[0].stamp.contains('\n'));
         let json_bytes = match &specs[0].source {
             FilterSource::Owned(bytes) => bytes,
             _ => panic!("expected owned threat ws json"),
@@ -1357,9 +1490,25 @@ mod tests {
         assert!(filters_list.iter().any(|f| f.contains("ws-only\\.example")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("198\\.51\\.100\\.2")), "{filters_list:?}");
         assert!(filters_list.iter().any(|f| f.contains("\\[::ffff:c633:6402\\]")), "{filters_list:?}");
+        assert!(filters_list.iter().any(|f| f.contains("\\[2001:db8::1\\]")), "{filters_list:?}");
+        assert!(!filters_list.iter().any(|f| f.contains("allowed\\.example")), "{filters_list:?}");
+        assert!(!filters_list.iter().any(|f| f.contains("badfilt\\.example")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("127\\.0\\.0\\.2")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("ads\\.example")), "{filters_list:?}");
         assert!(!filters_list.iter().any(|f| f.contains("path\\.example")), "{filters_list:?}");
+
+        // threat-ws stamp must round-trip cleanly through manifest.tsv.
+        let mut ws_map = ManifestMap::new();
+        ws_map.insert(specs[0].id.clone(), (specs[0].len, specs[0].stamp.clone()));
+        assert_eq!(parse_manifest(&format_manifest(&ws_map)), ws_map);
+
+        // Allowlist-only files must not satisfy looks_like_filter_list.
+        let allow_only = format!(
+            "{}{}",
+            "! comment\n".repeat(90),
+            "@@||example.com^$document\n".repeat(15)
+        );
+        assert!(!looks_like_filter_list(allow_only.as_bytes()));
 
         // Manifest atomic write must replace symlink without touching target and use 0600 mode.
         let victim = base.join("victim.txt");
