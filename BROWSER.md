@@ -90,3 +90,5 @@ Set `b.opt.auto_update_filters = true` to check for daily filter updates. The br
 Set `b.opt.cookie_block_hosts = { "tracker.example" }` and restart to suppress outgoing HTTP cookies for exact destination hosts. List subdomains separately. This rule remains active with shields off. It does not erase cookies or stop page scripts from accessing them. Use the global `cookie_policy` for storage restrictions.
 
 `:spell` toggles WebKit spellchecking across all windows. Bind `toggle_spellcheck`, or set `b.opt.spellcheck = true` to enable it at startup and on `:source`. Install an Enchant dictionary for your language.
+
+`:mute` toggles sound for the active tab. The tab label shows `[muted]` or `[audio]`. Use `:play` to pause playing audio and video on the main page or request playback of the first available source. Bind `toggle_mute` and `toggle_playback` in Lua.

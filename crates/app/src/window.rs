@@ -46,6 +46,19 @@ use crate::sidebar::{
 use crate::theme;
 use crate::which_key::WhichKey;
 
+const TOGGLE_PLAYBACK_JS: &str = r#"(function() {
+  const media = Array.from(document.querySelectorAll("video, audio"));
+  const playing = media.filter(el => !el.paused && !el.ended);
+  if (playing.length) {
+    for (const el of playing) el.pause();
+    return "paused";
+  }
+  const target = media.find(el => el.currentSrc || el.src || el.srcObject);
+  if (!target) return "none";
+  target.play().catch(() => {});
+  return "play";
+})();"#;
+
 const ZOOM_STEP: f64 = 0.1;
 const ZOOM_EPSILON: f64 = 1e-6;
 const PICKER_HISTORY_LIMIT: usize = 500;
@@ -1936,6 +1949,12 @@ fn add_tab_with_options(
 }
 
 fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &WebView) {
+    let weak = Rc::downgrade(state);
+    web_view.connect_is_playing_audio_notify(move |_| {
+        if let Some(state) = weak.upgrade() && let Ok(st) = state.try_borrow() {
+            rebuild_tab_strip(&state, &st);
+        }
+    });
     if let Some(ucm) = web_view.user_content_manager()
         && ucm.register_script_message_handler("suggestPassword", Some(ISOLATED_JS_WORLD))
     {
@@ -2765,6 +2784,28 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     });
                 }
             }
+            HostEffect::ToggleMute => {
+                if let Some(view) = active_webview(state) {
+                    view.set_is_muted(!view.is_muted());
+                    let st = state.borrow();
+                    rebuild_tab_strip(state, &st);
+                    set_status(&st, if view.is_muted() { "Tab muted" } else { "Tab unmuted" });
+                }
+            }
+            HostEffect::TogglePlayback => {
+                if let Some(view) = active_webview(state) {
+                    let weak = Rc::downgrade(state);
+                    eval_isolated_js(&view, TOGGLE_PLAYBACK_JS, move |res| {
+                        let Some(state) = weak.upgrade() else { return; };
+                        let msg = match res.ok().map(|v| v.to_str().to_string()).as_deref() {
+                            Some("paused") => "Media paused",
+                            Some("play") => "Playback requested",
+                            _ => "No playable media on this page",
+                        };
+                        set_status(&state.borrow(), msg);
+                    });
+                }
+            }
             HostEffect::ToggleDevTools => {
                 enum DevToolsOp {
                     Open(webkit6::WebInspector),
@@ -3255,6 +3296,13 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
 
     for (idx, tab) in st.tabs.iter().enumerate() {
         let label = format_tab_label(idx, &tab.title, &tab.url, &tab.container, tab.private);
+        let label = if tab.web_view.is_muted() {
+            format!("[muted] {label}")
+        } else if tab.web_view.is_playing_audio() {
+            format!("[audio] {label}")
+        } else {
+            label
+        };
         let btn = Button::with_label(&label);
         btn.add_css_class("ws-tab");
         if idx == st.active_index {

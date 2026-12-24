@@ -650,6 +650,8 @@ impl BrowserRuntime {
             ParsedCommand::Source => self.push_effect(HostEffect::ReloadConfig),
             ParsedCommand::Reader => self.push_effect(HostEffect::ToggleReader),
             ParsedCommand::ToggleSpellcheck => self.push_effect(HostEffect::ToggleSpellcheck),
+            ParsedCommand::ToggleMute => self.push_effect(HostEffect::ToggleMute),
+            ParsedCommand::TogglePlayback => self.push_effect(HostEffect::TogglePlayback),
             ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
             ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
             ParsedCommand::WhichKey => self.push_effect(HostEffect::ToggleWhichKey),
