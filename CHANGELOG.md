@@ -2,6 +2,16 @@
 
 All notable changes to `vim-browser` are documented in this file.
 
+## [0.1.3] - 2026-12-24
+
+### Changed
+
+- Restyled click and new-tab hint badges to flat square monochrome (`#000000` background, `#f2f2f2` text and border, `JetBrainsMono` font, `0.04em` letter spacing, subtle drop shadow, `0.4` typed-prefix opacity) matching the application icon and Neovim chrome.
+
+### Fixed
+
+- Set `gtk-interface-color-scheme` dynamically on GTK 4.20+ instead of calling deprecated `gtk-application-prefer-dark-theme`, eliminating the startup GTK deprecation warning while keeping Cargo feature floor `v4_10`.
+
 ## [0.1.2] - 2026-12-23
 
 ### Changed
