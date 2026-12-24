@@ -1118,7 +1118,7 @@ pub fn open_window(
     window.present();
 }
 
-const ENABLED_WEBKIT_FEATURES: &[&str] = &["GlobalPrivacyControl"];
+const ENABLED_WEBKIT_FEATURES: &[&str] = &["GlobalPrivacyControl", "PDFJSViewer"];
 const DISABLED_WEBKIT_FEATURES: &[&str] = &[
     "SpeculationRulesPrefetch",
     "PrivateClickMeasurement",

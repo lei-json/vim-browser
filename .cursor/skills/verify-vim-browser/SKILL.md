@@ -9,7 +9,7 @@ Run `cargo build --workspace` at the repository root. The driver starts GTK Broa
 
 ## Doctor
 
-Run `pkg-config --modversion webkitgtk-6.0 && which gtk4-broadwayd dbus-run-session && python3 -c 'import websocket' && test -x target/debug/vim-browser`. The Python dependency is websocket-client.
+Run `pkg-config --modversion webkitgtk-6.0 && which gtk4-broadwayd dbus-run-session && python3 -c 'import cairo, websocket' && test -x target/debug/vim-browser`. The Python dependency is websocket-client plus Pycairo.
 
 ## Drive
 

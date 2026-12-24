@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Drive vim-browser with real GTK key events in a disposable profile."""
+import io
 import os
 import signal
 import socket
@@ -13,6 +14,7 @@ from contextlib import ExitStack, closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import cairo
 import websocket
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +22,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/sample.pdf":
+            buf = io.BytesIO()
+            surface = cairo.PDFSurface(buf, 300, 300)
+            page = cairo.Context(surface)
+            page.move_to(30, 50)
+            page.show_text("Inline PDF")
+            page.show_page()
+            surface.finish()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/pdf")
+            self.send_header("Content-Disposition", "inline")
+            self.send_header("Content-Length", str(len(buf.getvalue())))
+            self.end_headers()
+            self.wfile.write(buf.getvalue())
+            return
         if self.path == "/cookie-check":
             self.server.cookies.append(self.headers.get("Cookie"))
         if self.path == "/play-ok":
@@ -171,6 +188,10 @@ esac
     keys("\t\n")
     wait_for(lambda: requests.read_text().splitlines()[-1] == f"insert --multiline --force -- {host}/carol",
              "confirmed update only targeted the existing account")
+    keys(f":open {url}/sample.pdf\n")
+    wait_for(lambda: url + "/sample.pdf" in rows("history"), "inline PDF completed navigation")
+    if list((home / "DOWNLOAD_DIR").iterdir()):
+        raise AssertionError("inline PDF was downloaded")
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")

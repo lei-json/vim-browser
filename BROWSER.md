@@ -92,3 +92,5 @@ Set `b.opt.cookie_block_hosts = { "tracker.example" }` and restart to suppress o
 `:spell` toggles WebKit spellchecking across all windows. Bind `toggle_spellcheck`, or set `b.opt.spellcheck = true` to enable it at startup and on `:source`. Install an Enchant dictionary for your language.
 
 `:mute` toggles sound for the active tab. The tab label shows `[muted]` or `[audio]`. Use `:play` to pause playing audio and video on the main page or request playback of the first available source. Bind `toggle_mute` and `toggle_playback` in Lua.
+
+Inline PDFs use WebKit's PDF.js viewer when available. Use the browser's zoom keys or the viewer's page controls. Responses marked as attachments follow the download path.
