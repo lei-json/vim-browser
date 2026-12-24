@@ -218,6 +218,10 @@ esac
     keys("o")
     wait_for(lambda: rows("history").count(url + "/book") == 2, "bookmark bar opened its selected page")
     keys(":bookmarkbar\n")
+    keys(":library\n")
+    time.sleep(.35)
+    keys("h/start\n")
+    wait_for(lambda: rows("history").count(url + "/start") == 2, "library filtered history and opened a page")
     keys(f":open {url}/sample.pdf\n")
     wait_for(lambda: url + "/sample.pdf" in rows("history"), "inline PDF completed navigation")
     if list((home / "DOWNLOAD_DIR").iterdir()):

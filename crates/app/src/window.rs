@@ -2962,6 +2962,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 persist_session(state);
             }
             HostEffect::ToggleBookmarkBar => bookmarks::toggle_bar(state),
+            HostEffect::OpenLibrary => bookmarks::open_library(state),
             HostEffect::ToggleDevTools => {
                 enum DevToolsOp {
                     Open(webkit6::WebInspector),

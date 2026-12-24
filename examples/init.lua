@@ -50,7 +50,8 @@
 -- end, { desc = "Open fuzzy picker" })
 
 -- Optional convenience actions (unbound by default; map to any keys you like).
--- Note: <C-b>/<C-S-o> toggle bookmarks, <C-S-b> toggles the bar, <C-h> toggles history, and
+-- <C-b> toggles bookmarks, <C-S-b> toggles the bar, <C-S-o> opens the library,
+-- <C-h> toggles history, and
 -- <C-j> toggles downloads (all in the searchable left sidebar).
 -- Binding <Leader>... chords switches <Space> into which-key prefix mode.
 -- b.keymap.set("n", "<Leader>eb", "toggle_bookmarks_sidebar", { desc = "Toggle bookmarks sidebar" })

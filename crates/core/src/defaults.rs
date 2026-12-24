@@ -105,8 +105,8 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(
         both,
         "<C-S-o>",
-        Action::ToggleSidebar(SidebarKind::Bookmarks),
-        "Toggle bookmarks sidebar",
+        Action::OpenLibrary,
+        "Open library",
     );
     bind(
         both,
@@ -314,7 +314,7 @@ mod tests {
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-S-o>"),
-            KeyMatch::Matched(Action::ToggleSidebar(SidebarKind::Bookmarks))
+            KeyMatch::Matched(Action::OpenLibrary)
         );
         assert_eq!(
             resolve(&mut km, Mode::Normal, "<C-j>"),

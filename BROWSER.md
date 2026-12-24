@@ -67,7 +67,7 @@ With `pass`, use `host/account.gpg` in the password store for multiple logins. I
 
 Password management delegates strictly to external CLI tools and never reads `~/.mozilla/firefox/` or stores secrets in SQLite, logs, or memory state. Configure `b.opt.password_provider` (`"auto"`, `"rbw"`, `"bw"`, `"pass"`, `"keepassxc"`, `"secret-tool"`, or `"custom"`), `b.opt.password_db` (`.kdbx` path for `keepassxc-cli`), and `b.opt.password_command` (shell command receiving `BROWSER_HOST` for `custom`). For libsecret, store entries with `secret-tool store --label=example.com host example.com`. Run `:pw` / `:pw fill`, `:pw user`, or `:pw copy` (auto-clears the clipboard after 30 seconds only if unchanged), or `:pw gen [len]` (CSPRNG `/dev/urandom`, default 16, clamped `8..=128`) to fill visible password inputs and copy to clipboard with the same 30-second auto-clear. To migrate saved Firefox logins safely, export them manually as CSV from `about:logins` and import into `rbw`, `keepassxc-cli`, `pass`, or `secret-tool`, then delete the temporary CSV.
 
-The inline fuzzy picker opens via `<C-h>` / `:history`, `<C-b>` / `<C-S-o>` / `:bookmarks`, `:pick`, or `b.picker.open(source)`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
+Use Ctrl-H or `:history` for the history sidebar and Ctrl-B or `:bookmarks` for bookmarks. Open the combined inline picker with `:pick` or `b.picker.open("all")`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
 
 Press `f` in `Normal` mode to render prefix-free home-row link hints (`Mode::Hint`), or `F` to open the hinted link in a new tab. Use `<BS>` to step back and `<Esc>` to cancel.
 
@@ -100,3 +100,5 @@ Inline PDFs use WebKit's PDF.js viewer when available. Use the browser's zoom ke
 Session restore saves up to 50 HTTP(S) navigation URLs in each direction and the current page's vertical scroll position. After restart, `H` and `L` can reload these URLs. The browser does not save POST bodies, field values, or WebKit's serialized session. Same-document app state and scroll positions inside nested panels are outside this restore format. `:history clear` also removes saved navigation.
 
 `:bookmarkbar` or Ctrl-Shift-B toggles the latest 100 bookmarks. On the bar, use `h` and `l` to move, `o` or Return to open, Escape for the page and `q` to hide the bar. The Lua action is `toggle_bookmark_bar`.
+
+Use `:library`, Ctrl-Shift-O or `open_library` to open a separate library window. Press `b` for bookmarks, `h` for history, `/` to filter and `j` or `k` to move. Return opens the selected page or toggles a group. Escape leaves search. Press `q` to close the window.

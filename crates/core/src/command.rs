@@ -58,6 +58,7 @@ pub enum ParsedCommand {
     TogglePlayback,
     TogglePin,
     ToggleBookmarkBar,
+    OpenLibrary,
     DevTools,
     Password(PasswordMode),
     WhichKey,
@@ -357,6 +358,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         "pin" => Err(CommandParseError::InvalidArg { cmd: "pin", detail: "expected no arguments".into() }),
         "bookmarkbar" if rest.is_empty() => Ok(ParsedCommand::ToggleBookmarkBar),
         "bookmarkbar" => Err(CommandParseError::InvalidArg { cmd: "bookmarkbar", detail: "expected no arguments".into() }),
+        "library" if rest.is_empty() => Ok(ParsedCommand::OpenLibrary),
+        "library" => Err(CommandParseError::InvalidArg { cmd: "library", detail: "expected no arguments".into() }),
         "devtools" => {
             if rest.is_empty() {
                 Ok(ParsedCommand::DevTools)

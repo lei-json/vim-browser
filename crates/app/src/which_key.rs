@@ -310,7 +310,13 @@ mod tests {
         let raw = km.list(Mode::Normal);
         let collapsed = collapse_bindings(&raw, true);
 
-        assert!(collapsed.len() < raw.len() / 2 + 12);
+        let actions: std::collections::HashSet<_> = raw.iter()
+            .filter(|binding| is_alt_tab_digit(binding).is_none())
+            .map(|binding| &binding.action)
+            .collect();
+        assert_eq!(collapsed.len(), actions.len() + 1);
+        assert!(collapsed.iter().any(|row| row.desc == "Open library"));
+        assert!(collapsed.iter().any(|row| row.desc == "Toggle bookmarks bar"));
         assert!(collapsed.iter().any(|b| b.keys == "A-1..8"));
         assert!(collapsed.iter().any(|b| b.keys == "r / C-r / F5"));
         assert!(collapsed.iter().any(|b| b.keys == "x / C-w / C-F4"));
