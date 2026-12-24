@@ -8,6 +8,7 @@
 -- b.opt.leader = " "
 -- b.opt.autoplay = false
 -- b.opt.block_enabled = true
+-- b.opt.cookie_policy = "itp"       -- "itp", "block_third_party", or "block_all"
 -- b.opt.restore_session = true
 -- b.opt.firefox_defaults = false  -- disable built-in Firefox defaults and define only your own
 
