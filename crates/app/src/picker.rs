@@ -9,11 +9,13 @@ use gtk4::pango::EllipsizeMode;
 use gtk4::prelude::*;
 use gtk4::{Align, Box as GtkBox, Entry, Label, ListBox, ListBoxRow, Orientation, SelectionMode};
 
+use crate::passwords::Lookup;
 use crate::theme::{format_picker_header, format_picker_row_markup};
 
 const MAX_PICKER_ROWS: usize = 12;
 
 pub enum PickerTarget {
+    Account(Lookup, String),
     OpenTab(u64),
     Url(String),
 }
@@ -24,6 +26,7 @@ pub struct Picker {
     header: Label,
     pub entry: Entry,
     pub list_box: ListBox,
+    lookup: RefCell<Option<Lookup>>,
     items: RefCell<Vec<PickerItem>>,
     ranked: RefCell<Vec<PickerMatch>>,
 }
@@ -62,6 +65,7 @@ impl Picker {
             header,
             entry,
             list_box,
+            lookup: RefCell::new(None),
             items: RefCell::new(Vec::new()),
             ranked: RefCell::new(Vec::new()),
         })
@@ -72,7 +76,36 @@ impl Picker {
     }
 
     pub fn open(&self, items: Vec<PickerItem>) {
+        self.lookup.take();
+        self.entry
+            .set_placeholder_text(Some("filter tabs, bookmarks, history, or enter URL"));
         self.header.set_text(&format_picker_header(items.len()));
+        self.show_items(items);
+    }
+
+    pub fn open_accounts(&self, lookup: Lookup, accounts: Vec<String>) {
+        self.header
+            .set_text(&format!("-- accounts for {}", lookup.host));
+        self.entry.set_placeholder_text(Some("filter accounts"));
+        self.lookup.replace(Some(lookup));
+        self.show_items(
+            accounts
+                .into_iter()
+                .map(|title| PickerItem {
+                    kind: PickerKind::Account,
+                    title,
+                    url: String::new(),
+                    tab_id: None,
+                })
+                .collect(),
+        );
+    }
+
+    pub fn choosing_account(&self) -> bool {
+        self.lookup.borrow().is_some()
+    }
+
+    fn show_items(&self, items: Vec<PickerItem>) {
         *self.items.borrow_mut() = items;
         self.entry.set_text("");
         self.refresh();
@@ -81,6 +114,7 @@ impl Picker {
     }
 
     pub fn close(&self) {
+        self.lookup.take();
         self.container.set_visible(false);
         self.items.borrow_mut().clear();
         self.ranked.borrow_mut().clear();
@@ -138,6 +172,11 @@ impl Picker {
         search_bangs: &BTreeMap<String, String>,
     ) -> Option<PickerTarget> {
         let row_idx = self.list_box.selected_row().map(|r| r.index() as usize);
+        if let Some(lookup) = self.lookup.borrow().as_ref() {
+            let index = self.ranked.borrow().get(row_idx?)?.index;
+            let account = self.items.borrow().get(index)?.title.clone();
+            return Some(PickerTarget::Account(lookup.clone(), account));
+        }
         if let Some(idx) = row_idx {
             let ranked = self.ranked.borrow();
             let items = self.items.borrow();

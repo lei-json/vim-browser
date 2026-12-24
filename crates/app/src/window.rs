@@ -158,6 +158,7 @@ struct BrowserState {
     download_listener_id: u64,
     session_coord: Rc<SessionCoordinator>,
     window_id: i64,
+    password_generation: u64,
     picker: Rc<Picker>,
     top_bar: GtkBox,
     fullscreen_banner: Label,
@@ -381,6 +382,7 @@ pub fn open_window(
         top_bar: top_bar.clone(),
         fullscreen_banner,
         bottom_bar: bottom_bar.clone(),
+        password_generation: 0,
         picker: Rc::clone(&picker),
         sidebar: Rc::clone(&sidebar),
         which_key: Rc::clone(&which_key),
@@ -1059,7 +1061,7 @@ pub fn open_window(
                 st.active_index = active_restore;
             }
             rebuild_tab_strip(&state, &st);
-            sync_active_tab_ui(&st);
+            sync_active_tab_ui(&mut st);
         }
         focus_active_webview(&state);
     } else {
@@ -1857,7 +1859,7 @@ fn add_tab_with_options(
             st.active_index = idx;
         }
         rebuild_tab_strip(state, &st);
-        sync_active_tab_ui(&st);
+        sync_active_tab_ui(&mut st);
         if blocked_target {
             set_status(
                 &st,
@@ -1987,6 +1989,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                         return;
                     };
                     let active = is_active_tab(&st, tab_id);
+                    if active {
+                        invalidate_password_lookup(&mut st);
+                    }
                     let cancel_hints = (st.mode == Mode::Hint || st.hints_dirty) && active;
                     if active && st.find_links_only {
                         reset_link_find_state(&mut st);
@@ -2134,7 +2139,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     set_status(&st, "Opened popup in background (no user gesture)");
                 }
                 rebuild_tab_strip(&state, &st);
-                sync_active_tab_ui(&st);
+                sync_active_tab_ui(&mut st);
                 let js_enabled = js_enabled_for_url(
                     &opts,
                     &st.history,
@@ -3142,7 +3147,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
                 st.active_index = st.tabs.len() - 1;
             }
             rebuild_tab_strip(state, &st);
-            sync_active_tab_ui(&st);
+            sync_active_tab_ui(&mut st);
             None
         };
         (stack, removed.web_view, removed_inspector_handler, close_window)
@@ -3380,6 +3385,10 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
     }
 
     match target {
+        Some(PickerTarget::Account(request, account)) => {
+            focus_active_webview(state);
+            start_lookup(state, request, Some(account));
+        }
         Some(PickerTarget::OpenTab(tab_id)) => {
             let idx = state
                 .borrow()
@@ -3765,7 +3774,16 @@ fn persist_session(state: &Rc<RefCell<BrowserState>>) {
     let _ = history.save_window_session(window_id, &tabs);
 }
 
-fn sync_active_tab_ui(st: &BrowserState) {
+fn invalidate_password_lookup(st: &mut BrowserState) {
+    st.password_generation = st.password_generation.wrapping_add(1);
+    if st.picker.choosing_account() {
+        st.picker.close();
+        set_mode(st, Mode::Normal);
+    }
+}
+
+fn sync_active_tab_ui(st: &mut BrowserState) {
+    invalidate_password_lookup(st);
     st.find_count_label.set_text("");
     if let Some(tab) = st.tabs.get(st.active_index) {
         st.stack.set_visible_child_name(&format!("tab-{}", tab.id));
@@ -3989,6 +4007,7 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
 }
 
 fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode) {
+    invalidate_password_lookup(&mut state.borrow_mut());
     if mode == PasswordMode::List {
         toggle_sidebar(state, SidebarKind::Passwords);
         return;
@@ -4114,143 +4133,152 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         return;
     };
 
-    if let Ok(st) = state.try_borrow() {
-        set_status(&st, &format!("Looking up credentials for {host}..."));
-    }
-
-    let (tx, rx) = mpsc::channel();
-    let host_thread = host.clone();
-    let db_thread = opts.password_db;
-    let cmd_thread = opts.password_command;
-    std::thread::spawn(move || {
-        let result = passwords::fetch_credentials(
+    let generation = state.borrow().password_generation;
+    start_lookup(
+        state,
+        passwords::Lookup {
+            tab_id,
+            generation,
+            host,
+            origin: expected_origin,
+            mode,
             provider,
-            &host_thread,
-            db_thread.as_deref(),
-            cmd_thread.as_deref(),
-        );
-        let _ = tx.send(result);
-    });
+            db: opts.password_db,
+            command: opts.password_command,
+        },
+        None,
+    );
+}
 
-    let state_ref = Rc::clone(state);
-    glib::timeout_add_local(Duration::from_millis(25), move || match rx.try_recv() {
-        Err(TryRecvError::Empty) => glib::ControlFlow::Continue,
-        Err(TryRecvError::Disconnected) => {
-            if let Ok(st) = state_ref.try_borrow() {
-                set_status(&st, "Password lookup interrupted");
+fn lookup_target(st: &BrowserState, request: &passwords::Lookup) -> Option<WebView> {
+    let tab = st.tabs.get(st.active_index)?;
+    let live = tab.web_view.uri()?;
+    if tab.id != request.tab_id
+        || st.password_generation != request.generation
+        || origin_from_url(&tab.url).as_deref() != Some(&request.origin)
+        || origin_from_url(&live).as_deref() != Some(&request.origin)
+    {
+        return None;
+    }
+    Some(tab.web_view.clone())
+}
+
+fn start_lookup(
+    state: &Rc<RefCell<BrowserState>>,
+    request: passwords::Lookup,
+    account: Option<String>,
+) {
+    if lookup_target(&state.borrow(), &request).is_none() {
+        return;
+    }
+    set_status(
+        &state.borrow(),
+        &format!("Looking up credentials for {}...", request.host),
+    );
+    let weak = Rc::downgrade(state);
+    glib::spawn_future_local(async move {
+        let (request, reply) = match gio::spawn_blocking(move || {
+            let reply = passwords::lookup(&request, account.as_deref());
+            (request, reply)
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => return,
+        };
+        let Some(state_ref) = weak.upgrade() else {
+            return;
+        };
+        let Some(wv) = lookup_target(&state_ref.borrow(), &request) else {
+            return;
+        };
+        let entry = match reply {
+            Err(err) => {
+                set_status(&state_ref.borrow(), &err);
+                return;
             }
-            glib::ControlFlow::Break
-        }
-        Ok(Err(err)) => {
-            if let Ok(st) = state_ref.try_borrow() {
-                set_status(&st, &err);
-            }
-            glib::ControlFlow::Break
-        }
-        Ok(Ok(entry)) => {
-            let target = {
-                let Ok(st) = state_ref.try_borrow() else {
-                    return glib::ControlFlow::Break;
+            Ok(passwords::Reply::Accounts(accounts)) => {
+                let picker = {
+                    let mut st = state_ref.borrow_mut();
+                    if st.mode != Mode::Normal || st.picker.is_visible() {
+                        return;
+                    }
+                    set_mode(&mut st, Mode::Insert);
+                    Rc::clone(&st.picker)
                 };
-                let tab = st.tabs.iter().find(|t| t.id == tab_id);
-                let cached_url = tab.map(|t| t.url.as_str()).unwrap_or("");
-                let live_url = tab
-                    .and_then(|t| t.web_view.uri())
-                    .map(|u| u.to_string());
-                let cached_origin = origin_from_url(cached_url);
-                let live_origin = live_url.as_deref().and_then(origin_from_url);
-                let origin_matches = cached_origin.as_deref() == Some(expected_origin.as_str())
-                    && live_origin.as_deref() == Some(expected_origin.as_str());
-                let secure_ok = !matches!(mode, PasswordMode::Fill | PasswordMode::User)
-                    || (is_secure_for_autofill(cached_url)
-                        && live_url.as_deref().is_some_and(is_secure_for_autofill));
-                let matches = origin_matches && secure_ok;
-                tab.map(|t| {
-                    let js_on = WebViewExt::settings(&t.web_view)
-                        .map(|s| s.enables_javascript())
-                        .unwrap_or(true);
-                    (st.window.clone(), t.web_view.clone(), js_on, matches)
-                })
-            };
-
-            let Some((win, wv, js_on, matches)) = target else {
-                if let Ok(st) = state_ref.try_borrow() {
-                    set_status(&st, "Tab closed before credentials arrived");
-                }
-                return glib::ControlFlow::Break;
-            };
-            if !matches {
-                if let Ok(st) = state_ref.try_borrow() {
-                    set_status(&st, &format!("Skipped password fill: page navigated away from {host}"));
-                }
-                return glib::ControlFlow::Break;
+                picker.open_accounts(request, accounts);
+                return;
             }
-
-            match mode {
-                PasswordMode::Copy => {
-                    let copied = copy_secret_with_auto_clear(win.clipboard(), entry.password);
-                    if let Ok(st) = state_ref.try_borrow() {
-                        if copied {
-                            set_status(&st, &format!("Copied password for {host} (clears in 30s)"));
-                        } else {
-                            set_status(&st, &format!("Failed to copy password for {host}"));
-                        }
+            Ok(passwords::Reply::Login(entry)) => entry,
+        };
+        let passwords::Lookup {
+            mode,
+            host,
+            origin: expected_origin,
+            ..
+        } = request;
+        let win = state_ref.borrow().window.clone();
+        let js_on = WebViewExt::settings(&wv).is_some_and(|s| s.enables_javascript());
+        match mode {
+            PasswordMode::Copy => {
+                let copied = copy_secret_with_auto_clear(win.clipboard(), entry.password);
+                if let Ok(st) = state_ref.try_borrow() {
+                    if copied {
+                        set_status(&st, &format!("Copied password for {host} (clears in 30s)"));
+                    } else {
+                        set_status(&st, &format!("Failed to copy password for {host}"));
                     }
                 }
-                PasswordMode::User if entry.username.is_empty() => {
-                    if let Ok(st) = state_ref.try_borrow() {
-                        set_status(&st, &format!("No username found for {host}"));
-                    }
+            }
+            PasswordMode::User if entry.username.is_empty() => {
+                if let Ok(st) = state_ref.try_borrow() {
+                    set_status(&st, &format!("No username found for {host}"));
                 }
-                PasswordMode::Fill | PasswordMode::User => {
-                    if !js_on {
-                        if let Ok(st) = state_ref.try_borrow() {
-                            set_status(&st, "Password autofill requires JavaScript on this tab");
-                        }
-                        return glib::ControlFlow::Break;
+            }
+            PasswordMode::Fill | PasswordMode::User => {
+                if !js_on {
+                    if let Ok(st) = state_ref.try_borrow() {
+                        set_status(&st, "Password autofill requires JavaScript on this tab");
                     }
-                    let script = passwords::autofill_js(&entry, mode, &expected_origin);
-                    let cb_state = Rc::clone(&state_ref);
-                    let cb_host = host.clone();
-                    eval_isolated_js(&wv, &script, move |res| {
-                            if let Ok(st) = cb_state.try_borrow() {
-                                match res.ok().map(|v| v.to_str().to_string()).as_deref() {
-                                    Some("filled") if mode == PasswordMode::User => {
-                                        set_status(&st, &format!("Filled username for {cb_host}"));
-                                    }
-                                    Some("filled") => {
-                                        set_status(&st, &format!("Filled login for {cb_host}"));
-                                    }
-                                    Some("origin_changed") => {
-                                        set_status(
-                                            &st,
-                                            &format!(
-                                                "Blocked autofill for {cb_host}: page origin changed"
-                                            ),
-                                        );
-                                    }
-                                    Some("cross_origin_form") => {
-                                        set_status(
-                                            &st,
-                                            &format!(
-                                                "Blocked autofill for {cb_host}: cross-origin form action"
-                                            ),
-                                        );
-                                    }
-                                    Some("no_form") => {
-                                        set_status(&st, "No login field found");
-                                    }
-                                    _ => {
-                                        set_status(&st, "Password fill failed");
-                                    }
-                                }
+                    return;
+                }
+                let script = passwords::autofill_js(&entry, mode, &expected_origin);
+                let cb_state = Rc::clone(&state_ref);
+                let cb_host = host.clone();
+                eval_isolated_js(&wv, &script, move |res| {
+                    if let Ok(st) = cb_state.try_borrow() {
+                        match res.ok().map(|v| v.to_str().to_string()).as_deref() {
+                            Some("filled") if mode == PasswordMode::User => {
+                                set_status(&st, &format!("Filled username for {cb_host}"));
                             }
-                        },
-                    );
-                }
-                PasswordMode::Generate(_) | PasswordMode::List => {}
+                            Some("filled") => {
+                                set_status(&st, &format!("Filled login for {cb_host}"));
+                            }
+                            Some("origin_changed") => {
+                                set_status(
+                                    &st,
+                                    &format!("Blocked autofill for {cb_host}: page origin changed"),
+                                );
+                            }
+                            Some("cross_origin_form") => {
+                                set_status(
+                                    &st,
+                                    &format!(
+                                        "Blocked autofill for {cb_host}: cross-origin form action"
+                                    ),
+                                );
+                            }
+                            Some("no_form") => {
+                                set_status(&st, "No login field found");
+                            }
+                            _ => {
+                                set_status(&st, "Password fill failed");
+                            }
+                        }
+                    }
+                });
             }
-            glib::ControlFlow::Break
+            PasswordMode::Generate(_) | PasswordMode::List => {}
         }
     });
 }
@@ -4438,7 +4466,7 @@ fn switch_to_tab_with(
             if idx < st.tabs.len() {
                 st.active_index = idx;
                 rebuild_tab_strip(state, &st);
-                sync_active_tab_ui(&st);
+                sync_active_tab_ui(&mut st);
                 true
             } else {
                 false

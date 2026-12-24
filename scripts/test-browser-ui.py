@@ -62,7 +62,18 @@ def run(stack, home):
         env["XDG_" + key] = str(folder)
     config = home / "CONFIG_HOME/vim-browser"
     config.mkdir(mode=0o700)
-    (config / "init.lua").write_text(f'b.opt.home_url = "{url}/start"\nb.opt.block_enabled = false\n')
+    (config / "init.lua").write_text(f'b.opt.home_url = "{url}/start"\nb.opt.search_url_template = "{url}/search?q={{query}}"\nb.opt.block_enabled = false\n')
+    store = home / "store"
+    host = f"127.0.0.1:{server.server_port}"
+    (store / host).mkdir(parents=True)
+    for account in ("alice", "bob"):
+        (store / host / f"{account}.gpg").touch()
+    tool = home / "pass"
+    tool.write_text('#!/bin/sh\necho "$@" >> "$HOME/requests"\necho test-only\n')
+    tool.chmod(0o700)
+    env.update(PASSWORD_STORE_DIR=str(store), PATH=f"{home}:{env['PATH']}")
+    with (config / "init.lua").open("a") as lua:
+        lua.write('b.opt.password_provider = "pass"\n')
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -94,6 +105,18 @@ def run(stack, home):
     wait_for(lambda: url + "/book" in rows("history"), ":open loaded the second page")
     keys(":bookmark\n")
     wait_for(lambda: rows("bookmarks") == [url + "/book"], ":bookmark saved the active URL")
+    requests = home / "requests"
+    keys(":pw\n")
+    time.sleep(.4)
+    keys("nomatch\n")
+    time.sleep(.2)
+    if requests.exists() or rows("history")[-1] != url + "/book":
+        raise AssertionError("empty account search launched a lookup or navigation")
+    keys(":pw\n")
+    time.sleep(.4)
+    keys("bob\n")
+    wait_for(lambda: requests.exists() and requests.read_text().splitlines() == [f"show -- {host}/bob"],
+             ":pw only requested the selected login")
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")

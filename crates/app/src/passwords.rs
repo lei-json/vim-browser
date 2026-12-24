@@ -34,18 +34,72 @@ pub fn resolve_provider(configured: &str) -> Option<PasswordProvider> {
     None
 }
 
+#[derive(Clone)]
+pub struct Lookup {
+    pub tab_id: u64,
+    pub generation: u64,
+    pub origin: String,
+    pub host: String,
+    pub mode: PasswordMode,
+    pub provider: PasswordProvider,
+    pub db: Option<String>,
+    pub command: Option<String>,
+}
+
+pub enum Reply {
+    Accounts(Vec<String>),
+    Login(PasswordEntry),
+}
+
+fn pass_accounts(host: &str) -> Result<Vec<String>, String> {
+    let root = env::var_os("PASSWORD_STORE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|v| Path::new(&v).join(".password-store")))
+        .ok_or("No password store directory")?;
+    let dir = root.join(host);
+    match dir.symlink_metadata() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Err("Invalid pass account directory".into()),
+    }
+    let mut names = Vec::new();
+    for file in fs::read_dir(dir).map_err(|_| "Cannot list pass accounts")? {
+        let file = file.map_err(|_| "Cannot read pass account")?;
+        if !file.file_type().is_ok_and(|t| t.is_file()) {
+            continue;
+        }
+        let name = file.file_name();
+        if let Some(user) = name.to_str().and_then(|s| s.strip_suffix(".gpg"))
+            && valid_account(user)
+        {
+            names.push(user.to_owned());
+            if names.len() > 256 {
+                return Err("Too many pass accounts for this site".into());
+            }
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn valid_account(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 255
+        && name.trim() == name
+        && !name.starts_with('.')
+        && !name.contains(['/', '\\'])
+        && !name.chars().any(char::is_control)
+}
+
 /// Fetches credentials for `host` from an external CLI password manager.
 ///
 /// Runs with stdin closed and a bounded timeout. Never includes stdout (secrets)
 /// in returned error messages.
-pub fn fetch_credentials(
-    provider: PasswordProvider,
-    host: &str,
-    db: Option<&str>,
-    custom_cmd: Option<&str>,
-) -> Result<PasswordEntry, String> {
-    let host = host.trim();
-    if host.is_empty()
+pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> {
+    let host = request.host.as_str();
+    if host == "."
+        || host.is_empty()
         || host.starts_with('-')
         || host.contains('/')
         || host.contains('\\')
@@ -55,16 +109,39 @@ pub fn fetch_credentials(
         return Err("Invalid host for password lookup".to_string());
     }
 
-    match provider {
-        PasswordProvider::Auto => Err("No password CLI provider resolved".to_string()),
-        PasswordProvider::Rbw => fetch_rbw(host),
-        PasswordProvider::Pass => fetch_and_parse(
-            Command::new("pass").args(["show", "--", host]),
+    if request.provider == PasswordProvider::Pass {
+        let names = pass_accounts(host)?;
+        let user = match account {
+            Some(user) if names.iter().any(|n| n == user) => Some(user),
+            Some(_) => return Err("Account no longer available".into()),
+            None if names.len() > 1 => return Ok(Reply::Accounts(names)),
+            None => names.first().map(String::as_str),
+        };
+        let path = user.map_or_else(|| host.to_owned(), |u| format!("{host}/{u}"));
+        let mut login = fetch_and_parse(
+            Command::new("pass").args(["show", "--", &path]),
             "pass",
             host,
-        ),
+        )?;
+        if login.username.is_empty()
+            && let Some(user) = user
+        {
+            login.username = user.to_owned();
+        }
+        return Ok(Reply::Login(login));
+    }
+    fetch_credentials(request, host).map(Reply::Login)
+}
+
+fn fetch_credentials(request: &Lookup, host: &str) -> Result<PasswordEntry, String> {
+    match request.provider {
+        PasswordProvider::Auto => Err("No password CLI provider resolved".to_string()),
+        PasswordProvider::Rbw => fetch_rbw(host),
+        PasswordProvider::Pass => unreachable!("handled by account lookup"),
         PasswordProvider::Keepassxc => {
-            let db_path = db
+            let db_path = request
+                .db
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
@@ -95,7 +172,9 @@ pub fn fetch_credentials(
             host,
         ),
         PasswordProvider::Custom => {
-            let raw_cmd = custom_cmd
+            let raw_cmd = request
+                .command
+                .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {

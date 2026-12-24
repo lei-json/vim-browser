@@ -538,6 +538,7 @@ pub fn format_picker_header(count: usize) -> String {
 
 pub fn format_picker_row_markup(item: &PickerItem) -> (String, String, Option<String>) {
     let kind_markup = match item.kind {
+        PickerKind::Account => span(CYAN, true, "account "),
         PickerKind::Bookmark => span(GREEN, true, "bookmark"),
         PickerKind::History => span(PURPLE, true, "history "),
         PickerKind::Tab => span(AMBER, true, "tab     "),
