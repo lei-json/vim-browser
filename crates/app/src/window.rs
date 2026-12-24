@@ -75,6 +75,40 @@ impl SessionCoordinator {
         })
     }
 
+    pub fn schedule_filter_updates(self: &Rc<Self>) {
+        let weak = Rc::downgrade(self);
+        let mut last_attempt = None;
+        glib::timeout_add_local(Duration::from_secs(60), move || {
+            let Some(coord) = weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let window = coord
+                .windows
+                .borrow()
+                .iter()
+                .filter_map(|(_, w)| w.upgrade())
+                .find(|w| {
+                    w.try_borrow()
+                        .is_ok_and(|st| st.tabs.iter().any(|t| !t.private))
+                });
+            if let Some(window) = window {
+                let rt = Rc::clone(&window.borrow().runtime);
+                let opts = rt.options();
+                if opts.auto_update_filters
+                    && opts.block_enabled
+                    && !FILTERS_UPDATING.load(Ordering::Acquire)
+                    && last_attempt
+                        .is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(3600))
+                    && crate::blocking::filters_due(&rt.paths().adblock_cache_dir)
+                {
+                    last_attempt = Some(Instant::now());
+                    update_filters_async(&window);
+                }
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     fn register_session(&self, container: ContainerId, session: NetworkSession) {
         self.all_sessions.borrow_mut().insert(container, session);
     }

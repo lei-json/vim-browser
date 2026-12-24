@@ -6,6 +6,7 @@
 
 -- b.opt.home_url = "https://duckduckgo.com"
 -- b.opt.leader = " "
+-- b.opt.auto_update_filters = false
 -- b.opt.autoplay = false
 -- b.opt.block_enabled = true
 -- b.opt.cookie_policy = "itp"       -- "itp", "block_third_party", or "block_all"

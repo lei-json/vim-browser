@@ -882,6 +882,7 @@ impl BrowserRuntime {
                     "leader" => Value::String(lua.create_string(&o.leader)?),
                     "firefox_defaults" => Value::Boolean(o.firefox_defaults),
                     "quit_shortcut" => Value::Boolean(o.quit_shortcut),
+                    "auto_update_filters" => Value::Boolean(o.auto_update_filters),
                     "autoplay" => Value::Boolean(o.autoplay),
                     "js_enabled" => Value::Boolean(o.js_enabled),
                     "block_enabled" => Value::Boolean(o.block_enabled),
@@ -968,6 +969,9 @@ impl BrowserRuntime {
                                 Some("Quit browser".to_string()),
                             );
                         }
+                    }
+                    "auto_update_filters" => {
+                        state.options.auto_update_filters = expect_bool(val, "auto_update_filters")?;
                     }
                     "autoplay" => state.options.autoplay = expect_bool(val, "autoplay")?,
                     "js_enabled" => state.options.js_enabled = expect_bool(val, "js_enabled")?,

@@ -187,6 +187,15 @@ enum ResourceUpdate {
     Failed(String),
 }
 
+pub fn filters_due(cache: &Path) -> bool {
+    let age = fs::symlink_metadata(cache.join("last-filter-update"))
+        .ok()
+        .filter(|m| m.is_file())
+        .and_then(|m| m.modified().ok())
+        .and_then(|time| time.elapsed().ok());
+    age.is_none_or(|elapsed| elapsed.as_secs() >= 24 * 3600)
+}
+
 /// Downloads official HTTPS-only ABP/uBlock/malware filter lists using `curl`,
 /// validates each response before atomically replacing existing files (`0600`),
 /// and rebuilds the serialized adblock engine cache.
@@ -235,6 +244,9 @@ pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdate
 
     if updated > 0 {
         refresh_adblock_engine_cache(filters_dir, cache_dir, false);
+    }
+    if errors.is_empty() {
+        let _ = write_bytes_atomic(&cache_dir.join("last-filter-update"), b"");
     }
     FilterUpdateReport {
         updated,
@@ -1520,6 +1532,23 @@ fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn filter_schedule_requires_a_recent_success() {
+        let cache = std::env::temp_dir().join(format!("browser-schedule-{}", std::process::id()));
+        fs::create_dir(&cache).unwrap();
+        assert!(filters_due(&cache));
+        let path = cache.join("last-filter-update");
+        write_bytes_atomic(&path, b"").unwrap();
+        assert!(!filters_due(&cache));
+        fs::File::open(&path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(filters_due(&cache));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(cache).unwrap();
+    }
 
     #[test]
     fn manifest_roundtrips_and_skips_malformed_lines() {
