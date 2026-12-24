@@ -2,11 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 
 use crate::command::{MAX_ZOOM, MIN_ZOOM};
 use crate::config::ContainerId;
 use crate::fs_sec::set_unix_mode_nofollow;
+
+pub const MAX_BOOKMARK_TITLE_LEN: usize = 512;
 
 fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
     let mut name = path
@@ -66,6 +68,17 @@ pub struct BookmarkEntry {
     pub url: String,
     pub title: String,
     pub created_at: i64,
+}
+
+impl BookmarkEntry {
+    fn from_row(row: &rusqlite::Row<'_>) -> Result<Self> {
+        Ok(Self {
+            id: row.get(0)?,
+            url: row.get(1)?,
+            title: row.get(2)?,
+            created_at: row.get(3)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,12 +231,11 @@ impl HistoryStore {
 
     pub fn add_bookmark(&self, url: &str, title: &str) -> Result<()> {
         const MAX_URL_LEN: usize = 4096;
-        const MAX_TITLE_LEN: usize = 512;
         let trimmed = url.trim();
         if trimmed.is_empty() || trimmed.len() > MAX_URL_LEN {
             return Ok(());
         }
-        let capped_title: String = title.chars().take(MAX_TITLE_LEN).collect();
+        let capped_title: String = title.chars().take(MAX_BOOKMARK_TITLE_LEN).collect();
         self.conn.execute(
             "INSERT INTO bookmarks (url, title, created_at) VALUES (?1, ?2, ?3)
              ON CONFLICT(url) DO UPDATE SET title = excluded.title",
@@ -238,15 +250,37 @@ impl HistoryStore {
              FROM bookmarks
              ORDER BY created_at DESC, id DESC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(BookmarkEntry {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                title: row.get(2)?,
-                created_at: row.get(3)?,
-            })
-        })?;
-        rows.collect()
+        stmt.query_map([], BookmarkEntry::from_row)?.collect()
+    }
+
+    pub fn rename_bookmark(&self, id: i64, title: &str) -> Result<bool> {
+        let title: String = title.chars().take(MAX_BOOKMARK_TITLE_LEN).collect();
+        Ok(self.conn.execute(
+            "UPDATE bookmarks SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        )? == 1)
+    }
+
+    pub fn delete_bookmark(&self, id: i64) -> Result<Option<BookmarkEntry>> {
+        self.conn
+            .query_row(
+                "DELETE FROM bookmarks WHERE id = ?1 RETURNING id, url, title, created_at",
+                [id],
+                BookmarkEntry::from_row,
+            )
+            .optional()
+    }
+
+    pub fn restore_bookmark(&self, entry: &BookmarkEntry) -> Result<bool> {
+        Ok(self.conn.execute(
+            "INSERT INTO bookmarks (id, url, title, created_at) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT DO NOTHING",
+            params![entry.id, entry.url, entry.title, entry.created_at],
+        )? == 1)
+    }
+
+    pub fn delete_history_url(&self, url: &str) -> Result<usize> {
+        self.conn.execute("DELETE FROM history WHERE url = ?1", [url])
     }
 
     pub fn deduped_history(&self, limit: usize) -> Result<Vec<HistoryEntry>> {
@@ -502,6 +536,43 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_preserves_bookmark_order_and_never_overwrites_a_new_save() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        store.add_bookmark("https://example.org/a", "a").unwrap();
+        store.add_bookmark("https://example.org/b", "b").unwrap();
+        let id = store.list_bookmarks().unwrap()[1].id;
+        assert!(store.rename_bookmark(id, &"λ".repeat(600)).unwrap());
+        let before = store.list_bookmarks().unwrap();
+        assert_eq!(before[1].title, "λ".repeat(512));
+        let deleted = store.delete_bookmark(id).unwrap().unwrap();
+        assert_eq!(store.list_bookmarks().unwrap(), before[..1]);
+        assert!(!store.rename_bookmark(id, "outdated").unwrap());
+        assert_eq!(store.delete_bookmark(id).unwrap(), None);
+        assert!(store.restore_bookmark(&deleted).unwrap());
+        assert_eq!(store.list_bookmarks().unwrap(), before);
+        store.delete_bookmark(id).unwrap();
+        store.add_bookmark(&deleted.url, "new").unwrap();
+        assert!(!store.restore_bookmark(&deleted).unwrap());
+        assert_eq!(store.list_bookmarks().unwrap()[0].title, "new");
+    }
+
+    #[test]
+    fn removing_a_history_row_removes_only_visits_for_that_url() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let url = "https://example.org/a";
+        store.add_bookmark(url, "keep").unwrap();
+        for page in [url, "https://example.org/ab", url] {
+            store.record_visit(page, "visit").unwrap();
+        }
+        assert_eq!(store.delete_history_url(url).unwrap(), 2);
+        assert_eq!(store.delete_history_url(url).unwrap(), 0);
+        let rows = store.deduped_history(10).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].url, "https://example.org/ab");
+        assert_eq!(store.list_bookmarks().unwrap()[0].url, url);
+    }
 
     #[test]
     fn stores_history_and_upserts_bookmarks() {
