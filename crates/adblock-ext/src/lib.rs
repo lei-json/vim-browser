@@ -1,9 +1,10 @@
 pub mod engine;
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::env;
 use std::rc::Rc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glib::object::ObjectType as _;
 use glib::translate::{Borrowed, IntoGlib, from_glib_borrow};
@@ -18,16 +19,33 @@ use crate::engine::{
 };
 
 const COLLECT_CLASSES_IDS_JS: &str = r#"(function(){
-  var cls={},ids={},cn=0,in_=0,MAX=5000;
+  var getAttr=Element.prototype.getAttribute;
+  var clDesc=Object.getOwnPropertyDescriptor(Element.prototype,"classList");
+  var getCl=clDesc&&clDesc.get;
+  var cls=Object.create(null),ids=Object.create(null),cn=0,in_=0,MAX=5000;
   var els=document.querySelectorAll("[class],[id]");
   for(var i=0;i<els.length&&(cn<MAX||in_<MAX);i++){
     var el=els[i];
-    if(in_<MAX&&el.id&&!ids[el.id]){ids[el.id]=1;in_++;}
-    var cl=el.classList;
-    if(cn<MAX&&cl){
-      for(var j=0;j<cl.length&&cn<MAX;j++){
-        var c=cl[j];
-        if(c&&!cls[c]){cls[c]=1;cn++;}
+    if(in_<MAX){
+      var id=getAttr.call(el,"id");
+      if(id&&!ids[id]){ids[id]=1;in_++;}
+    }
+    if(cn<MAX){
+      var cl=getCl?getCl.call(el):null;
+      if(cl&&typeof cl.length==="number"){
+        for(var j=0;j<cl.length&&cn<MAX;j++){
+          var c=cl[j];
+          if(c&&!cls[c]){cls[c]=1;cn++;}
+        }
+      }else{
+        var raw=getAttr.call(el,"class");
+        if(raw){
+          var parts=raw.trim().split(/\s+/);
+          for(var k=0;k<parts.length&&cn<MAX;k++){
+            var p=parts[k];
+            if(p&&!cls[p]){cls[p]=1;cn++;}
+          }
+        }
       }
     }
   }
@@ -35,6 +53,7 @@ const COLLECT_CLASSES_IDS_JS: &str = r#"(function(){
 })();"#;
 
 const CLEAR_COSMETIC_CSS_JS: &str = r#"(function(){var a=document.getElementById("__browser_adblock_css");if(a){a.remove();}var g=document.getElementById("__browser_adblock_generic_css");if(g){g.remove();}})();"#;
+const CLEAR_GENERIC_CSS_JS: &str = r#"(function(){var g=document.getElementById("__browser_adblock_generic_css");if(g){g.remove();}})();"#;
 
 const CROSS_ORIGIN_PERM_GUARD_JS: &str = r#"(function(){
   function denyPromise(){return Promise.reject(new DOMException("Blocked in cross-origin frame","NotAllowedError"));}
@@ -127,10 +146,39 @@ where
     }
 }
 
+const REWRITE_LOOP_WINDOW: Duration = Duration::from_secs(5);
+const REWRITE_LOOP_CAP: usize = 8;
+
+fn should_skip_rewrite_loop(ring: &mut VecDeque<(String, Instant)>, url: &str, now: Instant) -> bool {
+    while ring
+        .front()
+        .is_some_and(|(_, ts)| now.duration_since(*ts) > REWRITE_LOOP_WINDOW)
+    {
+        ring.pop_front();
+    }
+    if ring.iter().any(|(seen, _)| seen == url) {
+        return true;
+    }
+    if ring.len() >= REWRITE_LOOP_CAP {
+        ring.pop_front();
+    }
+    ring.push_back((url.to_string(), now));
+    false
+}
+
 fn eval_in_main_frame(page: &WebPage, js: &str) {
     #[allow(deprecated)]
     if let Some(frame) = page.main_frame()
         && let Some(ctx) = frame.js_context()
+    {
+        let _ = ctx.evaluate(js);
+    }
+}
+
+fn eval_in_cosmetic_world(page: &WebPage, cosmetic_world: &ScriptWorld, js: &str) {
+    #[allow(deprecated)]
+    if let Some(frame) = page.main_frame()
+        && let Some(ctx) = frame.js_context_for_script_world(cosmetic_world)
     {
         let _ = ctx.evaluate(js);
     }
@@ -149,6 +197,13 @@ fn apply_generic_cosmetics(
     let Some(ctx) = frame.js_context_for_script_world(cosmetic_world) else {
         return;
     };
+    let has_rules = engine
+        .try_borrow()
+        .is_ok_and(|guard| guard.rule_file_count() > 0);
+    if !has_rules {
+        let _ = ctx.evaluate(CLEAR_GENERIC_CSS_JS);
+        return;
+    }
     let Some(val) = ctx.evaluate(COLLECT_CLASSES_IDS_JS) else {
         return;
     };
@@ -178,6 +233,7 @@ fn apply_generic_cosmetics(
         })
         .unwrap_or_default();
     if classes.is_empty() && ids.is_empty() {
+        let _ = ctx.evaluate(CLEAR_GENERIC_CSS_JS);
         return;
     }
     let selectors = {
@@ -186,11 +242,13 @@ fn apply_generic_cosmetics(
         };
         guard.generic_hide_selectors(&classes, &ids, exceptions)
     };
-    if !selectors.is_empty() {
-        let js = build_generic_cosmetic_js(&selectors);
-        if !js.is_empty() {
-            let _ = ctx.evaluate(&js);
-        }
+    if selectors.is_empty() {
+        let _ = ctx.evaluate(CLEAR_GENERIC_CSS_JS);
+        return;
+    }
+    let js = build_generic_cosmetic_js(&selectors);
+    if !js.is_empty() {
+        let _ = ctx.evaluate(&js);
     }
 }
 
@@ -288,8 +346,11 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
             });
         }
         extension.connect_page_created(move |_, page| {
+            let rewrite_ring: Rc<RefCell<VecDeque<(String, Instant)>>> =
+                Rc::new(RefCell::new(VecDeque::new()));
             {
                 let engine = Rc::clone(&engine);
+                let rewrite_ring = Rc::clone(&rewrite_ring);
                 connect_send_request_nullable(page, move |page, request| {
                     let Some(request_url) = request.uri() else {
                         return false;
@@ -322,7 +383,6 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         &page_uri,
                         sec_fetch_dest.as_deref(),
                         sec_fetch_site.as_deref(),
-                        accept.as_deref(),
                         referer.as_deref(),
                     );
                     let is_document = req_ctx.is_document;
@@ -365,6 +425,9 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         final_url = redirect_uri;
                     } else if let Some(rewritten) = decision.rewritten_url
                         && is_http_or_ws(&rewritten)
+                        && !rewrite_ring.try_borrow_mut().is_ok_and(|mut ring| {
+                            should_skip_rewrite_loop(&mut ring, &request_url, Instant::now())
+                        })
                     {
                         request.set_uri(&rewritten);
                         final_url = rewritten;
@@ -420,9 +483,11 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                                 &payload.style_rules,
                                 "",
                             );
-                            eval_in_main_frame(page, &js);
+                            eval_in_cosmetic_world(page, &cosmetic_world, &js);
                         }
-                        if !payload.generichide {
+                        if payload.generichide {
+                            eval_in_cosmetic_world(page, &cosmetic_world, CLEAR_GENERIC_CSS_JS);
+                        } else {
                             apply_generic_cosmetics(
                                 page,
                                 &cosmetic_world,
@@ -462,17 +527,33 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                         };
                         match payload {
                             Some(payload) => {
-                                if !payload.is_empty_specific() {
-                                    let js = build_cosmetic_js(
+                                if !payload.hide_selectors.is_empty()
+                                    || !payload.style_rules.is_empty()
+                                {
+                                    let css_js = build_cosmetic_js(
                                         &payload.hide_selectors,
                                         &payload.style_rules,
-                                        &payload.injected_script,
+                                        "",
                                     );
-                                    eval_in_main_frame(page, &js);
+                                    eval_in_cosmetic_world(page, &cosmetic_world, &css_js);
                                 } else {
-                                    eval_in_main_frame(page, CLEAR_COSMETIC_CSS_JS);
+                                    eval_in_cosmetic_world(
+                                        page,
+                                        &cosmetic_world,
+                                        CLEAR_COSMETIC_CSS_JS,
+                                    );
                                 }
-                                if !payload.generichide {
+                                if !payload.injected_script.trim().is_empty() {
+                                    let script_js = build_cosmetic_js(&[], &[], &payload.injected_script);
+                                    eval_in_main_frame(page, &script_js);
+                                }
+                                if payload.generichide {
+                                    eval_in_cosmetic_world(
+                                        page,
+                                        &cosmetic_world,
+                                        CLEAR_GENERIC_CSS_JS,
+                                    );
+                                } else {
                                     apply_generic_cosmetics(
                                         page,
                                         &cosmetic_world,
@@ -481,7 +562,11 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                                     );
                                 }
                             }
-                            None => eval_in_main_frame(page, CLEAR_COSMETIC_CSS_JS),
+                            None => eval_in_cosmetic_world(
+                                page,
+                                &cosmetic_world,
+                                CLEAR_COSMETIC_CSS_JS,
+                            ),
                         }
                     }));
                 });

@@ -318,10 +318,12 @@ impl AdblockEngine {
         host_from_url(page_url).is_some_and(|host| self.disabled_hosts.contains(&host))
     }
 
+    #[cfg(test)]
     pub fn should_block(&mut self, request_url: &str, source_url: &str, resource_type: &str) -> bool {
         self.should_block_with_method(request_url, source_url, resource_type, "get")
     }
 
+    #[cfg(test)]
     pub fn should_block_with_method(
         &mut self,
         request_url: &str,
@@ -335,6 +337,7 @@ impl AdblockEngine {
         self.should_block_request(request_url, source_url, resource_type, method, is_document)
     }
 
+    #[cfg(test)]
     pub fn should_block_request(
         &mut self,
         request_url: &str,
@@ -343,7 +346,7 @@ impl AdblockEngine {
         method: &str,
         is_document: bool,
     ) -> bool {
-        self.should_block_request_scoped(
+        self.check_request_scoped(
             request_url,
             source_url,
             resource_type,
@@ -351,8 +354,10 @@ impl AdblockEngine {
             is_document,
             true,
         )
+        .block
     }
 
+    #[cfg(test)]
     pub fn should_block_request_scoped(
         &mut self,
         request_url: &str,
@@ -401,7 +406,13 @@ impl AdblockEngine {
             if !self.enabled || self.is_host_disabled(request_url) {
                 return NetworkDecision::allow();
             }
-            let rewritten_url = self.removeparam_rewrite(&candidates, request_url, request_url, "document", method);
+            let rewritten_url = if method.eq_ignore_ascii_case("get")
+                || method.eq_ignore_ascii_case("head")
+            {
+                self.removeparam_rewrite(&candidates, request_url, request_url, "document", method)
+            } else {
+                None
+            };
             return NetworkDecision {
                 block: false,
                 rewritten_url,
@@ -447,13 +458,8 @@ impl AdblockEngine {
                             } else {
                                 return NetworkDecision::block();
                             }
-                        } else if rewritten_url.is_none()
-                            && let Some(new_url) = res.rewritten_url
-                            && is_http_or_ws(&new_url)
-                            && new_url != request_url
-                            && !is_cross_origin(request_url, &new_url)
-                        {
-                            rewritten_url = Some(new_url);
+                        } else if rewritten_url.is_none() {
+                            rewritten_url = valid_rewritten_url(request_url, res.rewritten_url);
                         }
                     }
                     Err(_) => return NetworkDecision::block(),
@@ -490,10 +496,7 @@ impl AdblockEngine {
             };
             let res = self.engine.check_network_request(&req);
             if !res.should_block()
-                && let Some(new_url) = res.rewritten_url
-                && is_http_or_ws(&new_url)
-                && new_url != request_url
-                && !is_cross_origin(request_url, &new_url)
+                && let Some(new_url) = valid_rewritten_url(request_url, res.rewritten_url)
             {
                 return Some(new_url);
             }
@@ -557,7 +560,7 @@ impl AdblockEngine {
             .filter_map(|raw| {
                 let parsed: ProceduralOrActionFilter = serde_json::from_str(&raw).ok()?;
                 let (sel, style) = parsed.as_css()?;
-                if style.contains(['{', '}']) {
+                if !is_safe_cosmetic_style_rule(&sel, &style) {
                     return None;
                 }
                 Some((sel, style))
@@ -907,23 +910,17 @@ pub fn resolve_request_context(
     page_uri: &str,
     sec_fetch_dest: Option<&str>,
     sec_fetch_site: Option<&str>,
-    accept: Option<&str>,
     referer: Option<&str>,
 ) -> RequestContext {
-    let accept_is_nav_html = accept.is_some_and(|a| {
-        let lower = a.trim_start().to_ascii_lowercase();
-        lower.starts_with("text/html") && lower.contains("application/xhtml+xml")
-    });
-    // WebKitWebPage::send-request does not expose the target Frame/is_main_frame,
-    // so plain-HTTP requests without Sec-Fetch-Dest that carry a Referer stay
-    // fail-closed as subresources (preventing <iframe> ad/tracker bypasses).
+    // WebKitWebPage::send-request does not expose the target Frame/is_main_frame.
+    // On plain HTTP without Sec-Fetch-Dest, never trust script-settable Accept
+    // headers to promote a request to `document` (prevents subresource bypass).
     let is_document = sec_fetch_dest
         .is_some_and(|d| d.eq_ignore_ascii_case("document"))
         || (sec_fetch_dest.is_none()
             && (sec_fetch_site.is_some_and(|s| s.eq_ignore_ascii_case("none"))
                 || page_uri.is_empty()
-                || request_url == page_uri
-                || (referer.is_none() && accept_is_nav_html)));
+                || request_url == page_uri));
     let (effective_source, allow_shield_bypass) = if is_document {
         (request_url.to_string(), false)
     } else if let Some(ref_url) = referer.filter(|r| is_http_or_ws(r)) {
@@ -1134,6 +1131,35 @@ fn parse_origin(url: &str) -> Option<(&'static str, String, u16)> {
     Some((scheme, host, port))
 }
 
+fn valid_rewritten_url(request_url: &str, candidate: Option<String>) -> Option<String> {
+    candidate.filter(|new_url| {
+        is_http_or_ws(new_url)
+            && new_url != request_url
+            && !is_cross_origin(request_url, new_url)
+    })
+}
+
+fn is_safe_cosmetic_style_rule(selector: &str, style: &str) -> bool {
+    if selector.contains(['{', '}'])
+        || selector.contains("/*")
+        || selector.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    if style.contains(['{', '}', '\\', '@']) || style.contains("/*") {
+        return false;
+    }
+    let compact: String = style
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    !(compact.contains("url(")
+        || compact.contains("image-set(")
+        || compact.contains("src(")
+        || compact.contains("expression("))
+}
+
 pub fn infer_resource_type_with_headers(
     url: &str,
     sec_fetch_dest: Option<&str>,
@@ -1145,17 +1171,6 @@ pub fn infer_resource_type_with_headers(
         || b.get(..6).is_some_and(|s| s.eq_ignore_ascii_case(b"wss://"))
     {
         return "websocket";
-    }
-    if let Some(ct) = content_type {
-        let lower = ct.trim().to_ascii_lowercase();
-        if lower.starts_with("application/csp-report")
-            || lower.starts_with("application/reports+json")
-        {
-            return "csp_report";
-        }
-        if lower.starts_with("text/ping") {
-            return "ping";
-        }
     }
     if let Some(dest) = sec_fetch_dest {
         let lower = dest.trim().to_ascii_lowercase();
@@ -1190,6 +1205,14 @@ pub fn infer_resource_type_with_headers(
                 return "xmlhttprequest";
             }
             _ => {}
+        }
+    }
+    if let Some(ct) = content_type {
+        let lower = ct.trim().to_ascii_lowercase();
+        if lower.starts_with("application/csp-report")
+            || lower.starts_with("application/reports+json")
+        {
+            return "csp_report";
         }
     }
     let ext_type = infer_resource_type(url);
@@ -1650,11 +1673,20 @@ mod tests {
         assert_eq!(
             infer_resource_type_with_headers(
                 "https://example.com/ping",
+                Some("ping"),
                 None,
-                None,
-                Some("text/ping")
+                None
             ),
             "ping"
+        );
+        assert_eq!(
+            infer_resource_type_with_headers(
+                "https://example.com/beacon.js",
+                Some("empty"),
+                None,
+                Some("application/csp-report")
+            ),
+            "xmlhttprequest"
         );
         assert_eq!(
             infer_resource_type_with_headers(
@@ -1997,7 +2029,6 @@ mod tests {
             "http://127.0.0.1:8080/parent",
             Some("image"),
             Some("cross-site"),
-            Some("image/png"),
             Some("http://localhost:8080/child"),
         );
         assert!(!ctx.is_document);
@@ -2010,24 +2041,34 @@ mod tests {
             "https://shield-off.example/",
             Some("script"),
             Some("cross-site"),
-            Some("*/*"),
             None,
         );
         assert!(!no_ref.is_document);
         assert_eq!(no_ref.effective_source, "https://shield-off.example/");
         assert!(!no_ref.allow_shield_bypass);
 
-        // Plain HTTP top-level nav missing Sec-Fetch-Dest classifies as document.
-        let http_doc = resolve_request_context(
+        // Plain HTTP request missing Sec-Fetch-Dest with non-empty page_uri stays fail-closed
+        // as a subresource even if Accept looks like HTML (prevents fetch() bypass).
+        let http_no_dest = resolve_request_context(
             "http://[::ffff:127.0.0.1]:8080/",
             "http://other.example/",
             None,
             None,
-            Some("text/html,application/xhtml+xml"),
             None,
         );
-        assert!(http_doc.is_document);
-        assert!(!http_doc.allow_shield_bypass);
+        assert!(!http_no_dest.is_document);
+        assert!(!http_no_dest.allow_shield_bypass);
+
+        // Initial load (empty page_uri) classifies as document.
+        let initial_doc = resolve_request_context(
+            "http://[::ffff:127.0.0.1]:8080/",
+            "",
+            None,
+            None,
+            None,
+        );
+        assert!(initial_doc.is_document);
+        assert!(!initial_doc.allow_shield_bypass);
 
         // Plain HTTP iframe missing Sec-Fetch-Dest but carrying Referer stays subresource.
         let http_sub = resolve_request_context(
@@ -2035,23 +2076,10 @@ mod tests {
             "http://parent.example/",
             None,
             None,
-            Some("text/html"),
             Some("http://parent.example/"),
         );
         assert!(!http_sub.is_document);
         assert_eq!(http_sub.effective_source, "http://parent.example/");
-
-        // Plain HTTP fetch with bare Accept: text/html and no Referer stays subresource.
-        let http_fetch = resolve_request_context(
-            "http://tracker.example/beacon",
-            "http://parent.example/",
-            None,
-            None,
-            Some("text/html"),
-            None,
-        );
-        assert!(!http_fetch.is_document);
-        assert!(!http_fetch.allow_shield_bypass);
 
         // Same-origin request without Referer allows shield bypass.
         let same = resolve_request_context(
@@ -2059,7 +2087,6 @@ mod tests {
             "https://site.example/page",
             Some("script"),
             Some("same-origin"),
-            Some("*/*"),
             None,
         );
         assert!(!same.is_document);
@@ -2134,15 +2161,37 @@ mod tests {
             Some("https://strip.example/page?keep=1#h")
         );
 
-        let doc_not_blocked_by_adblock = engine.check_request_scoped(
-            "https://bad.example/page",
-            "https://bad.example/page",
-            "document",
-            "get",
-            true,
-            false,
+        assert!(
+            !engine
+                .check_request_scoped(
+                    "https://bad.example/page",
+                    "https://bad.example/page",
+                    "document",
+                    "get",
+                    true,
+                    false,
+                )
+                .block
         );
-        assert!(!doc_not_blocked_by_adblock.block);
+        assert_eq!(
+            engine
+                .check_request_scoped(
+                    "https://strip.example/form?keep=1&track=abc",
+                    "https://strip.example/form?keep=1&track=abc",
+                    "document",
+                    "post",
+                    true,
+                    false,
+                )
+                .rewritten_url,
+            None
+        );
+        assert!(!is_safe_cosmetic_style_rule(".a", "background: url(https://evil.example/x);"));
+        assert!(!is_safe_cosmetic_style_rule(".a", "background: u r l(https://evil.example/x);"));
+        assert!(!is_safe_cosmetic_style_rule(".a", "content: '\\75rl(x)';"));
+        assert!(!is_safe_cosmetic_style_rule(".a", "color: red; /* unclosed"));
+        assert!(!is_safe_cosmetic_style_rule(".a{}body", "display:none;"));
+        assert!(is_safe_cosmetic_style_rule(".promo", "visibility: hidden !important;"));
 
         let redir = engine.check_request_scoped(
             "https://stub.example/ad.js",
