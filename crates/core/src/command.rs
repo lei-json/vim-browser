@@ -7,6 +7,9 @@ use crate::mode::Mode;
 use crate::passwords::PasswordMode;
 use crate::permissions::PermissionKind;
 
+pub const MIN_ZOOM: f64 = 0.25;
+pub const MAX_ZOOM: f64 = 5.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ZoomArg {
     In,
@@ -165,12 +168,14 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                     other.parse::<f64>().ok()
                 };
                 match factor {
-                    Some(v) if v.is_finite() && (0.25..=5.0).contains(&v) => {
+                    Some(v) if v.is_finite() && (MIN_ZOOM..=MAX_ZOOM).contains(&v) => {
                         Ok(ParsedCommand::Zoom(ZoomArg::Set(v)))
                     }
                     _ => Err(CommandParseError::InvalidArg {
                         cmd: "zoom",
-                        detail: format!("expected in, out, reset, or 0.25..5.0 (got '{rest}')"),
+                        detail: format!(
+                            "expected in, out, reset, or {MIN_ZOOM:.2}..{MAX_ZOOM:.1} (got '{rest}')"
+                        ),
                     }),
                 }
             }

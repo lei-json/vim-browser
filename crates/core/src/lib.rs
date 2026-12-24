@@ -20,7 +20,7 @@ pub use action::{
     Action, ClearTarget, HintMode, HostEffect, PermAction, ShieldArg, SidebarKind,
     parse_action_name,
 };
-pub use command::{CommandParseError, ParsedCommand, ZoomArg, parse_command};
+pub use command::{CommandParseError, MAX_ZOOM, MIN_ZOOM, ParsedCommand, ZoomArg, parse_command};
 pub use config::{ContainerDirs, ContainerError, ContainerId, CookiePolicy, Options, XdgPaths};
 pub use defaults::load_firefox_defaults;
 pub use downloads::{sanitize_filename, unique_download_path};

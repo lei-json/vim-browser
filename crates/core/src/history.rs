@@ -4,6 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, Result, params};
 
+use crate::command::{MAX_ZOOM, MIN_ZOOM};
 use crate::config::ContainerId;
 use crate::fs_sec::set_unix_mode_nofollow;
 
@@ -133,6 +134,10 @@ impl HistoryStore {
                 host TEXT NOT NULL,
                 kind TEXT NOT NULL,
                 PRIMARY KEY (host, kind)
+            );
+            CREATE TABLE IF NOT EXISTS site_zoom (
+                host TEXT PRIMARY KEY,
+                zoom REAL NOT NULL
             );",
         )?;
         self.ensure_session_tabs_schema()
@@ -339,6 +344,44 @@ impl HistoryStore {
         rows.collect()
     }
 
+    pub fn site_zoom(&self, host: &str) -> Result<Option<f64>> {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            return Ok(None);
+        }
+        let zoom: Option<f64> = match self.conn.query_row(
+            "SELECT zoom FROM site_zoom WHERE host = ?1 LIMIT 1",
+            params![normalized],
+            |row| row.get(0),
+        ) {
+            Ok(val) => Some(val),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(err) => return Err(err),
+        };
+        Ok(zoom.filter(|v| v.is_finite() && (MIN_ZOOM..=MAX_ZOOM).contains(v)))
+    }
+
+    pub fn set_site_zoom(&self, host: &str, zoom: f64) -> Result<()> {
+        let normalized = host.trim().to_ascii_lowercase();
+        if normalized.is_empty() || !zoom.is_finite() {
+            return Ok(());
+        }
+        let clamped = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if (clamped - 1.0).abs() < 1e-6 {
+            self.conn.execute(
+                "DELETE FROM site_zoom WHERE host = ?1",
+                params![normalized],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO site_zoom (host, zoom) VALUES (?1, ?2)
+                 ON CONFLICT(host) DO UPDATE SET zoom = excluded.zoom",
+                params![normalized, clamped],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn save_window_session(&self, window_id: i64, tabs: &[SessionTab]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM session_tabs WHERE window_id = ?1", params![window_id])?;
@@ -420,6 +463,7 @@ impl HistoryStore {
     pub fn clear_site_data_records(&self) -> Result<()> {
         self.conn.execute("DELETE FROM site_permissions", [])?;
         self.conn.execute("DELETE FROM shield_disabled_hosts", [])?;
+        self.conn.execute("DELETE FROM site_zoom", [])?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
@@ -659,6 +703,69 @@ mod tests {
             store.list_permissions_for_host("example.com").unwrap(),
             vec!["clipboard".to_string()]
         );
+    }
+
+    #[test]
+    fn persists_clamps_resets_and_clears_site_zoom() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        assert_eq!(store.site_zoom("Example.COM").unwrap(), None);
+        assert_eq!(store.site_zoom("   ").unwrap(), None);
+
+        store.set_site_zoom("  Example.COM ", 1.25).unwrap();
+        assert_eq!(store.site_zoom("example.com").unwrap(), Some(1.25));
+
+        store.set_site_zoom("EXAMPLE.com", 1.5).unwrap();
+        assert_eq!(store.site_zoom("example.com").unwrap(), Some(1.5));
+
+        // Out-of-range values clamp into MIN_ZOOM..=MAX_ZOOM.
+        store.set_site_zoom("small.example", 0.05).unwrap();
+        assert_eq!(store.site_zoom("small.example").unwrap(), Some(MIN_ZOOM));
+        store.set_site_zoom("large.example", 99.0).unwrap();
+        assert_eq!(store.site_zoom("large.example").unwrap(), Some(MAX_ZOOM));
+
+        // Empty host and non-finite inputs are ignored.
+        store.set_site_zoom("   ", 2.0).unwrap();
+        store.set_site_zoom("nan.example", f64::NAN).unwrap();
+        store.set_site_zoom("inf.example", f64::INFINITY).unwrap();
+        store.set_site_zoom("ninf.example", f64::NEG_INFINITY).unwrap();
+        assert_eq!(store.site_zoom("nan.example").unwrap(), None);
+        assert_eq!(store.site_zoom("inf.example").unwrap(), None);
+        assert_eq!(store.site_zoom("ninf.example").unwrap(), None);
+
+        // Non-finite and out-of-range DB rows are ignored gracefully as None.
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO site_zoom (host, zoom) VALUES ('corrupt.example', 9e999);
+                 INSERT INTO site_zoom (host, zoom) VALUES ('zero.example', 0.0);
+                 INSERT INTO site_zoom (host, zoom) VALUES ('huge.example', 100.0);",
+            )
+            .unwrap();
+        assert_eq!(store.site_zoom("corrupt.example").unwrap(), None);
+        assert_eq!(store.site_zoom("zero.example").unwrap(), None);
+        assert_eq!(store.site_zoom("huge.example").unwrap(), None);
+
+        // Resetting to 1.0 (or within 1e-6) deletes the row.
+        store.set_site_zoom("example.com", 1.0 + 1e-7).unwrap();
+        assert_eq!(store.site_zoom("example.com").unwrap(), None);
+        let remaining: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM site_zoom WHERE host = 'example.com'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(remaining, 0);
+
+        store.clear_site_data_records().unwrap();
+        assert_eq!(store.site_zoom("small.example").unwrap(), None);
+        assert_eq!(store.site_zoom("large.example").unwrap(), None);
+        let total: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM site_zoom", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(total, 0);
     }
 
     #[test]

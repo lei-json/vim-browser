@@ -8,10 +8,10 @@ use std::time::{Duration, Instant};
 
 use browser_core::{
     BrowserRuntime, ClearTarget, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
-    HostEffect, Key, KeyHandleResult, Mode, PasswordMode, PermAction, PermissionKind, PickerItem,
-    PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind, generate_password, host_from_url,
-    origin_from_url, parse_origin, resolve_input, sanitize_navigation_url, set_unix_mode_nofollow,
-    suggest_save_filename, unique_download_path,
+    HostEffect, Key, KeyHandleResult, MAX_ZOOM, MIN_ZOOM, Mode, PasswordMode, PermAction,
+    PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind,
+    generate_password, host_from_url, origin_from_url, parse_origin, resolve_input,
+    sanitize_navigation_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
@@ -43,8 +43,7 @@ use crate::theme;
 use crate::which_key::WhichKey;
 
 const ZOOM_STEP: f64 = 0.1;
-const MIN_ZOOM: f64 = 0.25;
-const MAX_ZOOM: f64 = 5.0;
+const ZOOM_EPSILON: f64 = 1e-6;
 const PICKER_HISTORY_LIMIT: usize = 500;
 const MAX_FIND_MATCHES: u32 = 1000;
 const ISOLATED_JS_WORLD: &str = "browser_isolated";
@@ -197,6 +196,7 @@ struct BrowserState {
     restoring_session: bool,
     last_blocked_permission: Option<(String, PermissionKind)>,
     private_permissions: HashSet<(String, String)>,
+    private_zoom: HashMap<String, f64>,
     redirect_rewrites: HashMap<u64, VecDeque<(String, Instant)>>,
     popup_tabs: HashSet<u64>,
     popup_counts: HashMap<u64, u32>,
@@ -416,6 +416,7 @@ pub fn open_window(
         restoring_session: false,
         last_blocked_permission: None,
         private_permissions: HashSet::new(),
+        private_zoom: HashMap::new(),
         redirect_rewrites: HashMap::new(),
         popup_tabs: HashSet::new(),
         popup_counts: HashMap::new(),
@@ -1243,6 +1244,107 @@ fn js_enabled_for_url(
     })
 }
 
+fn zoom_for_url(
+    history: &HistoryStore,
+    private_zoom: &HashMap<String, f64>,
+    is_private: bool,
+    url: &str,
+) -> f64 {
+    let Some(host) = host_from_url(url) else {
+        return 1.0;
+    };
+    let saved = if is_private {
+        private_zoom.get(&host).copied()
+    } else {
+        history.site_zoom(&host).ok().flatten()
+    };
+    saved
+        .filter(|v| v.is_finite())
+        .map(|v| v.clamp(MIN_ZOOM, MAX_ZOOM))
+        .unwrap_or(1.0)
+}
+
+fn set_private_zoom(private_zoom: &mut HashMap<String, f64>, host: &str, zoom: f64) {
+    if !zoom.is_finite() {
+        return;
+    }
+    let clamped = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+    if (clamped - 1.0).abs() < ZOOM_EPSILON {
+        private_zoom.remove(host);
+    } else {
+        private_zoom.insert(host.to_string(), clamped);
+    }
+}
+
+fn apply_zoom_for_tab(state: &Rc<RefCell<BrowserState>>, tab_id: u64, url: &str) {
+    let (wv, zoom) = {
+        let Ok(st) = state.try_borrow() else {
+            return;
+        };
+        let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let is_private = tab.private || st.window_private;
+        let zoom = zoom_for_url(&st.history, &st.private_zoom, is_private, url);
+        (tab.web_view.clone(), zoom)
+    };
+    if (wv.zoom_level() - zoom).abs() > ZOOM_EPSILON {
+        wv.set_zoom_level(zoom);
+    }
+}
+
+fn save_and_apply_zoom(state: &Rc<RefCell<BrowserState>>, next: f64) {
+    if !next.is_finite() {
+        return;
+    }
+    let clamped = next.clamp(MIN_ZOOM, MAX_ZOOM);
+    let targets = {
+        let Ok(mut st) = state.try_borrow_mut() else {
+            return;
+        };
+        let Some(active) = st.tabs.get(st.active_index) else {
+            return;
+        };
+        let tab_private = active.private || st.window_private;
+        let active_wv = active.web_view.clone();
+        let url = active_wv
+            .uri()
+            .map(|u| u.to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_else(|| active.url.clone());
+        let host = host_from_url(&url);
+        let mut targets = vec![active_wv];
+        if let Some(host_str) = host.as_deref() {
+            if tab_private {
+                set_private_zoom(&mut st.private_zoom, host_str, clamped);
+            } else {
+                let _ = st.history.set_site_zoom(host_str, clamped);
+            }
+            for (idx, tab) in st.tabs.iter().enumerate() {
+                if idx == st.active_index || (tab.private || st.window_private) != tab_private {
+                    continue;
+                }
+                let tab_url = tab
+                    .web_view
+                    .uri()
+                    .map(|u| u.to_string())
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or_else(|| tab.url.clone());
+                if host_from_url(&tab_url).as_deref() == Some(host_str) {
+                    targets.push(tab.web_view.clone());
+                }
+            }
+        }
+        set_status(&st, &format!("Zoom {}%", (clamped * 100.0).round() as i64));
+        targets
+    };
+    for wv in targets {
+        if (wv.zoom_level() - clamped).abs() > ZOOM_EPSILON {
+            wv.set_zoom_level(clamped);
+        }
+    }
+}
+
 fn clear_browsing_data_on_exit(
     app: &Application,
     history: &HistoryStore,
@@ -1419,6 +1521,22 @@ fn disable_live_js_permissions(state: &Rc<RefCell<BrowserState>>, private_only: 
     }
 }
 
+fn reset_live_zoom(state: &Rc<RefCell<BrowserState>>, private_only: bool) {
+    let webviews: Vec<WebView> = {
+        let st = state.borrow();
+        st.tabs
+            .iter()
+            .filter(|tab| (tab.private || st.window_private) == private_only)
+            .map(|tab| tab.web_view.clone())
+            .collect()
+    };
+    for wv in webviews {
+        if (wv.zoom_level() - 1.0).abs() > ZOOM_EPSILON {
+            wv.set_zoom_level(1.0);
+        }
+    }
+}
+
 fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
     let (app, window_private, ephemeral_session) = {
         let st = state.borrow();
@@ -1449,16 +1567,18 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                         {
                             let mut st = state.borrow_mut();
                             st.private_permissions.clear();
+                            st.private_zoom.clear();
                             st.last_blocked_permission = None;
                         }
                         disable_live_js_permissions(state, true);
+                        reset_live_zoom(state, true);
                         (webkit6::WebsiteDataTypes::ALL, "private browsing data")
                     }
                     ClearTarget::History | ClearTarget::Session => unreachable!(),
                 };
                 let Some(ephemeral) = ephemeral_session else {
                     let msg = if target == ClearTarget::All {
-                        "Cleared private permissions (no active private session)"
+                        "Cleared private permissions and zoom (no active private session)"
                     } else {
                         "No active private session to clear"
                     };
@@ -1553,6 +1673,7 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                 clear_all_persistent_sync(&history, &paths, &session_coord);
             sync_all_shields(state);
             disable_live_js_permissions(state, false);
+            reset_live_zoom(state, false);
             refresh_sidebar_if_open(state);
             let mut notes = Vec::new();
             let has_failure = !db_errors.is_empty() || failed_dirs > 0;
@@ -1701,6 +1822,10 @@ fn add_tab_with_options(
             &target_url,
         );
         configure_webview_settings(&web_view, &opts, js_enabled, false);
+        let initial_zoom = zoom_for_url(&st.history, &st.private_zoom, tab_private, &target_url);
+        if (web_view.zoom_level() - initial_zoom).abs() > ZOOM_EPSILON {
+            web_view.set_zoom_level(initial_zoom);
+        }
         let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
         let filters = Rc::clone(&st.filters);
         let filter_gen = filters.generation();
@@ -1773,13 +1898,13 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     return;
                 };
                 let opts = st.runtime.options();
+                let is_private = st.window_private
+                    || st
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id)
+                        .is_some_and(|t| t.private);
                 if let Some(settings) = WebViewExt::settings(wv) {
-                    let is_private = st.window_private
-                        || st
-                            .tabs
-                            .iter()
-                            .find(|t| t.id == tab_id)
-                            .is_some_and(|t| t.private);
                     let js_allowed = js_enabled_for_url(
                         &opts,
                         &st.history,
@@ -1879,6 +2004,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 if let Some((filters, ucm, enabled)) = shield_target {
                     filters.apply_to_ucm(&ucm, enabled);
                 }
+                return;
+            }
+            if event == LoadEvent::Committed {
+                let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
+                apply_zoom_for_tab(&state, tab_id, &uri);
                 return;
             }
             if event != LoadEvent::Finished {
@@ -2001,15 +2131,29 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     private,
                     &initial_uri,
                 );
-                (new_tab_id, opts, filters, shield_enabled, js_enabled, stack)
+                let initial_zoom =
+                    zoom_for_url(&st.history, &st.private_zoom, private, &initial_uri);
+                (
+                    new_tab_id,
+                    opts,
+                    filters,
+                    shield_enabled,
+                    js_enabled,
+                    initial_zoom,
+                    stack,
+                )
             };
 
             if is_gesture {
                 cancel_hints_if_active(&state);
                 clear_link_find_if_active(&state);
             }
-            let (new_tab_id, opts, filters, shield_enabled, js_enabled, stack) = registered;
+            let (new_tab_id, opts, filters, shield_enabled, js_enabled, initial_zoom, stack) =
+                registered;
             configure_webview_settings(&new_wv, &opts, js_enabled, false);
+            if (new_wv.zoom_level() - initial_zoom).abs() > ZOOM_EPSILON {
+                new_wv.set_zoom_level(initial_zoom);
+            }
             filters.apply_to_ucm(&ucm, shield_enabled);
             wire_tab_signals(&state, new_tab_id, &new_wv);
             let stack_name = format!("tab-{new_tab_id}");
@@ -2798,16 +2942,8 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::ZoomIn => adjust_zoom(state, ZOOM_STEP),
             HostEffect::ZoomOut => adjust_zoom(state, -ZOOM_STEP),
-            HostEffect::ZoomReset => {
-                if let Some(wv) = active_webview(state) {
-                    wv.set_zoom_level(1.0);
-                }
-            }
-            HostEffect::ZoomSet(level) => {
-                if let Some(wv) = active_webview(state) {
-                    wv.set_zoom_level(level.clamp(MIN_ZOOM, MAX_ZOOM));
-                }
-            }
+            HostEffect::ZoomReset => save_and_apply_zoom(state, 1.0),
+            HostEffect::ZoomSet(level) => save_and_apply_zoom(state, level),
             HostEffect::ScrollLine(delta) => {
                 run_js(
                     state,
@@ -2982,6 +3118,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
         if removed.private && !st.window_private && !st.tabs.iter().any(|t| t.private) {
             st.ephemeral_session = None;
             st.private_permissions.clear();
+            st.private_zoom.clear();
             st.last_blocked_permission = None;
         }
         let stack = st.stack.clone();
@@ -4245,9 +4382,9 @@ fn focus_active_webview(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn adjust_zoom(state: &Rc<RefCell<BrowserState>>, delta: f64) {
-    if let Some(wv) = active_webview(state) {
-        let next = (wv.zoom_level() + delta).clamp(MIN_ZOOM, MAX_ZOOM);
-        wv.set_zoom_level(next);
+    let next = active_webview(state).map(|wv| (wv.zoom_level() + delta).clamp(MIN_ZOOM, MAX_ZOOM));
+    if let Some(next) = next {
+        save_and_apply_zoom(state, next);
     }
 }
 
@@ -5421,6 +5558,68 @@ mod tests {
             false,
             "https://private.example/page"
         ));
+    }
+
+    #[test]
+    fn isolates_private_and_normal_site_zoom() {
+        let history = HistoryStore::open_in_memory().unwrap();
+        history.set_site_zoom("regular.example", 1.3).unwrap();
+        let mut private_zoom = HashMap::new();
+        set_private_zoom(&mut private_zoom, "private.example", 1.7);
+
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, false, "https://regular.example/page"),
+            1.3
+        );
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "https://regular.example/page"),
+            1.0
+        );
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "https://private.example/page"),
+            1.7
+        );
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, false, "https://private.example/page"),
+            1.0
+        );
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, false, "https://unknown.example/"),
+            1.0
+        );
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, false, "about:blank"),
+            1.0
+        );
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "file:///tmp/index.html"),
+            1.0
+        );
+
+        // Private helper clamps, ignores non-finite values, and removes default entries.
+        set_private_zoom(&mut private_zoom, "clamped.example", 99.0);
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "https://clamped.example/"),
+            MAX_ZOOM
+        );
+        set_private_zoom(&mut private_zoom, "clamped.example", f64::NAN);
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "https://clamped.example/"),
+            MAX_ZOOM
+        );
+        set_private_zoom(&mut private_zoom, "private.example", 1.0 + 1e-7);
+        assert!(!private_zoom.contains_key("private.example"));
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "https://private.example/"),
+            1.0
+        );
+
+        // Non-finite values injected directly into the map are ignored gracefully.
+        private_zoom.insert("bad.example".to_string(), f64::INFINITY);
+        assert_eq!(
+            zoom_for_url(&history, &private_zoom, true, "https://bad.example/"),
+            1.0
+        );
     }
 
     #[test]
