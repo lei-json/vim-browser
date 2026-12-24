@@ -95,12 +95,51 @@ def extract_password_js(fn_name: str, replacements: dict[str, str]) -> str:
     match = re.search(pattern, src, re.DOTALL)
     if not match:
         raise AssertionError(f"could not extract JS template from {fn_name}")
-    js = match.group(1)
     repls = {"PASSWORD_FORM_HELPERS_JS": helpers_match.group(1), **replacements}
-    for k, v in repls.items():
-        js = js.replace("{" + k + "}", v)
-    js = js.replace("{{", "{").replace("}}", "}")
-    return js
+
+    def replace_token(m: re.Match[str]) -> str:
+        tok = m.group(0)
+        if tok == "{{":
+            return "{"
+        if tok == "}}":
+            return "}"
+        key = m.group(1)
+        return repls[key] if key in repls else tok
+
+    return re.sub(r"\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)\}", replace_token, match.group(1))
+
+
+def check_webkit_privacy_features() -> None:
+    src = (ROOT / "crates" / "app" / "src" / "window.rs").read_text(encoding="utf-8")
+    enabled_m = re.search(r"const ENABLED_WEBKIT_FEATURES: &\[&str\] = &\[(.*?)\];", src, re.S)
+    disabled_m = re.search(r"const DISABLED_WEBKIT_FEATURES: &\[&str\] = &\[(.*?)\];", src, re.S)
+    if not enabled_m or not disabled_m:
+        raise AssertionError("could not extract WebKit feature constants from window.rs")
+    enabled = re.findall(r'"([^"]+)"', enabled_m.group(1))
+    disabled = re.findall(r'"([^"]+)"', disabled_m.group(1))
+    assert enabled and disabled, (enabled, disabled)
+    code = f"""
+import gi, json
+gi.require_version("WebKit", "6.0")
+from gi.repository import WebKit
+settings = WebKit.Settings()
+fl = WebKit.Settings.get_all_features()
+by_id = {{fl.get(i).get_identifier(): fl.get(i) for i in range(fl.get_length())}}
+enabled = {enabled!r}
+disabled = {disabled!r}
+missing = [k for k in enabled + disabled if k not in by_id]
+assert not missing, f"missing WebKit feature IDs: {{missing}}"
+for k in enabled:
+    settings.set_feature_enabled(by_id[k], True)
+    assert settings.get_feature_enabled(by_id[k]) is True, k
+for k in disabled:
+    settings.set_feature_enabled(by_id[k], False)
+    assert settings.get_feature_enabled(by_id[k]) is False, k
+print("FEATURES_OK")
+"""
+    proc = subprocess.run(["python3", "-c", code], capture_output=True, text=True, timeout=15)
+    if proc.returncode != 0 or "FEATURES_OK" not in proc.stdout:
+        raise AssertionError(f"feature check failed\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
 
 
 def extract_reader_js() -> str:
@@ -184,10 +223,16 @@ class TestServer:
                     srcdoc = (
                         "<script>"
                         "var out=[];"
-                        "try{new Notification('hi');out.push('nc:ok');}catch(_){out.push('nc:err');}"
+                        "Notification.requestPermission().then(function(r){out.push('n:'+r);"
+                        "navigator.geolocation.getCurrentPosition(function(){out.push('g:ok')},function(){out.push('g:err')});"
+                        "navigator.mediaDevices.getUserMedia({video:true}).then(function(){out.push('m:ok')},function(){out.push('m:err')});"
+                        "navigator.clipboard.readText().then(function(){out.push('c:ok')},function(){out.push('c:err')});"
                         "navigator.clipboard.writeText('x').then(function(){out.push('cw:ok')},function(){out.push('cw:err')});"
+                        "try{new Notification('hi');out.push('nc:ok');}catch(_){out.push('nc:err');}"
                         "out.push('gp:'+(navigator.getGamepads().length));"
-                        "setTimeout(function(){parent.postMessage(out.sort().join(','),'*');},80);"
+                        "if(navigator.requestMIDIAccess){navigator.requestMIDIAccess().then(function(){out.push('mi:ok')},function(){out.push('mi:err')});}else{out.push('mi:err');}"
+                        "setTimeout(function(){parent.postMessage(out.sort().join(','),'*');},120);"
+                        "});"
                         "</script>"
                     ).replace('"', "&quot;")
                     body = (
@@ -199,9 +244,10 @@ class TestServer:
                     body = f'<html><body><img src="http://127.0.0.2:{p}/p.png?keep=1&amp;track=secret"></body></html>'
                 elif path == "/redirect-page":
                     body = (
-                        f'<html><body><script>window.__redir_ran="no";</script>'
-                        f'<script src="http://127.0.0.2:{p}/redir.js"></script>'
-                        f'<script>document.title="ran:"+window.__redir_ran;</script></body></html>'
+                        f'<html><body><script>window.__redir_ran="no";window.__redir_ev="none";</script>'
+                        f'<script src="http://127.0.0.2:{p}/redir.js" '
+                        f'onload="window.__redir_ev=\'load\'" onerror="window.__redir_ev=\'error\'"></script>'
+                        f'<script>setTimeout(function(){{document.title=window.__redir_ev+":"+window.__redir_ran;}},100);</script></body></html>'
                     )
                 elif path == "/redir.js":
                     body = 'window.__redir_ran="server";'
@@ -209,8 +255,26 @@ class TestServer:
                     body = (
                         '<html><body>'
                         '<div class="generic-banner">ad</div>'
+                        '<div id="toString">proto</div>'
+                        '<form class="clobbered-ad"><input name="id"><input name="classList"></form>'
                         '<div class="styled-ad">promo</div>'
+                        '<div class="style-leak">leak</div>'
                         '<div class="ok-box">keep</div>'
+                        '</body></html>'
+                    )
+                elif path == "/cosmetic-spa":
+                    body = (
+                        '<html><body>'
+                        '<div class="generic-banner">ad</div>'
+                        '<script>'
+                        'window.addEventListener("load",function(){'
+                        'setTimeout(function(){'
+                        'var before=getComputedStyle(document.querySelector(".generic-banner")).display;'
+                        'document.title="before:"+before;'
+                        'history.pushState(null,"","/generichide-route");'
+                        '},150);'
+                        '});'
+                        '</script>'
                         '</body></html>'
                     )
                 elif path == "/ping-page":
@@ -451,18 +515,23 @@ def main() -> int:
         passed += 1
         print("PASS iframe shield-off isolation")
 
+        # 0. WebKitGTK privacy feature IDs exist and take effect.
+        check_webkit_privacy_features()
+        passed += 1
+        print("PASS WebKit privacy feature IDs")
+
         # 4. Cross-origin and opaque srcdoc iframe permission guard.
         out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}/parent-perm"], {"ads.txt": "||ads.example^$third-party\n"}, wait_ms=900)
         assert out["title"] == "c:err,cw:err,g:err,gp:0,m:err,mi:err,n:denied,nc:err", out
         passed += 1
         print("PASS cross-origin iframe permission guard")
 
-        out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}/parent-opaque-perm"], {"ads.txt": "||ads.example^$third-party\n"}, wait_ms=700)
-        assert out["title"] == "cw:err,gp:0,nc:err", out
+        out, _, _ = run_case(so_path, srv, [f"http://127.0.0.1:{p}/parent-opaque-perm"], {"ads.txt": "||ads.example^$third-party\n"}, wait_ms=900)
+        assert out["title"] == "c:err,cw:err,g:err,gp:0,m:err,mi:err,n:denied,nc:err", out
         passed += 1
         print("PASS opaque srcdoc iframe permission guard")
 
-        # 4b. Wave 5b: $removeparam (image + document), $redirect (when pinned resources.json exists), generic cosmetics & :style().
+        # 4b. Wave 5b/6b: $removeparam (image + document), $redirect data: load, generic cosmetics, :style() sanitization, and SPA generichide clearing.
         out, _, hits = run_case(
             so_path,
             srv,
@@ -494,34 +563,66 @@ def main() -> int:
                 srv,
                 [f"http://127.0.0.1:{p}/redirect-page"],
                 {"ads.txt": "||127.0.0.2^$script,redirect=brave-fix.js\n"},
+                wait_ms=900,
             )
             assert out["crashed"] is False, out
-            assert out["title"] == "ran:no", (out, hits)
+            assert out["title"] == "load:no", (out, hits)
             assert not any(h[2] == "/redir.js" for h in hits), hits
             passed += 1
-            print("PASS $redirect=brave-fix.js")
+            print("PASS $redirect=brave-fix.js (data: load)")
         else:
             print("SKIP $redirect (no ~/.config/vim-browser/filters/resources.json)")
 
         cosmetic_js = (
             '(function(){'
-            'var g=getComputedStyle(document.querySelector(".generic-banner")).display;'
+            'var g1=getComputedStyle(document.querySelector(".generic-banner")).display;'
+            'var proto=getComputedStyle(document.getElementById("toString")).display;'
+            'var clob=getComputedStyle(document.querySelector(".clobbered-ad")).display;'
             'var s=getComputedStyle(document.querySelector(".styled-ad")).visibility;'
             'var k=getComputedStyle(document.querySelector(".ok-box")).display;'
-            'return g+"|"+s+"|"+k;'
+            'history.pushState(null,"","/generichide-route");'
+            'return g1+"|"+proto+"|"+clob+"|"+s+"|"+k;'
             '})()'
         )
-        out, _, _ = run_case(
+        out, _, hits = run_case(
             so_path,
             srv,
             [f"http://127.0.0.1:{p}/cosmetic-page"],
-            {"ads.txt": "##.generic-banner\n127.0.0.1##.styled-ad:style(visibility: hidden !important;)\n"},
+            {
+                "ads.txt": (
+                    "##.generic-banner\n"
+                    "###toString\n"
+                    "##.clobbered-ad\n"
+                    "127.0.0.1##.styled-ad:style(visibility: hidden !important;)\n"
+                    f"127.0.0.1##.style-leak:style(background-image: url(http://127.0.0.2:{p}/css-leak.png);)\n"
+                    "@@||127.0.0.1*/generichide-route$generichide\n"
+                )
+            },
             eval_js=cosmetic_js,
             wait_ms=900,
         )
-        assert out["crashed"] is False and out["eval"] == "none|hidden|block", out
+        assert out["crashed"] is False and out["eval"] == "none|none|none|hidden|block", out
+        assert not any(h[2] == "/css-leak.png" for h in hits), hits
         passed += 1
-        print("PASS generic cosmetics and :style()")
+        print("PASS generic cosmetics, proto/clobber guards, and :style() sanitization")
+
+        out, _, _ = run_case(
+            so_path,
+            srv,
+            [f"http://127.0.0.1:{p}/cosmetic-spa"],
+            {
+                "ads.txt": (
+                    "##.generic-banner\n"
+                    "127.0.0.1##.styled-ad:style(visibility: hidden !important;)\n"
+                    "@@||127.0.0.1*/generichide-route$generichide\n"
+                )
+            },
+            eval_js='(function(){var s=document.getElementById("__browser_adblock_generic_css");var d=getComputedStyle(document.querySelector(".generic-banner")).display;return (s?"present":"absent")+"|"+d;})()',
+            wait_ms=900,
+        )
+        assert out["title"] == "before:none" and out["eval"] == "absent|block", out
+        passed += 1
+        print("PASS SPA generichide clears stale generic CSS")
 
         # 5. Threat engine: IPv4-mapped IPv6, ublock-badware $doc, and iframe $document.
         for label, urls, rules in [
