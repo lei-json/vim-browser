@@ -49,6 +49,7 @@ pub struct Lookup {
 pub enum Reply {
     Accounts(Vec<String>),
     Login(PasswordEntry),
+    Otp(String),
 }
 
 fn pass_accounts(host: &str) -> Result<Vec<String>, String> {
@@ -109,6 +110,7 @@ pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> 
         return Err("Invalid host for password lookup".to_string());
     }
 
+    let otp = matches!(request.mode, PasswordMode::Otp | PasswordMode::OtpCopy);
     if request.provider == PasswordProvider::Pass {
         let names = pass_accounts(host)?;
         let user = match account {
@@ -118,6 +120,9 @@ pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> 
             None => names.first().map(String::as_str),
         };
         let path = user.map_or_else(|| host.to_owned(), |u| format!("{host}/{u}"));
+        if otp {
+            return fetch_otp(request.provider, &path);
+        }
         let mut login = fetch_and_parse(
             Command::new("pass").args(["show", "--", &path]),
             "pass",
@@ -130,7 +135,44 @@ pub fn lookup(request: &Lookup, account: Option<&str>) -> Result<Reply, String> 
         }
         return Ok(Reply::Login(login));
     }
+    if otp {
+        return fetch_otp(request.provider, host);
+    }
     fetch_credentials(request, host).map(Reply::Login)
+}
+
+fn fetch_otp(provider: PasswordProvider, key: &str) -> Result<Reply, String> {
+    let (bin, args): (_, &[&str]) = match provider {
+        PasswordProvider::Pass => ("pass", &["otp", "--", key]),
+        PasswordProvider::Rbw => ("rbw", &["code", "--", key]),
+        PasswordProvider::Bw => ("bw", &["get", "totp", "--", key]),
+        _ => return Err("One-time codes require rbw, bw or pass-otp".into()),
+    };
+    let output = run_command_bounded(Command::new(bin).args(args), bin).map_err(|e| e.message)?;
+    let code = output.trim();
+    if !(6..=8).contains(&code.len()) || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid one-time code".into());
+    }
+    Ok(Reply::Otp(code.to_owned()))
+}
+
+pub fn otp_js(code: &str, origin: &str) -> String {
+    let code = js_string_literal(code);
+    let origin = js_string_literal(origin);
+    format!(
+        r#"(function() {{
+{PASSWORD_FORM_HELPERS_JS}
+  if (!matchesExpectedOrigin({origin})) return false;
+  var fields = docQueryAll.call(document, 'input[autocomplete~="one-time-code" i]');
+  for (var field of fields) {{
+    if (!["text", "tel", "number", "password"].includes(field.type) || !isVisible(field)) continue;
+    if (hasCrossOriginFormAction(field) || (field.maxLength >= 0 && field.maxLength < {code}.length)) return false;
+    setNativeValue(field, {code});
+    return true;
+  }}
+  return false;
+}})();"#
+    )
 }
 
 fn fetch_credentials(request: &Lookup, host: &str) -> Result<PasswordEntry, String> {
@@ -289,9 +331,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
     let user_lit = js_string_literal(&entry.username);
     let pass_lit = match mode {
         PasswordMode::Fill => js_string_literal(&entry.password),
-        PasswordMode::User | PasswordMode::Copy | PasswordMode::Generate(_) | PasswordMode::List => {
-            "\"\"".to_string()
-        }
+        _ => "\"\"".to_string(),
     };
     let fill_password = if matches!(mode, PasswordMode::Fill) {
         "true"

@@ -20,10 +20,13 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class Page(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/otp-ok":
+            self.server.otp.set()
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
-        self.wfile.write(b'<title>Fixture</title><form><input name=user><input type=password></form>')
+        self.wfile.write(b'<title>Fixture</title><form><input name=user><input type=password><input autocomplete=one-time-code '
+                          b'oninput="if(this.value===&quot;012345&quot;)fetch(&quot;/otp-ok&quot;)"></form>')
 
     def log_message(self, *_):
         pass
@@ -52,6 +55,7 @@ def stop(process):
 
 def run(stack, home):
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
+    server.otp = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
     url = f"http://127.0.0.1:{server.server_port}"
@@ -69,7 +73,7 @@ def run(stack, home):
     for account in ("alice", "bob"):
         (store / host / f"{account}.gpg").touch()
     tool = home / "pass"
-    tool.write_text('#!/bin/sh\necho "$@" >> "$HOME/requests"\necho test-only\n')
+    tool.write_text('#!/bin/sh\necho "$@" >> "$HOME/requests"\nif [ "$1" = otp ]; then echo 012345; else echo test-only; fi\n')
     tool.chmod(0o700)
     env.update(PASSWORD_STORE_DIR=str(store), PATH=f"{home}:{env['PATH']}")
     with (config / "init.lua").open("a") as lua:
@@ -117,6 +121,10 @@ def run(stack, home):
     keys("bob\n")
     wait_for(lambda: requests.exists() and requests.read_text().splitlines() == [f"show -- {host}/bob"],
              ":pw only requested the selected login")
+    keys(":pw otp\n")
+    time.sleep(.4)
+    keys("alice\n")
+    wait_for(server.otp.is_set, ":pw otp filled a leading-zero code in the marked input")
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")

@@ -4111,7 +4111,7 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
     };
     let expected_origin = parsed_origin.as_key();
     let host = password_lookup_key(&parsed_origin);
-    if matches!(mode, PasswordMode::Fill | PasswordMode::User) && !is_secure_for_autofill(&url) {
+    if !matches!(mode, PasswordMode::Copy) && !is_secure_for_autofill(&url) {
         set_status(
             &state.borrow(),
             "Refusing password autofill on non-HTTPS page (use :pw copy if needed)",
@@ -4209,6 +4209,42 @@ fn start_lookup(
                 picker.open_accounts(request, accounts);
                 return;
             }
+            Ok(passwords::Reply::Otp(code)) => {
+                if request.mode == PasswordMode::OtpCopy {
+                    let st = state_ref.borrow();
+                    let copied = copy_secret_with_auto_clear(st.window.clipboard(), code);
+                    set_status(
+                        &st,
+                        if copied {
+                            "Copied one-time code (clears in 30s)"
+                        } else {
+                            "Clipboard copy failed"
+                        },
+                    );
+                } else if WebViewExt::settings(&wv).is_some_and(|s| s.enables_javascript()) {
+                    eval_isolated_js(
+                        &wv,
+                        &passwords::otp_js(&code, &request.origin),
+                        move |res| {
+                            let filled = res.is_ok_and(|value| value.to_boolean());
+                            set_status(
+                                &state_ref.borrow(),
+                                if filled {
+                                    "Filled one-time code"
+                                } else {
+                                    "No safe one-time code field found"
+                                },
+                            );
+                        },
+                    );
+                } else {
+                    set_status(
+                        &state_ref.borrow(),
+                        "One-time code fill requires JavaScript",
+                    );
+                }
+                return;
+            }
             Ok(passwords::Reply::Login(entry)) => entry,
         };
         let passwords::Lookup {
@@ -4278,7 +4314,10 @@ fn start_lookup(
                     }
                 });
             }
-            PasswordMode::Generate(_) | PasswordMode::List => {}
+            PasswordMode::Otp
+            | PasswordMode::OtpCopy
+            | PasswordMode::Generate(_)
+            | PasswordMode::List => {}
         }
     });
 }

@@ -62,6 +62,8 @@ pub enum PasswordMode {
     Fill,
     User,
     Copy,
+    Otp,
+    OtpCopy,
     Generate(Option<usize>),
     List,
 }
