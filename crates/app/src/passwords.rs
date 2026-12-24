@@ -120,15 +120,15 @@ pub fn capture_js(origin: &str) -> String {
 {PASSWORD_FORM_HELPERS_JS}
   if (!matchesExpectedOrigin({origin})) return null;
   var inputs = Array.from(docQueryAll.call(document, "input")).filter(isVisible);
-  var passwords = inputs.filter(el => el.type === "password" && el.value);
-  var pw = passwords.find(el => el.autocomplete === "new-password") || passwords[0];
+  var passwords = inputs.filter(el => el.type === "password" && !hasPurpose(el, "one-time-code") && el.value);
+  var pw = passwords.find(el => hasPurpose(el, "new-password")) || passwords[0];
   if (!pw || hasCrossOriginFormAction(pw) || !getOwnerForm(pw)) return null;
   var form = getOwnerForm(pw);
   if (passwords.some(el => getOwnerForm(el) !== form ||
-      (el.autocomplete !== "current-password" && el.value !== pw.value))) return null;
+      (!hasPurpose(el, "current-password") && el.value !== pw.value))) return null;
   var users = inputs.filter(el => getOwnerForm(el) === form && el.value &&
-    ["text", "email", "tel"].includes(el.type) && el.autocomplete !== "one-time-code");
-  var user = users.find(el => el.autocomplete === "username") || (users.length === 1 && users[0]);
+    ["text", "email", "tel"].includes(el.type) && !hasPurpose(el, "one-time-code"));
+  var user = users.find(el => hasPurpose(el, "username")) || (users.length === 1 && users[0]);
   if (!user || user.value.length > 255 || pw.value.length > 1024) return null;
   return JSON.stringify([user.value, pw.value]);
 }})();"#
@@ -386,6 +386,14 @@ const PASSWORD_FORM_HELPERS_JS: &str = r#"  function isVisible(el) {
   var getAttr = Element.prototype.getAttribute;
   var docQueryAll = Document.prototype.querySelectorAll;
 
+  function hasPurpose(el, token) {
+    return (getAttr.call(el, "autocomplete") || "").toLowerCase().split(/\s+/).includes(token);
+  }
+
+  function isLoginPassword(el) {
+    return el.type === "password" && !hasPurpose(el, "new-password") && !hasPurpose(el, "one-time-code");
+  }
+
   function getOwnerForm(node) {
     if (!node) return null;
     var tag = ((tagGetter && tagGetter.get) ? tagGetter.get.call(node) : "").toUpperCase();
@@ -474,7 +482,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
     }}
 
     function isUsernameCandidate(el) {{
-      if (!isVisible(el)) return false;
+      if (!isVisible(el) || hasPurpose(el, "one-time-code")) return false;
       var tag = ((tagGetter && tagGetter.get) ? tagGetter.get.call(el) : "").toLowerCase();
       if (tag !== "input") return false;
       var rawType = getAttr.call(el, "type");
@@ -517,7 +525,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
     var pwInputs = docQueryAll.call(document, 'input[type="password"]');
     var pwInput = null;
     for (var i = 0; i < pwInputs.length; i++) {{
-      if (isVisible(pwInputs[i])) {{
+      if (isLoginPassword(pwInputs[i]) && isVisible(pwInputs[i])) {{
         pwInput = pwInputs[i];
         break;
       }}
@@ -537,7 +545,7 @@ pub fn autofill_js(entry: &PasswordEntry, mode: PasswordMode, expected_origin: &
         }}
         if (!pwInput.isConnected || pwInput.ownerDocument !== document ||
             !matchesExpectedOrigin(expectedOrigin) || !isVisible(pwInput) ||
-            pwInput.type !== "password" || hasCrossOriginFormAction(pwInput) ||
+            !isLoginPassword(pwInput) || hasCrossOriginFormAction(pwInput) ||
             (frame && frame.contentDocument !== document)) return "origin_changed";
         setNativeValue(pwInput, pass);
         filled = true;
@@ -589,8 +597,8 @@ pub fn fill_generated_password_js(password: &str, expected_origin: &str) -> Stri
   }}
   var inputs = docQueryAll.call(document, 'input[type="password"]');
   var candidates = Array.from(inputs).filter(el => isVisible(el) &&
-    !el.autocomplete.split(/\s+/).includes("current-password"));
-  var primary = candidates.find(el => el.autocomplete.split(/\s+/).includes("new-password")) || candidates[0];
+    !hasPurpose(el, "current-password") && !hasPurpose(el, "one-time-code"));
+  var primary = candidates.find(el => hasPurpose(el, "new-password")) || candidates[0];
   if (!primary) return "no_form";
   var form = getOwnerForm(primary);
   var scope = [primary];
@@ -610,6 +618,7 @@ pub fn fill_generated_password_js(password: &str, expected_origin: &str) -> Stri
   var filledCount = 0;
   for (var el of scope) {{
     if (!el.isConnected || el.type !== "password" || !isVisible(el) ||
+        hasPurpose(el, "current-password") || hasPurpose(el, "one-time-code") ||
         getOwnerForm(el) !== form || hasCrossOriginFormAction(el)) break;
     setNativeValue(el, pw);
     filledCount++;

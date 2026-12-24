@@ -301,6 +301,11 @@ class TestServer:
                     body = f'<iframe src="http://127.0.0.2:{self.server.server_port}/pw-ok"></iframe>'
                 elif path == "/pw-frame-action":
                     body = '<iframe src="/pw-xorigin"></iframe>'
+                elif path == "/pw-purposes":
+                    body = ('<form><input autocomplete=username><input autocomplete=one-time-code>'
+                            '<input type=password autocomplete="section-id one-time-code">'
+                            '<input type=password autocomplete=new-password>'
+                            '<input type=password autocomplete=current-password></form>')
                 elif path == "/pw-change":
                     body = '<form><input type=password autocomplete=current-password value=old><input type=password autocomplete=new-password><input type=password autocomplete=new-password></form>'
                 elif path == "/pw-short":
@@ -686,6 +691,7 @@ def main() -> int:
             + 'var t=el?el.textContent:"";'
             + 'return r+"|shallow:"+(t.indexOf("Shallow article")!==-1)+"|deep:"+(t.indexOf("DEEP_SENTINEL_MUST_NOT_APPEAR")!==-1);})()'
         )
+        field_values = ' + "|" + Array.from(document.querySelectorAll("input"), e => e.value).join("|")'
         for label, path, js, expected in [
             ("autofill stealth", "/pw-stealth", fill_js, "no_form"),
             ("autofill cross-origin", "/pw-xorigin", fill_js, "cross_origin_form"),
@@ -693,9 +699,11 @@ def main() -> int:
             ("hidden frame", "/pw-frame-hidden", fill_js, "no_form"),
             ("foreign frame", "/pw-frame-foreign", fill_js, "no_form"),
             ("frame action", "/pw-frame-action", fill_js, "cross_origin_form"),
+            ("login field purposes", "/pw-purposes", fill_js.rstrip(";") + field_values, "filled|alice||||secret"),
+            ("generation field purposes", "/pw-purposes", gen_js.rstrip(";") + field_values, "filled||||G3n!Pass12345678|"),
             ("autofill valid", "/pw-ok", fill_js, "filled"),
             ("pw gen cross-origin", "/pw-xorigin", gen_js, "cross_origin_form"),
-            ("change password", "/pw-change", gen_js.rstrip(';') + ' + "|" + Array.from(document.querySelectorAll("input"), e => e.value).join("|")', "filled|old|G3n!Pass12345678|G3n!Pass12345678"),
+            ("change password", "/pw-change", gen_js.rstrip(";") + field_values, "filled|old|G3n!Pass12345678|G3n!Pass12345678"),
             ("length constraint", "/pw-short", gen_js, "length:8:10"),
             ("pattern constraint", "/pw-pattern", gen_js, "pattern"),
             ("pw gen valid", "/pw-ok", gen_js, "filled"),
