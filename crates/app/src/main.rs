@@ -51,11 +51,47 @@ fn seed_default_config(init_lua: &std::path::Path) -> std::io::Result<bool> {
     }
 }
 
+const NO_SANDBOX_ENV: &str = "WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS";
+const NO_SANDBOX_FLAG: &str = "--i-know-no-sandbox-is-dangerous";
+
+#[derive(Debug, PartialEq, Eq)]
+enum SandboxDecision {
+    Enabled,
+    AllowWithWarning,
+    Refuse,
+}
+
+fn check_sandbox_env(env_val: Option<&str>, has_override_flag: bool) -> SandboxDecision {
+    let Some(val) = env_val else {
+        return SandboxDecision::Enabled;
+    };
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+        return SandboxDecision::Enabled;
+    }
+    if has_override_flag {
+        SandboxDecision::AllowWithWarning
+    } else {
+        SandboxDecision::Refuse
+    }
+}
+
 fn main() {
-    if std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").is_some() {
-        eprintln!(
-            "[security warning] WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS is set — WebKit sandbox is DISABLED!"
-        );
+    let env_val = std::env::var(NO_SANDBOX_ENV).ok();
+    let has_override_flag = std::env::args_os().any(|arg| arg == NO_SANDBOX_FLAG);
+    match check_sandbox_env(env_val.as_deref(), has_override_flag) {
+        SandboxDecision::Enabled => {}
+        SandboxDecision::AllowWithWarning => {
+            eprintln!(
+                "[security warning] {NO_SANDBOX_ENV} is set and {NO_SANDBOX_FLAG} was passed — WebKit sandbox is DISABLED!"
+            );
+        }
+        SandboxDecision::Refuse => {
+            eprintln!(
+                "[security error] refusing to start with {NO_SANDBOX_ENV} enabled. Pass {NO_SANDBOX_FLAG} if you explicitly accept running without the WebKit sandbox."
+            );
+            std::process::exit(1);
+        }
     }
     let paths = XdgPaths::from_env();
     if let Err(err) = seed_default_config(&paths.init_lua) {
@@ -106,11 +142,12 @@ fn main() {
         if !configured_ref.replace(true) {
             let paths = runtime_ref.paths();
             blocking::sync_shield_disabled_file(&history_ref, &paths.shield_disabled_file);
-            blocking::configure_web_context(
+            let ext_active = blocking::configure_web_context(
                 &paths,
                 opts.block_enabled,
                 opts.strip_cross_origin_referer,
             );
+            filter_mgr.set_extension_active(ext_active);
         }
         let saved_sessions = if !restored_ref.replace(true) && opts.restore_session {
             history_ref
@@ -156,13 +193,36 @@ fn main() {
         }
     });
 
-    app.run();
+    if has_override_flag {
+        let filtered: Vec<String> = std::env::args_os()
+            .filter(|arg| arg != NO_SANDBOX_FLAG)
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        app.run_with_args(&filtered);
+    } else {
+        app.run();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use browser_core::{Mode, Options};
+
+    #[test]
+    fn refuses_no_sandbox_env_without_explicit_flag() {
+        assert_eq!(check_sandbox_env(None, false), SandboxDecision::Enabled);
+        assert_eq!(check_sandbox_env(Some(""), false), SandboxDecision::Enabled);
+        assert_eq!(check_sandbox_env(Some("0"), false), SandboxDecision::Enabled);
+        assert_eq!(check_sandbox_env(Some("false"), false), SandboxDecision::Enabled);
+        assert_eq!(check_sandbox_env(Some("FALSE"), false), SandboxDecision::Enabled);
+        assert_eq!(check_sandbox_env(Some("1"), false), SandboxDecision::Refuse);
+        assert_eq!(check_sandbox_env(Some("true"), false), SandboxDecision::Refuse);
+        assert_eq!(
+            check_sandbox_env(Some("1"), true),
+            SandboxDecision::AllowWithWarning
+        );
+    }
 
     #[test]
     fn seeds_starter_config_once_and_preserves_existing_file_or_symlink() {

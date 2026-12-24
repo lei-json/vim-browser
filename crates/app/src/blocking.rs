@@ -572,6 +572,7 @@ pub struct FilterManager {
     manifest: RefCell<ManifestMap>,
     profile: bool,
     generation: Cell<u64>,
+    extension_active: Cell<bool>,
     compiled: RefCell<Vec<UserContentFilter>>,
     threat_compiled: RefCell<Vec<UserContentFilter>>,
     threat_batch: RefCell<Option<PendingThreatBatch>>,
@@ -610,6 +611,7 @@ impl FilterManager {
             manifest: RefCell::new(manifest),
             profile,
             generation: Cell::new(0),
+            extension_active: Cell::new(true),
             compiled: RefCell::new(Vec::new()),
             threat_compiled: RefCell::new(Vec::new()),
             threat_batch: RefCell::new(None),
@@ -686,6 +688,14 @@ impl FilterManager {
 
     pub fn generation(&self) -> u64 {
         self.generation.get()
+    }
+
+    pub fn set_extension_active(&self, active: bool) {
+        self.extension_active.set(active);
+    }
+
+    pub fn extension_active(&self) -> bool {
+        self.extension_active.get()
     }
 
     fn load_cached_filter(self: &Rc<Self>, spec: FilterSpec) {
@@ -1025,30 +1035,101 @@ fn write_hosts_atomic(path: &Path, hosts: &[String]) -> std::io::Result<()> {
 }
 
 const SYSTEM_EXT_DIR: &str = "/usr/lib/vim-browser";
+const ALLOW_USER_EXT_ENV: &str = "BROWSER_ALLOW_USER_EXTENSION";
+
+#[cfg(unix)]
+fn current_euid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    let uid_line = status.lines().find(|line| line.starts_with("Uid:"))?;
+    uid_line.split_whitespace().nth(2)?.parse::<u32>().ok()
+}
+
+#[cfg(unix)]
+fn is_trusted_extension_dir(dir: &Path, lib_name: &str, euid: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir_meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    let so_path = dir.join(lib_name);
+    let Ok(so_meta) = fs::symlink_metadata(&so_path) else {
+        return false;
+    };
+    if !dir_meta.is_dir() || dir_meta.file_type().is_symlink() {
+        eprintln!(
+            "[security warning] skipping {lib_name} in {}: directory is missing or a symlink",
+            dir.display()
+        );
+        return false;
+    }
+    if (dir_meta.uid() != 0 && dir_meta.uid() != euid) || (dir_meta.mode() & 0o022 != 0) {
+        eprintln!(
+            "[security warning] skipping {lib_name} in {}: unsafe directory owner or permissions ({:o})",
+            dir.display(),
+            dir_meta.mode() & 0o777
+        );
+        return false;
+    }
+    if !so_meta.is_file() || so_meta.file_type().is_symlink() {
+        eprintln!(
+            "[security warning] skipping {}: not a regular non-symlink file",
+            so_path.display()
+        );
+        return false;
+    }
+    if (so_meta.uid() != 0 && so_meta.uid() != euid) || (so_meta.mode() & 0o022 != 0) {
+        eprintln!(
+            "[security warning] skipping {}: unsafe file owner or permissions ({:o})",
+            so_path.display(),
+            so_meta.mode() & 0o777
+        );
+        return false;
+    }
+    true
+}
+
+#[cfg(not(unix))]
+fn current_euid() -> Option<u32> {
+    Some(0)
+}
+
+#[cfg(not(unix))]
+fn is_trusted_extension_dir(dir: &Path, lib_name: &str, _euid: u32) -> bool {
+    dir.join(lib_name).is_file()
+}
 
 fn find_adblock_extension_dir(paths: &XdgPaths) -> Option<PathBuf> {
     let exe_dir = env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
-    find_adblock_extension_dir_in(paths, exe_dir.as_deref(), Some(Path::new(SYSTEM_EXT_DIR)))
+    let allow_user_ext = env::var(ALLOW_USER_EXT_ENV).is_ok_and(|v| v == "1");
+    let euid = current_euid()?;
+    find_adblock_extension_dir_in(
+        paths,
+        exe_dir.as_deref(),
+        Some(Path::new(SYSTEM_EXT_DIR)),
+        allow_user_ext,
+        euid,
+    )
 }
 
 fn find_adblock_extension_dir_in(
     paths: &XdgPaths,
     exe_dir: Option<&Path>,
     system_dir: Option<&Path>,
+    allow_user_ext: bool,
+    euid: u32,
 ) -> Option<PathBuf> {
     if let Some(dir) = exe_dir
-        && dir.join(ADBLOCK_EXT_LIB).is_file()
+        && is_trusted_extension_dir(dir, ADBLOCK_EXT_LIB, euid)
     {
         return Some(dir.to_path_buf());
     }
     if let Some(dir) = system_dir
-        && dir.join(ADBLOCK_EXT_LIB).is_file()
+        && is_trusted_extension_dir(dir, ADBLOCK_EXT_LIB, euid)
     {
         return Some(dir.to_path_buf());
     }
-    if paths.extensions_dir.join(ADBLOCK_EXT_LIB).is_file() {
+    if allow_user_ext && is_trusted_extension_dir(&paths.extensions_dir, ADBLOCK_EXT_LIB, euid) {
         return Some(paths.extensions_dir.clone());
     }
     None
@@ -1058,21 +1139,21 @@ pub fn configure_web_context(
     paths: &XdgPaths,
     block_enabled: bool,
     strip_cross_origin_referer: bool,
-) {
+) -> bool {
     let Some(ext_dir) = find_adblock_extension_dir(paths) else {
         eprintln!(
-            "[security warning] {ADBLOCK_EXT_LIB} not found — Tier-2 adblock, threat engine, GPC/DNT, Referer stripping, and ping blocking are INACTIVE"
+            "[security warning] {ADBLOCK_EXT_LIB} not found or failed integrity check — Tier-2 adblock, threat engine, GPC/DNT, Referer stripping, and ping blocking are INACTIVE"
         );
-        return;
+        return false;
     };
     if ext_dir == paths.extensions_dir {
         eprintln!(
-            "[security warning] loading {ADBLOCK_EXT_LIB} from user-writable extensions directory ({})",
+            "[security warning] loading {ADBLOCK_EXT_LIB} from user extensions directory ({}) because {ALLOW_USER_EXT_ENV}=1",
             ext_dir.display()
         );
     }
     let Some(ctx) = WebContext::default() else {
-        return;
+        return false;
     };
     let _ = fs::create_dir_all(&paths.filters_dir);
     let _ = fs::create_dir_all(&paths.adblock_cache_dir);
@@ -1113,6 +1194,7 @@ pub fn configure_web_context(
         web_ctx.set_web_process_extensions_directory(&ext_dir_str);
         web_ctx.set_web_process_extensions_initialization_user_data(&user_data);
     });
+    true
 }
 
 fn refresh_adblock_engine_cache(filters_dir: &Path, cache_dir: &Path, profile: bool) {
@@ -1326,39 +1408,111 @@ mod tests {
         let sys_dir = base.join("lib");
         fs::create_dir_all(&exe_dir).unwrap();
         fs::create_dir_all(&sys_dir).unwrap();
+        let euid = current_euid().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&sys_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), false, euid),
             None
         );
 
-        fs::write(exe_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
+        let exe_so = exe_dir.join(ADBLOCK_EXT_LIB);
+        fs::write(&exe_so, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&exe_so, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), false, euid),
             Some(exe_dir.clone())
         );
 
-        fs::write(sys_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
+        let sys_so = sys_dir.join(ADBLOCK_EXT_LIB);
+        fs::write(&sys_so, b"stub").unwrap();
         fs::create_dir_all(&paths.extensions_dir).unwrap();
-        fs::write(paths.extensions_dir.join(ADBLOCK_EXT_LIB), b"stub").unwrap();
+        let ext_so = paths.extensions_dir.join(ADBLOCK_EXT_LIB);
+        fs::write(&ext_so, b"stub").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&sys_so, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&paths.extensions_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&ext_so, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         // exe_dir takes precedence over system_dir and user-writable extensions_dir.
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), true, euid),
             Some(exe_dir.clone())
         );
 
         // system_dir takes precedence over user-writable extensions_dir.
-        fs::remove_file(exe_dir.join(ADBLOCK_EXT_LIB)).unwrap();
+        fs::remove_file(&exe_so).unwrap();
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), true, euid),
             Some(sys_dir.clone())
         );
 
-        // Falls back to extensions_dir when neither exe_dir nor system_dir contains the extension.
-        fs::remove_file(sys_dir.join(ADBLOCK_EXT_LIB)).unwrap();
+        // Rejects extensions_dir fallback unless explicitly opted in.
+        fs::remove_file(&sys_so).unwrap();
         assert_eq!(
-            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir)),
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), false, euid),
+            None
+        );
+        assert_eq!(
+            find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), true, euid),
             Some(paths.extensions_dir.clone())
         );
+
+        // Rejects group/world-writable file, symlink file, and symlink directory.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&ext_so, fs::Permissions::from_mode(0o664)).unwrap();
+            assert_eq!(
+                find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), true, euid),
+                None
+            );
+            fs::set_permissions(&ext_so, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::set_permissions(&paths.extensions_dir, fs::Permissions::from_mode(0o775)).unwrap();
+            assert_eq!(
+                find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), true, euid),
+                None
+            );
+            fs::set_permissions(&paths.extensions_dir, fs::Permissions::from_mode(0o755)).unwrap();
+            // Wrong owner uid is rejected.
+            assert_eq!(
+                find_adblock_extension_dir_in(
+                    &paths,
+                    Some(&exe_dir),
+                    Some(&sys_dir),
+                    true,
+                    euid.wrapping_add(1).max(1)
+                ),
+                None
+            );
+            // Symlink .so is rejected.
+            let target_so = base.join("real.so");
+            fs::rename(&ext_so, &target_so).unwrap();
+            std::os::unix::fs::symlink(&target_so, &ext_so).unwrap();
+            assert_eq!(
+                find_adblock_extension_dir_in(&paths, Some(&exe_dir), Some(&sys_dir), true, euid),
+                None
+            );
+            // Symlink directory is rejected.
+            let link_dir = base.join("link-bin");
+            std::os::unix::fs::symlink(&exe_dir, &link_dir).unwrap();
+            fs::write(&exe_so, b"stub").unwrap();
+            fs::set_permissions(&exe_so, fs::Permissions::from_mode(0o644)).unwrap();
+            assert_eq!(
+                find_adblock_extension_dir_in(&paths, Some(&link_dir), None, false, euid),
+                None
+            );
+        }
 
         let history = HistoryStore::open_in_memory().unwrap();
         history.set_shield_disabled("Z.Example", true).unwrap();

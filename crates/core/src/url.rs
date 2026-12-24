@@ -51,6 +51,7 @@ pub fn resolve_input(raw: &str, search_template: &str) -> String {
 /// Strips known tracking query parameters from `http://` and `https://` URLs
 /// while preserving parameter order, raw percent-encoding, and any `#fragment`.
 pub fn strip_tracking_params(url: &str) -> String {
+    let url = url.trim();
     if !is_http_scheme(url) {
         return url.to_string();
     }
@@ -112,6 +113,7 @@ pub fn strip_tracking_params(url: &str) -> String {
 /// Upgrades `http://` URLs to `https://` except for localhost, `.local`, and
 /// loopback, private, or link-local IP addresses.
 pub fn upgrade_to_https(url: &str) -> String {
+    let url = url.trim();
     let Some(rest) = url
         .as_bytes()
         .get(..7)
@@ -130,13 +132,25 @@ pub fn upgrade_to_https(url: &str) -> String {
         .rsplit_once('@')
         .map_or(authority, |(_, hp)| hp);
 
-    let host = if let Some(after_bracket) = host_port.strip_prefix('[') {
-        let Some((inner, _)) = after_bracket.split_once(']') else {
+    let (host, stripped_host_port) = if let Some(after_bracket) = host_port.strip_prefix('[') {
+        let Some((inner, tail)) = after_bracket.split_once(']') else {
             return url.to_string();
         };
-        inner
+        let hp = if tail == ":80" {
+            format!("[{inner}]")
+        } else {
+            host_port.to_string()
+        };
+        (inner, hp)
+    } else if let Some((h, port)) = host_port.rsplit_once(':') {
+        let hp = if port == "80" {
+            h.to_string()
+        } else {
+            host_port.to_string()
+        };
+        (h, hp)
     } else {
-        host_port.split(':').next().unwrap_or(host_port)
+        (host_port, host_port.to_string())
     };
 
     let host_trimmed = host.trim_end_matches('.');
@@ -144,7 +158,13 @@ pub fn upgrade_to_https(url: &str) -> String {
         return url.to_string();
     }
 
-    format!("https://{rest}")
+    let userinfo_len = authority.len() - host_port.len();
+    format!(
+        "https://{}{}{}",
+        &authority[..userinfo_len],
+        stripped_host_port,
+        &rest[authority_end..]
+    )
 }
 
 /// Applies tracking-parameter stripping and HTTPS-only upgrade according to flags.
@@ -270,7 +290,16 @@ pub fn parse_ipv4_liberal(host: &str) -> Option<Ipv4Addr> {
 
 fn is_local_or_private_host(host: &str) -> bool {
     let lower = host.to_ascii_lowercase();
-    if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+    if matches!(
+        lower.as_str(),
+        "localhost" | "home.arpa" | "lan" | "internal" | "onion"
+    ) || lower.ends_with(".localhost")
+        || lower.ends_with(".local")
+        || lower.ends_with(".home.arpa")
+        || lower.ends_with(".lan")
+        || lower.ends_with(".internal")
+        || lower.ends_with(".onion")
+    {
         return true;
     }
     if let Some(v4) = parse_ipv4_liberal(host) {
@@ -501,6 +530,34 @@ mod tests {
         assert_eq!(
             upgrade_to_https("http://evil.example\\@localhost/"),
             "https://evil.example\\@localhost/"
+        );
+        assert_eq!(
+            upgrade_to_https("  http://example.com:80/path?a=1  "),
+            "https://example.com/path?a=1"
+        );
+        assert_eq!(
+            upgrade_to_https("http://user:pass@example.com:80/path"),
+            "https://user:pass@example.com/path"
+        );
+        assert_eq!(
+            upgrade_to_https("http://[2001:db8::1]:80/path"),
+            "https://[2001:db8::1]/path"
+        );
+        for private_tld in [
+            "http://router.home.arpa/",
+            "http://nas.lan/",
+            "http://api.internal/",
+            "http://example.onion/",
+        ] {
+            assert_eq!(
+                upgrade_to_https(private_tld),
+                private_tld,
+                "should skip {private_tld}"
+            );
+        }
+        assert_eq!(
+            strip_tracking_params("  https://example.com/p?utm_source=x&id=1  "),
+            "https://example.com/p?id=1"
         );
     }
 

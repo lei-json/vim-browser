@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -195,7 +195,7 @@ struct BrowserState {
     restoring_session: bool,
     last_blocked_permission: Option<(String, PermissionKind)>,
     private_permissions: HashSet<(String, String)>,
-    redirect_rewrites: HashMap<u64, (String, Instant)>,
+    redirect_rewrites: HashMap<u64, VecDeque<(String, Instant)>>,
     popup_tabs: HashSet<u64>,
     global_popups: u32,
     inspector_open: HashMap<u64, bool>,
@@ -1198,7 +1198,20 @@ fn add_tab(
     container: Option<ContainerId>,
     private: bool,
 ) {
-    clear_link_find_if_active(state);
+    let _ = add_tab_with_options(state, url, container, private, true, false);
+}
+
+fn add_tab_with_options(
+    state: &Rc<RefCell<BrowserState>>,
+    url: Option<String>,
+    container: Option<ContainerId>,
+    private: bool,
+    focus: bool,
+    track_popup: bool,
+) -> bool {
+    if focus {
+        clear_link_find_if_active(state);
+    }
     let (
         tab_id,
         web_view,
@@ -1211,8 +1224,16 @@ fn add_tab(
         target_url,
     ) = {
         let mut st = state.borrow_mut();
+        if track_popup && st.global_popups >= MAX_POPUPS_GLOBAL {
+            set_status(&st, "Blocked excessive popup");
+            return false;
+        }
         let tab_id = st.next_tab_id;
         st.next_tab_id += 1;
+        if track_popup {
+            st.global_popups = st.global_popups.saturating_add(1);
+            st.popup_tabs.insert(tab_id);
+        }
         let tab_private = private || st.window_private;
         let cid = container.unwrap_or_else(|| st.active_container.clone());
         let (session, is_new_session) = session_for(&mut st, &cid, tab_private);
@@ -1255,8 +1276,10 @@ fn add_tab(
             url: target_url.clone(),
             applied_shield: Some((shield_enabled, filter_gen)),
         });
-        let idx = st.tabs.len() - 1;
-        st.active_index = idx;
+        if focus {
+            let idx = st.tabs.len() - 1;
+            st.active_index = idx;
+        }
         rebuild_tab_strip(state, &st);
         sync_active_tab_ui(&st);
         if blocked_target {
@@ -1267,6 +1290,8 @@ fn add_tab(
                     sanitize_display_text(&raw_target)
                 ),
             );
+        } else if track_popup && !focus {
+            set_status(&st, "Opened popup in background (no user gesture)");
         }
         (
             tab_id,
@@ -1287,11 +1312,14 @@ fn add_tab(
     filters.apply_to_ucm(&ucm, shield_enabled);
     wire_tab_signals(state, tab_id, &web_view);
     web_view.load_uri(&target_url);
-    let stack = state.borrow().stack.clone();
-    stack.set_visible_child_name(&format!("tab-{tab_id}"));
-    focus_active_webview(state);
+    if focus {
+        let stack = state.borrow().stack.clone();
+        stack.set_visible_child_name(&format!("tab-{tab_id}"));
+        focus_active_webview(state);
+    }
     refresh_sidebar_if_open(state);
     persist_session(state);
+    true
 }
 
 fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &WebView) {
@@ -1475,6 +1503,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 }
                 return None;
             }
+            let is_gesture = nav_action.is_user_gesture();
             let ucm = UserContentManager::new();
             let new_wv = WebView::builder()
                 .related_view(parent_wv)
@@ -1517,10 +1546,14 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     url: initial_uri.clone(),
                     applied_shield: Some((shield_enabled, filter_gen)),
                 });
-                st.active_index = st.tabs.len() - 1;
+                if is_gesture {
+                    st.active_index = st.tabs.len() - 1;
+                    set_mode(&mut st, Mode::Normal);
+                } else {
+                    set_status(&st, "Opened popup in background (no user gesture)");
+                }
                 rebuild_tab_strip(&state, &st);
                 sync_active_tab_ui(&st);
-                set_mode(&mut st, Mode::Normal);
                 let js_enabled = js_enabled_for_url(
                     &opts,
                     &st.history,
@@ -1531,16 +1564,20 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 (new_tab_id, opts, filters, shield_enabled, js_enabled, stack)
             };
 
-            cancel_hints_if_active(&state);
-            clear_link_find_if_active(&state);
+            if is_gesture {
+                cancel_hints_if_active(&state);
+                clear_link_find_if_active(&state);
+            }
             let (new_tab_id, opts, filters, shield_enabled, js_enabled, stack) = registered;
             configure_webview_settings(&new_wv, &opts, js_enabled);
             filters.apply_to_ucm(&ucm, shield_enabled);
             wire_tab_signals(&state, new_tab_id, &new_wv);
             let stack_name = format!("tab-{new_tab_id}");
             stack.add_named(&new_wv, Some(&stack_name));
-            stack.set_visible_child_name(&stack_name);
-            new_wv.grab_focus();
+            if is_gesture {
+                stack.set_visible_child_name(&stack_name);
+                new_wv.grab_focus();
+            }
             persist_session(&state);
             Some(new_wv.upcast())
         });
@@ -1635,16 +1672,20 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 return false;
             }
             let Ok(nav_decision) = decision.clone().downcast::<NavigationPolicyDecision>() else {
-                return false;
+                decision.ignore();
+                return true;
             };
             let Some(action) = nav_decision.navigation_action() else {
-                return false;
+                decision.ignore();
+                return true;
             };
             let Some(req) = action.request() else {
-                return false;
+                decision.ignore();
+                return true;
             };
             let Some(uri) = req.uri() else {
-                return false;
+                decision.ignore();
+                return true;
             };
             let uri_str = uri.to_string();
             let (previous_url, rt, tab_container, tab_private) = match state.try_borrow() {
@@ -1669,6 +1710,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let opts = rt.options();
             let sanitized = sanitize_for_runtime(&rt, &uri_str);
             let is_new_window = decision_type == PolicyDecisionType::NewWindowAction;
+            let is_gesture = action.is_user_gesture();
             let has_frame_name = action.frame_name().is_some();
             let nav_type = action.navigation_type();
             let is_post = req
@@ -1677,13 +1719,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let loop_detected = if sanitized != uri_str
                 && let Ok(st) = state.try_borrow()
             {
-                let now = Instant::now();
-                st.redirect_rewrites
-                    .get(&tab_id)
-                    .is_some_and(|(prev_incoming, at)| {
-                        prev_incoming == &uri_str
-                            && now.duration_since(*at) < Duration::from_secs(5)
-                    })
+                is_redirect_loop(&st.redirect_rewrites, tab_id, &uri_str, Instant::now())
             } else {
                 false
             };
@@ -1724,7 +1760,14 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     decision.ignore();
                     let state_ref = Rc::clone(&state);
                     glib::idle_add_local_once(move || {
-                        add_tab(&state_ref, Some(target), tab_container, tab_private);
+                        let _ = add_tab_with_options(
+                            &state_ref,
+                            Some(target),
+                            tab_container,
+                            tab_private,
+                            is_gesture,
+                            true,
+                        );
                     });
                     true
                 }
@@ -1736,10 +1779,14 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     true
                 }
                 PolicyDecisionOutcome::Rewrite(target) => {
-                    // Record incoming URL so an http -> https -> http bounce triggers BlockDowngradeLoop.
+                    // Record incoming URL in an 8-entry ring so multi-hop bounces trigger BlockDowngradeLoop.
                     if let Ok(mut st) = state.try_borrow_mut() {
-                        st.redirect_rewrites
-                            .insert(tab_id, (uri_str.clone(), Instant::now()));
+                        record_redirect_rewrite(
+                            &mut st.redirect_rewrites,
+                            tab_id,
+                            uri_str.clone(),
+                            Instant::now(),
+                        );
                     }
                     decision.ignore();
                     wv.load_uri(&target);
@@ -2486,10 +2533,21 @@ fn sync_all_shields(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn sync_shield_pill(st: &BrowserState) {
+    if !st.filters.extension_active() {
+        st.shield_label.set_text("ext off");
+        st.shield_label.set_tooltip_text(Some(
+            "Adblock extension inactive: Tier-2 adblock, threat engine, GPC/DNT, Referer stripping, and ping blocking are OFF",
+        ));
+        st.shield_label.set_visible(true);
+        return;
+    }
     let enabled = st
         .tabs
         .get(st.active_index)
         .is_none_or(|tab| shield_enabled_for_url(&st.runtime, &st.history, &tab.url));
+    st.shield_label.set_text("shield off");
+    st.shield_label
+        .set_tooltip_text(Some("Adblock shield is disabled (:shield on)"));
     st.shield_label.set_visible(!enabled);
 }
 
@@ -4237,6 +4295,36 @@ fn sanitize_display_text(input: &str) -> String {
         .collect()
 }
 
+const MAX_REDIRECT_REWRITES_PER_TAB: usize = 8;
+const REDIRECT_LOOP_WINDOW: Duration = Duration::from_secs(5);
+
+fn is_redirect_loop(
+    map: &HashMap<u64, VecDeque<(String, Instant)>>,
+    tab_id: u64,
+    incoming_url: &str,
+    now: Instant,
+) -> bool {
+    map.get(&tab_id).is_some_and(|ring| {
+        ring.iter().any(|(prev_incoming, at)| {
+            prev_incoming == incoming_url && now.duration_since(*at) < REDIRECT_LOOP_WINDOW
+        })
+    })
+}
+
+fn record_redirect_rewrite(
+    map: &mut HashMap<u64, VecDeque<(String, Instant)>>,
+    tab_id: u64,
+    incoming_url: String,
+    now: Instant,
+) {
+    let ring = map.entry(tab_id).or_default();
+    ring.retain(|(_, at)| now.duration_since(*at) < REDIRECT_LOOP_WINDOW);
+    while ring.len() >= MAX_REDIRECT_REWRITES_PER_TAB {
+        ring.pop_front();
+    }
+    ring.push_back((incoming_url, now));
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PolicyDecisionOutcome {
     Allow,
@@ -4269,16 +4357,20 @@ fn decide_policy_outcome(
             PolicyDecisionOutcome::OpenSanitizedNewTab(sanitized_url.to_string())
         };
     }
-    if has_frame_name {
-        return PolicyDecisionOutcome::Allow;
-    }
-    if nav_type == NavigationType::FormSubmitted && is_post {
+    if matches!(
+        nav_type,
+        NavigationType::FormSubmitted | NavigationType::FormResubmitted
+    ) && is_post
+    {
         if https_only
             && sanitized_url != target_url
             && target_url.to_ascii_lowercase().starts_with("http://")
         {
             return PolicyDecisionOutcome::BlockPlaintextPost;
         }
+        return PolicyDecisionOutcome::Allow;
+    }
+    if has_frame_name {
         return PolicyDecisionOutcome::Allow;
     }
     let intercept = matches!(
@@ -4486,6 +4578,56 @@ mod tests {
             ),
             PolicyDecisionOutcome::BlockDowngradeLoop
         );
+
+        assert_eq!(
+            decide_policy_outcome(
+                "https://site.example/",
+                "http://other.example/login",
+                "https://other.example/login",
+                false,
+                true,
+                NavigationType::FormResubmitted,
+                true,
+                true,
+                false
+            ),
+            PolicyDecisionOutcome::BlockPlaintextPost
+        );
+        let mut ring_map: HashMap<u64, VecDeque<(String, Instant)>> = HashMap::new();
+        let t0 = Instant::now();
+        for i in 0..8 {
+            record_redirect_rewrite(
+                &mut ring_map,
+                1,
+                format!("http://hop{i}.example/"),
+                t0,
+            );
+        }
+        assert!(is_redirect_loop(
+            &ring_map,
+            1,
+            "http://hop0.example/",
+            t0 + Duration::from_secs(1)
+        ));
+        record_redirect_rewrite(&mut ring_map, 1, "http://hop8.example/".to_string(), t0);
+        assert!(!is_redirect_loop(
+            &ring_map,
+            1,
+            "http://hop0.example/",
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(is_redirect_loop(
+            &ring_map,
+            1,
+            "http://hop1.example/",
+            t0 + Duration::from_secs(1)
+        ));
+        assert!(!is_redirect_loop(
+            &ring_map,
+            1,
+            "http://hop1.example/",
+            t0 + Duration::from_secs(6)
+        ));
 
         assert_eq!(
             password_lookup_key(&parse_origin("https://example.com:443/").unwrap()),
