@@ -2,6 +2,14 @@
 
 All notable changes to `vim-browser` are documented in this file.
 
+## [0.1.4] - 2026-12-24
+
+### Added
+
+- Neovim-style highlight groups via `b.set_hl(group, opts)` and `b.get_hl(group)` in `init.lua`, staged atomically on `:source` / `:reload-config` with strict hex color, range, font-name, and link-cycle validation.
+- Covers 20 highlight groups across base chrome (`Normal`, `ModeNormal`, `ModeInsert`, `ModeCommand`, `ModeFind`, `ModeHint`, `ModePassthrough`, `StatusLine`, `TabLine`, `TabLineSel`, `ContainerPill`, `ShieldOff`, `CommandPrefix`, `FindPrefix`), hint badges (`HintClick`, `HintNewTab`, `HintYankText`, `HintYankLink`), and link-find (`LinkFindMatch`, `LinkFindActive`).
+- Hot-reloads chrome overrides through a dedicated GTK `CssProvider` (`STYLE_PROVIDER_PRIORITY_APPLICATION + 1`) and updates hint / link-find colors live on next use.
+
 ## [0.1.3] - 2026-12-24
 
 ### Changed
