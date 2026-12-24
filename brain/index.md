@@ -36,4 +36,7 @@
 - [[agy-plugin-integration]]
 - [[machine-tooling]]
 
+## WebKit
 - [[webkit-session-data]]
+- [[webkit-script-worlds]]
+- [[webkit-spellcheck]]

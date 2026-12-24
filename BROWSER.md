@@ -55,7 +55,9 @@ Convenience actions `yank_url` (copy current URL), `paste_open` (open clipboard 
 
 The find bar (`/` or `<C-f>`) displays live match counts (`1 match`, `N matches`, or `>1000`). Press `'` in `Normal` mode for link-only quick find (`a[href]` text): matches are highlighted with live counts, `<C-g>`/`<F3>` and `<C-S-g>`/`<S-F3>` cycle matches, `<Return>` clicks the active link, and `<Esc>` clears highlights.
 
-Autofill checks the main page first, then up to 32 direct, visible same-origin login frames. It skips sandboxed and srcdoc frames. Open an external login provider in its own tab.
+## Passwords and one-time codes
+
+Autofill skips fields marked `new-password` or `one-time-code`. It checks the main page first, then up to 32 direct, visible same-origin login frames. It skips sandboxed and srcdoc frames. Open an external login provider in its own tab.
 
 Focusing a field marked `new-password` suggests `:pw gen` in the status bar. Generation skips fields marked `current-password` and checks HTML length and pattern constraints before filling. The site may enforce other rules at submission.
 
@@ -66,6 +68,8 @@ Use `:pw otp` to fill a visible `autocomplete="one-time-code"` field on the main
 With `pass`, use `host/account.gpg` in the password store for multiple logins. Include the port for a non-default port. Type `:pw`, filter by account, then use Ctrl-N, Ctrl-P and Return. Escape cancels. Only the chosen file is decrypted. One account opens directly. A host directory takes precedence over a flat `host.gpg` entry. The first line of a `pass` entry is the literal password. A later `username:`, `user:` or `login:` field overrides the filename. OTP-only URIs cannot be filled as passwords. Other providers use their existing single-login lookup.
 
 Password management delegates strictly to external CLI tools and never reads `~/.mozilla/firefox/` or writes passwords to SQLite or logs. Passwords pass through memory during lookup and fill. Configure `b.opt.password_provider` (`"auto"`, `"rbw"`, `"bw"`, `"pass"`, `"keepassxc"`, `"secret-tool"`, or `"custom"`), `b.opt.password_db` (`.kdbx` path for `keepassxc-cli`), and `b.opt.password_command` (shell command receiving `BROWSER_HOST` for `custom`). For libsecret, store entries with `secret-tool store --label=example.com host example.com`. Run `:pw` / `:pw fill`, `:pw user`, or `:pw copy` (auto-clears the clipboard after 30 seconds only if unchanged), or `:pw gen [len]` (CSPRNG `/dev/urandom`, default 16, clamped `8..=128`) to fill visible password inputs and copy to clipboard with the same 30-second auto-clear. To migrate saved Firefox logins safely, export them manually as CSV from `about:logins` and import into `rbw`, `keepassxc-cli`, `pass`, or `secret-tool`, then delete the temporary CSV.
+
+## History, sessions and downloads
 
 Use Ctrl-H or `:history` for the history sidebar and Ctrl-B or `:bookmarks` for bookmarks. Open the combined inline picker with `:pick` or `b.picker.open("all")`. Use `<Down>` / `<C-n>` and `<Up>` / `<C-p>` to move, `<Return>` to open or jump to a tab, `<C-Return>` or `<S-Return>` to open in a new tab, and `<Esc>` to close.
 
@@ -100,3 +104,7 @@ Session restore saves up to 50 HTTP(S) navigation URLs in each direction and the
 `:bookmarkbar` or Ctrl-Shift-B toggles the latest 100 bookmarks. On the bar, use `h` and `l` to move, `o` or Return to open, Escape for the page and `q` to hide the bar. The Lua action is `toggle_bookmark_bar`.
 
 Use `:library`, Ctrl-Shift-O or `open_library` to open a separate library window. Press `b` for bookmarks, `h` for history, `/` to filter and `j` or `k` to move. Return opens the selected page or toggles a group. Escape leaves search. Press `q` to close the window.
+
+## Platform limits
+
+The tested WebKitGTK 2.54.5 build exposes neither `PublicKeyCredential` nor `navigator.credentials` on a secure loopback page. Passkeys are unavailable in this build. DNS follows the system resolver. The browser has no separate DNS-over-HTTPS setting.
