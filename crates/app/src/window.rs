@@ -17,7 +17,8 @@ use browser_core::{
     BrowserRuntime, ClearTarget, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
     HostEffect, Key, KeyHandleResult, MAX_ZOOM, MIN_ZOOM, MarkPosition, Mode, PasswordMode, PermAction,
     PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind,
-    generate_password, host_from_url, origin_from_url, parse_origin, resolve_input,
+    generate_password, host_from_url, origin_from_url, parse_origin, read_firefox_places,
+    resolve_firefox_places_path, resolve_input,
     sanitize_navigation_url, session_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
@@ -1789,6 +1790,73 @@ fn reset_live_zoom(state: &Rc<RefCell<BrowserState>>, private_only: bool) {
     }
 }
 
+fn handle_import_firefox(state: &Rc<RefCell<BrowserState>>, explicit_path: Option<String>) {
+    {
+        let st = state.borrow();
+        if active_tab_is_private(&st) {
+            set_status(&st, "Cannot import into persistent storage from a private tab");
+            return;
+        }
+        set_status(&st, "Importing Firefox bookmarks and history...");
+    }
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let result = resolve_firefox_places_path(explicit_path.as_deref())
+            .and_then(|path| read_firefox_places(&path));
+        let _ = tx.send(result);
+    });
+    let weak = Rc::downgrade(state);
+    glib::timeout_add_local(Duration::from_millis(25), move || {
+        let res = match rx.try_recv() {
+            Ok(res) => res,
+            Err(TryRecvError::Empty) => return glib::ControlFlow::Continue,
+            Err(TryRecvError::Disconnected) => {
+                if let Some(state) = weak.upgrade()
+                    && let Ok(st) = state.try_borrow()
+                {
+                    set_status(&st, "Firefox import cancelled unexpectedly");
+                }
+                return glib::ControlFlow::Break;
+            }
+        };
+        let Some(state) = weak.upgrade() else {
+            return glib::ControlFlow::Break;
+        };
+        match res {
+            Ok(data) => {
+                let outcome = {
+                    let mut st = state.borrow_mut();
+                    let result = st.history.import_firefox_data(&data);
+                    if let Ok((bm, hist)) = result {
+                        if bm > 0 || hist > 0 {
+                            command_menu::invalidate_pages(&mut st);
+                        }
+                        set_status(
+                            &st,
+                            &format!("Imported {bm} bookmarks and {hist} history entries from Firefox"),
+                        );
+                        true
+                    } else if let Err(err) = result {
+                        set_status(&st, &format!("Firefox import failed: {err}"));
+                        false
+                    } else {
+                        false
+                    }
+                };
+                if outcome {
+                    refresh_sidebar_if_open(&state);
+                }
+            }
+            Err(err) => {
+                if let Ok(st) = state.try_borrow() {
+                    set_status(&st, &format!("Firefox import failed: {err}"));
+                }
+            }
+        }
+        glib::ControlFlow::Break
+    });
+}
+
 fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
     let (app, window_private, ephemeral_session) = {
         let st = state.borrow();
@@ -3079,6 +3147,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::JumpBack => jumplist::jump_back(state),
             HostEffect::JumpForward => jumplist::jump_forward(state),
             HostEffect::ListJumps => jumplist::list_jumps(state),
+            HostEffect::ImportFirefox(path) => handle_import_firefox(state, path),
             HostEffect::Hibernate => hibernation::run(state, Duration::ZERO),
             HostEffect::TogglePin => {
                 let mut st = state.borrow_mut();

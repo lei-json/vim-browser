@@ -59,6 +59,7 @@ pub enum ParsedCommand {
     ListMarks,
     DeleteMarks(String),
     ListJumps,
+    ImportFirefox(Option<String>),
     Hibernate,
     TogglePin,
     DevTools,
@@ -127,6 +128,7 @@ builtin_commands! {
     HardReload => "hardreload", "Reload without cache";
     Hibernate => "hibernate", "Unload idle background tabs";
     History => "history", "Show history or clear visits";
+    Import => "import", "Import bookmarks and history from Firefox";
     Js => "js", "Control JavaScript for this site";
     Jumps => "jumps", "List jump history";
     Map => "map", "Create a key binding";
@@ -436,6 +438,25 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             cmd: "jumps",
             detail: "expected no arguments".into(),
         }),
+        Builtin::Import => {
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArg("import firefox [path]"));
+            }
+            let (source, path_raw) = match rest.find(char::is_whitespace) {
+                Some(pos) => (&rest[..pos], rest[pos..].trim()),
+                None => (rest, ""),
+            };
+            if source.eq_ignore_ascii_case("firefox") {
+                Ok(ParsedCommand::ImportFirefox(
+                    (!path_raw.is_empty()).then(|| path_raw.to_string()),
+                ))
+            } else {
+                Err(CommandParseError::InvalidArg {
+                    cmd: "import",
+                    detail: format!("expected 'firefox [path]' (got '{rest}')"),
+                })
+            }
+        }
         Builtin::DelMarks => {
             if rest.is_empty() {
                 return Err(CommandParseError::MissingArg("delmarks"));

@@ -604,6 +604,54 @@ impl HistoryStore {
         rows.collect()
     }
 
+    pub fn import_firefox_data(
+        &self,
+        data: &crate::firefox::FirefoxImport,
+    ) -> Result<(usize, usize)> {
+        const MAX_HISTORY_ROWS: i64 = 10_000;
+        let now = unix_now();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut added_bm = 0usize;
+        for entry in &data.bookmarks {
+            if !session_url(&entry.url) {
+                continue;
+            }
+            let title: String = entry.title.chars().take(MAX_BOOKMARK_TITLE_LEN).collect();
+            let ts = if entry.timestamp > 0 { entry.timestamp } else { now };
+            let changed = tx.execute(
+                "INSERT OR IGNORE INTO bookmarks (url, title, created_at) VALUES (?1, ?2, ?3)",
+                params![entry.url, title, ts],
+            )?;
+            added_bm += changed;
+        }
+        let mut existing: std::collections::HashSet<String> = {
+            let mut stmt = tx.prepare("SELECT DISTINCT url FROM history")?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            rows.collect::<Result<_>>()?
+        };
+        let mut added_hist = 0usize;
+        for entry in data.history.iter().rev() {
+            if !session_url(&entry.url) || !existing.insert(entry.url.clone()) {
+                continue;
+            }
+            let title: String = entry.title.chars().take(512).collect();
+            let ts = if entry.timestamp > 0 { entry.timestamp } else { now };
+            tx.execute(
+                "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
+                params![entry.url, title, ts],
+            )?;
+            added_hist += 1;
+        }
+        if added_hist > 0 {
+            tx.execute(
+                "DELETE FROM history WHERE id NOT IN (SELECT id FROM history ORDER BY id DESC LIMIT ?1)",
+                params![MAX_HISTORY_ROWS],
+            )?;
+        }
+        tx.commit()?;
+        Ok((added_bm, added_hist))
+    }
+
     pub fn clear_history(&self) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM history", [])?;
@@ -1090,5 +1138,48 @@ mod tests {
         assert_eq!(all[0], "cmd-504");
         store.clear_history().unwrap();
         assert!(store.recent_commands(10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn imports_firefox_data_idempotently_and_preserves_existing_bookmarks() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        store.add_bookmark("https://rust-lang.org/", "My Rust").unwrap();
+        let data = crate::firefox::FirefoxImport {
+            bookmarks: vec![
+                crate::firefox::ImportedEntry {
+                    url: "https://rust-lang.org/".into(),
+                    title: "FF Rust".into(),
+                    timestamp: 100,
+                },
+                crate::firefox::ImportedEntry {
+                    url: "https://example.com/ff".into(),
+                    title: "FF Example".into(),
+                    timestamp: 200,
+                },
+                crate::firefox::ImportedEntry {
+                    url: "javascript:alert(1)".into(),
+                    title: "Bad".into(),
+                    timestamp: 300,
+                },
+            ],
+            history: vec![
+                crate::firefox::ImportedEntry {
+                    url: "https://example.com/visit".into(),
+                    title: "Visit".into(),
+                    timestamp: 250,
+                },
+                crate::firefox::ImportedEntry {
+                    url: "file:///etc/passwd".into(),
+                    title: "Bad".into(),
+                    timestamp: 260,
+                },
+            ],
+        };
+        assert_eq!(store.import_firefox_data(&data).unwrap(), (1, 1));
+        assert_eq!(store.import_firefox_data(&data).unwrap(), (0, 0));
+        let bms = store.list_bookmarks().unwrap();
+        assert!(bms.iter().any(|b| b.url == "https://rust-lang.org/" && b.title == "My Rust"));
+        assert!(bms.iter().any(|b| b.url == "https://example.com/ff" && b.title == "FF Example"));
+        assert_eq!(store.deduped_history(10).unwrap().len(), 1);
     }
 }

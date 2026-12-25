@@ -666,6 +666,7 @@ impl BrowserRuntime {
             ParsedCommand::ListMarks => self.push_effect(HostEffect::ListMarks),
             ParsedCommand::DeleteMarks(names) => self.push_effect(HostEffect::DeleteMarks(names)),
             ParsedCommand::ListJumps => self.push_effect(HostEffect::ListJumps),
+            ParsedCommand::ImportFirefox(path) => self.push_effect(HostEffect::ImportFirefox(path)),
             ParsedCommand::Hibernate => self.push_effect(HostEffect::Hibernate),
             ParsedCommand::TogglePin => self.push_effect(HostEffect::TogglePin),
             ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
@@ -1690,6 +1691,22 @@ mod tests {
     fn mark_commands_complete_and_validate_before_deletion() {
         let paths = temp_paths("mark-commands");
         let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        assert_eq!(rt.complete_command(":imp", &[], &[])[0].line, ":import");
+        assert_eq!(
+            rt.run_command(":import firefox"),
+            (Ok(()), vec![HostEffect::ImportFirefox(None)])
+        );
+        assert_eq!(
+            rt.run_command(":import firefox /tmp/my  profile/places.sqlite"),
+            (
+                Ok(()),
+                vec![HostEffect::ImportFirefox(Some(
+                    "/tmp/my  profile/places.sqlite".into()
+                ))]
+            )
+        );
+        assert!(rt.run_command(":import").0.is_err());
+        assert!(rt.run_command(":import chrome").0.is_err());
         assert_eq!(rt.complete_command(":mar", &[], &[])[0].line, ":marks");
         assert_eq!(rt.complete_command(":jum", &[], &[])[0].line, ":jumps");
         assert_eq!(rt.run_command(":jumps"), (Ok(()), vec![HostEffect::ListJumps]));

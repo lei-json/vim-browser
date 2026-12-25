@@ -589,6 +589,31 @@ esac
              ":jumps picker jumped to /long")
     print("PASS vim jumplist (Ctrl-O + scroll, Ctrl-I, :jumps)")
 
+    # Firefox places.sqlite snapshot import (bookmarks + history, unsafe URL skipped, idempotent).
+    ff_dir = home / "ff-profile"
+    ff_dir.mkdir()
+    ff_db = ff_dir / "places.sqlite"
+    with sqlite3.connect(ff_db) as ff_conn:
+        ff_conn.executescript(
+            "CREATE TABLE moz_places (id INTEGER PRIMARY KEY, url TEXT, title TEXT, visit_count INTEGER, last_visit_date INTEGER);"
+            "CREATE TABLE moz_bookmarks (id INTEGER PRIMARY KEY, type INTEGER, fk INTEGER, title TEXT, dateAdded INTEGER);"
+            f"INSERT INTO moz_places VALUES (1, '{url}/ff-bm', 'FF Bookmark', 1, 1700000000000000);"
+            f"INSERT INTO moz_places VALUES (2, '{url}/ff-hist', 'FF History', 3, 1700000100000000);"
+            "INSERT INTO moz_places VALUES (3, 'javascript:alert(1)', 'Evil', 5, 1700000200000000);"
+            "INSERT INTO moz_bookmarks VALUES (1, 1, 1, 'FF Bookmark Title', 1700000000000000);"
+            "INSERT INTO moz_bookmarks VALUES (2, 1, 3, 'Evil BM', 1700000200000000);"
+        )
+    keys(f":import firefox {ff_db}\n")
+    wait_for(lambda: f"{url}/ff-bm" in rows("bookmarks") and f"{url}/ff-hist" in rows("history"),
+             ":import firefox imported http(s) bookmark and history")
+    if "javascript:alert(1)" in rows("bookmarks") or "javascript:alert(1)" in rows("history"):
+        raise AssertionError("unsafe scheme leaked during Firefox import")
+    keys(f":import firefox {ff_db}\n")
+    time.sleep(0.2)
+    if rows("history").count(f"{url}/ff-hist") != 1:
+        raise AssertionError("re-running :import firefox duplicated history")
+    print("PASS :import firefox (snapshot copy, unsafe filter, idempotent)")
+
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and not cmd_history() and rows("bookmarks"),
              ":history clear wiped visits and command history while keeping bookmarks")

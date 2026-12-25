@@ -476,6 +476,7 @@ pub enum HostEffect {
     ListMarks,
     DeleteMarks(String),
     ListJumps,
+    ImportFirefox(Option<String>),
     NewTab {
         url: Option<String>,
         container: Option<ContainerId>,

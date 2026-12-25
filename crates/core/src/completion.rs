@@ -76,6 +76,7 @@ pub(crate) fn complete<'a>(
     let values: &[&str] = match (cmd, before.trim().to_ascii_lowercase().as_str()) {
         (Builtin::Clear, "") => &["history", "cookies", "cache", "session", "all"],
         (Builtin::Cache | Builtin::Cookies | Builtin::History | Builtin::Session, "") => &["clear"],
+        (Builtin::Import, "") => &["firefox"],
         (Builtin::Js, "") => &["on", "off"],
         (Builtin::Shield, "") => &["on", "off", "toggle", "update"],
         (Builtin::Zoom, "") => &["in", "out", "reset"],

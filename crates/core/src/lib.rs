@@ -5,6 +5,7 @@ pub mod config;
 pub mod defaults;
 pub mod downloads;
 pub mod filters;
+pub mod firefox;
 pub mod fs_sec;
 pub mod fuzzy;
 pub mod highlights;
@@ -26,6 +27,7 @@ pub use config::{ContainerDirs, ContainerError, ContainerId, CookiePolicy, Optio
 pub use defaults::load_firefox_defaults;
 pub use downloads::{sanitize_filename, unique_download_path};
 pub use filters::{STARTER_FILTERS_JSON, UrlOrigin, host_from_url, origin_from_url, parse_origin};
+pub use firefox::{FirefoxImport, ImportedEntry, read_firefox_places, resolve_firefox_places_path};
 pub use fs_sec::{current_euid, is_trusted_unix_dir_mode, is_trusted_unix_mode, set_unix_mode_nofollow};
 pub use fuzzy::{PickerItem, PickerKind, PickerMatch, PickerSource, fuzzy_score, rank_picker_items};
 pub use highlights::{Highlight, Highlights, VALID_HIGHLIGHT_GROUPS};
