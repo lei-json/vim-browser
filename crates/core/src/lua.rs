@@ -663,6 +663,7 @@ impl BrowserRuntime {
             ParsedCommand::ToggleSpellcheck => self.push_effect(HostEffect::ToggleSpellcheck),
             ParsedCommand::ToggleMute => self.push_effect(HostEffect::ToggleMute),
             ParsedCommand::TogglePlayback => self.push_effect(HostEffect::TogglePlayback),
+            ParsedCommand::Hibernate => self.push_effect(HostEffect::Hibernate),
             ParsedCommand::TogglePin => self.push_effect(HostEffect::TogglePin),
             ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
             ParsedCommand::Password(mode) => self.push_effect(HostEffect::Password(mode)),
@@ -912,6 +913,7 @@ impl BrowserRuntime {
                     "encrypted_media_enabled" => Value::Boolean(o.encrypted_media_enabled),
                     "strip_cross_origin_referer" => Value::Boolean(o.strip_cross_origin_referer),
                     "clear_data_on_exit" => Value::Boolean(o.clear_data_on_exit),
+                    "hibernate_after_secs" => Value::Integer(o.hibernate_after_secs.into()),
                     "restore_session" => Value::Boolean(o.restore_session),
                     "search_url_template" => {
                         Value::String(lua.create_string(&o.search_url_template)?)
@@ -1055,6 +1057,13 @@ impl BrowserRuntime {
                     "clear_data_on_exit" => {
                         state.options.clear_data_on_exit =
                             expect_bool(val, "clear_data_on_exit")?;
+                    }
+                    "hibernate_after_secs" => {
+                        let Value::Integer(seconds) = val else {
+                            return Err(mlua::Error::external("hibernate_after_secs must be an integer"));
+                        };
+                        state.options.hibernate_after_secs = u32::try_from(seconds)
+                            .map_err(|_| mlua::Error::external("hibernate_after_secs out of range"))?;
                     }
                     "restore_session" => {
                         state.options.restore_session = expect_bool(val, "restore_session")?;
@@ -1672,6 +1681,29 @@ mod tests {
             base.join("data"),
             base.join("cache"),
         )
+    }
+
+    #[test]
+    fn hibernation_is_opt_in_and_available_as_command_and_mapping() {
+        let paths = temp_paths("hibernate");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        assert_eq!(rt.options().hibernate_after_secs, 0);
+        assert_eq!(rt.complete_command("hib", &[], &[])[0].line, "hibernate");
+        assert_eq!(rt.run_command(":hibernate"), (Ok(()), vec![HostEffect::Hibernate]));
+        assert!(rt.run_command(":hibernate current").1.is_empty());
+        rt.load_lua(r#"
+            b.opt.hibernate_after_secs = 60
+            assert(b.opt.hibernate_after_secs == 60)
+            b.keymap.set("n", "Z", "hibernate")
+        "#, "hibernate").unwrap();
+        assert_eq!(rt.options().hibernate_after_secs, 60);
+        let key = parse_key_seq("Z", " ").unwrap().0.pop().unwrap();
+        assert_eq!(rt.handle_key(Mode::Normal, key), (KeyHandleResult::Matched, vec![HostEffect::Hibernate]));
+        for bad in ["-1", "0.5", "true", "4294967296"] {
+            assert!(rt.load_lua(&format!("b.opt.hibernate_after_secs = {bad}"), "bad").is_err());
+            assert_eq!(rt.options().hibernate_after_secs, 60);
+        }
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 
     #[test]

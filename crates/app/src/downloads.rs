@@ -78,6 +78,13 @@ impl DownloadTracker {
         })
     }
 
+    pub fn has_active_download(&self, view: &webkit6::WebView) -> bool {
+        self.entries.borrow().iter().any(|entry| {
+            matches!(entry.status, DownloadStatus::Active(_))
+                && entry.handle.as_ref().and_then(|d| d.web_view()).as_ref() == Some(view)
+        })
+    }
+
     pub fn add_listener<F>(&self, callback: F) -> u64
     where
         F: Fn(bool, &str) + 'static,

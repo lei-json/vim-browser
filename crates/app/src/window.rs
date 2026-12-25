@@ -1,4 +1,5 @@
 mod command_menu;
+mod hibernation;
 mod sidebar_pages;
 
 use std::cell::{Cell, RefCell};
@@ -78,6 +79,7 @@ pub struct SessionCoordinator {
     all_sessions: RefCell<HashMap<ContainerId, NetworkSession>>,
     next_window_id: Cell<i64>,
     quitting: Cell<bool>,
+    hibernate_timer: Cell<Option<glib::SourceId>>,
 }
 
 impl SessionCoordinator {
@@ -88,6 +90,7 @@ impl SessionCoordinator {
             all_sessions: RefCell::new(HashMap::new()),
             next_window_id: Cell::new(1),
             quitting: Cell::new(false),
+            hibernate_timer: Cell::new(None),
         })
     }
 
@@ -243,11 +246,39 @@ struct Tab {
     id: u64,
     container: ContainerId,
     private: bool,
-    web_view: WebView,
-    ucm: UserContentManager,
+    page: Option<LivePage>,
+    background_since: Option<Instant>,
+    muted: bool,
     title: String,
     url: String,
-    applied_shield: Option<(bool, u64)>,
+}
+
+struct LivePage {
+    view: WebView,
+    ucm: UserContentManager,
+    applied_shield: (bool, u64),
+    non_get: bool,
+    checking: Cell<bool>,
+    waking: bool,
+}
+
+impl Tab {
+    fn view(&self) -> Option<WebView> {
+        self.page.as_ref().map(|p| p.view.clone())
+    }
+
+    fn with_view(&self) -> Option<(&Self, WebView)> {
+        Some((self, self.view()?))
+    }
+
+    fn update_shield(&mut self, enabled: bool, generation: u64) -> Option<UserContentManager> {
+        let page = self.page.as_mut()?;
+        if page.applied_shield == (enabled, generation) {
+            return None;
+        }
+        page.applied_shield = (enabled, generation);
+        Some(page.ucm.clone())
+    }
 }
 
 struct BrowserState {
@@ -667,7 +698,7 @@ pub fn open_window(
                 let mut st = state.borrow_mut();
                 set_mode(&mut st, Mode::Normal);
                 entry.set_text("");
-                let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                let wv = st.active_view();
                 (Rc::clone(&st.runtime), wv)
             };
             if let Some(wv) = wv {
@@ -694,7 +725,7 @@ pub fn open_window(
         find_entry.connect_activate(move |_| {
             let (wv, fc, links_only, has_query) = {
                 let mut st = state.borrow_mut();
-                let wv = st.tabs.get(st.active_index).map(|tab| tab.web_view.clone());
+                let wv = st.active_view();
                 let fc = wv.as_ref().and_then(WebViewExt::find_controller);
                 let links_only = st.find_links_only;
                 let has_query = !st.find_query.is_empty();
@@ -732,7 +763,7 @@ pub fn open_window(
                 let st = state.borrow();
                 (
                     Rc::clone(&st.sidebar),
-                    st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                    st.active_view(),
                 )
             };
             sidebar.close();
@@ -813,7 +844,7 @@ pub fn open_window(
                     let (picker, wv) = {
                         let mut st = state.borrow_mut();
                         set_mode(&mut st, Mode::Normal);
-                        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                        let wv = st.active_view();
                         (Rc::clone(&st.picker), wv)
                     };
                     picker.close();
@@ -915,7 +946,7 @@ pub fn open_window(
                             let mut st = state.borrow_mut();
                             let had_query = !st.sidebar.search_entry.text().is_empty();
                             set_mode(&mut st, Mode::Normal);
-                            let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+                            let wv = st.active_view();
                             (had_query, Rc::clone(&st.sidebar), wv)
                         };
                         if had_query {
@@ -1036,7 +1067,7 @@ pub fn open_window(
                             Key::Char('q') => {
                                 let wv = {
                                     let st = state.borrow();
-                                    st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+                                    st.active_view()
                                 };
                                 sidebar.close();
                                 if let Some(wv) = wv {
@@ -1056,7 +1087,7 @@ pub fn open_window(
                     if st.html5_fullscreen {
                         Some((
                             st.window.clone(),
-                            st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                            st.active_view(),
                         ))
                     } else {
                         None
@@ -1109,7 +1140,7 @@ pub fn open_window(
                         let st = state.borrow();
                         (
                             Rc::clone(&st.sidebar),
-                            st.tabs.get(st.active_index).map(|t| t.web_view.clone()),
+                            st.active_view(),
                         )
                     };
                     sidebar.close();
@@ -1450,7 +1481,8 @@ fn apply_zoom_for_tab(state: &Rc<RefCell<BrowserState>>, tab_id: u64, url: &str)
         };
         let is_private = tab.private || st.window_private;
         let zoom = zoom_for_url(&st.history, &st.private_zoom, is_private, url);
-        (tab.web_view.clone(), zoom)
+        let Some(view) = tab.view() else { return; };
+        (view, zoom)
     };
     if (wv.zoom_level() - zoom).abs() > ZOOM_EPSILON {
         wv.set_zoom_level(zoom);
@@ -1470,7 +1502,7 @@ fn save_and_apply_zoom(state: &Rc<RefCell<BrowserState>>, next: f64) {
             return;
         };
         let tab_private = active.private || st.window_private;
-        let active_wv = active.web_view.clone();
+        let Some(active_wv) = active.view() else { return; };
         let url = active_wv
             .uri()
             .map(|u| u.to_string())
@@ -1488,14 +1520,14 @@ fn save_and_apply_zoom(state: &Rc<RefCell<BrowserState>>, next: f64) {
                 if idx == st.active_index || (tab.private || st.window_private) != tab_private {
                     continue;
                 }
-                let tab_url = tab
-                    .web_view
+                let Some(view) = tab.view() else { continue; };
+                let tab_url = view
                     .uri()
                     .map(|u| u.to_string())
                     .filter(|u| !u.is_empty())
                     .unwrap_or_else(|| tab.url.clone());
                 if host_from_url(&tab_url).as_deref() == Some(host_str) {
-                    targets.push(tab.web_view.clone());
+                    targets.push(view);
                 }
             }
         }
@@ -1675,7 +1707,7 @@ fn disable_live_js_permissions(state: &Rc<RefCell<BrowserState>>, private_only: 
         st.tabs
             .iter()
             .filter(|tab| tab.private == private_only)
-            .map(|tab| tab.web_view.clone())
+            .filter_map(Tab::view)
             .collect()
     };
     for wv in webviews {
@@ -1691,7 +1723,7 @@ fn reset_live_zoom(state: &Rc<RefCell<BrowserState>>, private_only: bool) {
         st.tabs
             .iter()
             .filter(|tab| (tab.private || st.window_private) == private_only)
-            .map(|tab| tab.web_view.clone())
+            .filter_map(Tab::view)
             .collect()
     };
     for wv in webviews {
@@ -1927,6 +1959,46 @@ fn session_for(
     (session, true)
 }
 
+impl LivePage {
+    fn new(view: &WebView, ucm: UserContentManager, applied_shield: (bool, u64)) -> Self {
+        Self {
+            view: view.clone(),
+            ucm,
+            applied_shield,
+            non_get: false,
+            checking: Cell::new(false),
+            waking: false,
+        }
+    }
+}
+
+fn create_page(
+    st: &mut BrowserState,
+    id: u64,
+    container: &ContainerId,
+    private: bool,
+    url: &str,
+) -> LivePage {
+    let (session, is_new) = session_for(st, container, private);
+    if is_new {
+        st.downloads.hook_session(&session, private, (!private).then(|| container.clone()));
+    }
+    let opts = st.runtime.options();
+    let ucm = UserContentManager::new();
+    let view = WebView::builder().network_session(&session).user_content_manager(&ucm).build();
+    view.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
+    let js = js_enabled_for_url(&opts, &st.history, &st.private_permissions, private, url);
+    configure_webview_settings(&view, &opts, js, false);
+    let zoom = zoom_for_url(&st.history, &st.private_zoom, private, url);
+    if (view.zoom_level() - zoom).abs() > ZOOM_EPSILON {
+        view.set_zoom_level(zoom);
+    }
+    let enabled = shield_enabled_for_url(&st.runtime, &st.history, url);
+    st.filters.apply_to_ucm(&ucm, enabled);
+    st.stack.add_named(&view, Some(&format!("tab-{id}")));
+    LivePage::new(&view, ucm, (enabled, st.filters.generation()))
+}
+
 fn add_tab(
     state: &Rc<RefCell<BrowserState>>,
     url: Option<String>,
@@ -1947,19 +2019,7 @@ fn add_tab_with_options(
     if focus {
         clear_link_find_if_active(state);
     }
-    let (
-        tab_id,
-        web_view,
-        ucm,
-        filters,
-        downloads,
-        session,
-        is_new_session,
-        shield_enabled,
-        target_url,
-        tab_private,
-        cid,
-    ) = {
+    let (tab_id, web_view, target_url) = {
         let mut st = state.borrow_mut();
         if let Some(opener_id) = popup_opener {
             let per_tab = st.popup_counts.get(&opener_id).copied().unwrap_or(0);
@@ -1977,14 +2037,7 @@ fn add_tab_with_options(
         }
         let tab_private = private || st.window_private;
         let cid = container.unwrap_or_else(|| st.active_container.clone());
-        let (session, is_new_session) = session_for(&mut st, &cid, tab_private);
         let opts = st.runtime.options();
-        let ucm = UserContentManager::new();
-        let web_view = WebView::builder()
-            .network_session(&session)
-            .user_content_manager(&ucm)
-            .build();
-        web_view.set_background_color(&gtk4::gdk::RGBA::new(0.0, 0.0, 0.0, 1.0));
         let raw_target = url.unwrap_or_else(|| opts.home_url.clone());
         let candidate_target = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
         let blocked_target = should_block_navigation("", &candidate_target);
@@ -1993,35 +2046,19 @@ fn add_tab_with_options(
         } else {
             candidate_target
         };
-        let js_enabled = js_enabled_for_url(
-            &opts,
-            &st.history,
-            &st.private_permissions,
-            tab_private,
-            &target_url,
-        );
-        configure_webview_settings(&web_view, &opts, js_enabled, false);
-        let initial_zoom = zoom_for_url(&st.history, &st.private_zoom, tab_private, &target_url);
-        if (web_view.zoom_level() - initial_zoom).abs() > ZOOM_EPSILON {
-            web_view.set_zoom_level(initial_zoom);
-        }
-        let shield_enabled = shield_enabled_for_url(&st.runtime, &st.history, &target_url);
-        let filters = Rc::clone(&st.filters);
-        let filter_gen = filters.generation();
-        let downloads = Rc::clone(&st.downloads);
-        let stack_name = format!("tab-{tab_id}");
-        st.stack.add_named(&web_view, Some(&stack_name));
+        let page = create_page(&mut st, tab_id, &cid, tab_private, &target_url);
+        let web_view = page.view.clone();
         st.tabs.push(Tab {
             navigation: Navigation::default(),
             pinned: false,
             id: tab_id,
-            container: cid.clone(),
+            container: cid,
             private: tab_private,
-            web_view: web_view.clone(),
-            ucm: ucm.clone(),
+            page: Some(page),
+            background_since: None,
+            muted: false,
             title: "New Tab".to_string(),
             url: target_url.clone(),
-            applied_shield: Some((shield_enabled, filter_gen)),
         });
         if focus {
             let idx = st.tabs.len() - 1;
@@ -2040,25 +2077,9 @@ fn add_tab_with_options(
         } else if popup_opener.is_some() && !focus {
             set_status(&st, "Opened popup in background (no user gesture)");
         }
-        (
-            tab_id,
-            web_view,
-            ucm,
-            filters,
-            downloads,
-            session,
-            is_new_session,
-            shield_enabled,
-            target_url,
-            tab_private,
-            cid,
-        )
+        (tab_id, web_view, target_url)
     };
 
-    if is_new_session {
-        downloads.hook_session(&session, tab_private, (!tab_private).then_some(cid));
-    }
-    filters.apply_to_ucm(&ucm, shield_enabled);
     wire_tab_signals(state, tab_id, &web_view);
     web_view.load_uri(&target_url);
     if focus {
@@ -2084,6 +2105,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
         ucm.add_script(&webkit6::UserScript::for_world(
             r#"(() => {
+              window.__vimBrowserEdited = false;
+              window.addEventListener("input", () => { window.__vimBrowserEdited = true; },
+                  {capture: true, once: true});
               let timer;
               window.addEventListener("scroll", () => {
                 if (!timer) timer = setTimeout(() => {
@@ -2173,11 +2197,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
                     tab.url = uri.clone();
                     tab_title = tab.title.clone();
-                    let next_shield = (enabled, filter_gen);
-                    if tab.applied_shield != Some(next_shield) {
-                        tab.applied_shield = Some(next_shield);
-                        ucm = Some(tab.ucm.clone());
-                    }
+                    ucm = tab.update_shield(enabled, filter_gen);
                 }
                 if is_active_tab(&st, tab_id) {
                     set_status_buffer(&st, &tab_title, &uri);
@@ -2238,16 +2258,13 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     let filter_gen = st.filters.generation();
                     let filters = Rc::clone(&st.filters);
                     let ucm = st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|tab| {
+                        if tab.background_since.is_some() {
+                            tab.background_since = Some(Instant::now());
+                        }
                         if !uri.is_empty() {
                             tab.url = uri.clone();
                         }
-                        let next_shield = (enabled, filter_gen);
-                        if tab.applied_shield == Some(next_shield) {
-                            None
-                        } else {
-                            tab.applied_shield = Some(next_shield);
-                            Some(tab.ucm.clone())
-                        }
+                        tab.update_shield(enabled, filter_gen)
                     });
                     let shield = ucm.map(|manager| (filters, manager, enabled));
                     (cancel_hints, shield)
@@ -2273,29 +2290,26 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             }
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let title = wv.title().map(|t| t.to_string()).unwrap_or_default();
-            let scroll = state.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id)
-                .and_then(|t| t.navigation.restore_y.take());
-            if let Some(y) = scroll {
-                eval_isolated_js(wv, &format!("window.scrollTo(0, {y})"), |_| {});
-            }
-            let (rt, history, private) = {
-                let Ok(mut st) = state.try_borrow_mut() else {
-                    return;
-                };
-                let mut is_priv = st.window_private;
-                if let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.url = uri.clone();
-                    if !title.is_empty() {
-                        tab.title = title.clone();
-                    }
-                    is_priv = tab.private;
+            let (rt, history, private, scroll, resumed) = {
+                let Ok(mut st) = state.try_borrow_mut() else { return; };
+                let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else { return; };
+                let Some(page) = tab.page.as_mut().filter(|page| page.view == *wv) else { return; };
+                let scroll = tab.navigation.restore_y.take();
+                let resumed = std::mem::take(&mut page.waking) && scroll.is_some();
+                let private = tab.private;
+                tab.url = uri.clone();
+                if !title.is_empty() {
+                    tab.title = title.clone();
                 }
                 if is_active_tab(&st, tab_id) {
                     sync_runtime_tab(&st);
                 }
-                (Rc::clone(&st.runtime), Rc::clone(&st.history), is_priv)
+                (Rc::clone(&st.runtime), Rc::clone(&st.history), private, scroll, resumed)
             };
-            if !private && !uri.is_empty() && uri != "about:blank" {
+            if let Some(y) = scroll {
+                eval_isolated_js(wv, &format!("window.scrollTo(0, {y})"), |_| {});
+            }
+            if !private && !resumed && !uri.is_empty() && uri != "about:blank" {
                 let _ = history.record_visit(&uri, &title);
             }
             refresh_sidebar_if_open(&state);
@@ -2374,11 +2388,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                     id: new_tab_id,
                     container: container.clone(),
                     private,
-                    web_view: new_wv.clone(),
-                    ucm: ucm.clone(),
+                    page: Some(LivePage::new(&new_wv, ucm.clone(), (shield_enabled, filter_gen))),
+                    background_since: None,
+                    muted: false,
                     title: "New Tab".to_string(),
                     url: initial_uri.clone(),
-                    applied_shield: Some((shield_enabled, filter_gen)),
                 });
                 if is_gesture {
                     st.active_index = st.tabs.len() - 1;
@@ -2590,6 +2604,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let is_post = req
                 .http_method()
                 .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
+            if !is_new_window && !req.http_method().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
+                && let Ok(mut st) = state.try_borrow_mut()
+                && let Some(page) = st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| t.page.as_mut())
+            {
+                page.non_get = true;
+            }
             let loop_detected = if sanitized != uri_str
                 && let Ok(st) = state.try_borrow()
             {
@@ -2890,7 +2910,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     } else if let Some(wv) = state_ref
                         .try_borrow()
                         .ok()
-                        .and_then(|st| st.tabs.get(st.active_index).map(|t| t.web_view.clone()))
+                        .and_then(|st| st.active_view())
                     {
                         wv.load_uri(&target);
                         wv.grab_focus();
@@ -2945,7 +2965,9 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::ToggleMute => {
                 if let Some(view) = active_webview(state) {
                     view.set_is_muted(!view.is_muted());
-                    let st = state.borrow();
+                    let mut st = state.borrow_mut();
+                    let idx = st.active_index;
+                    st.tabs[idx].muted = view.is_muted();
                     rebuild_tab_strip(state, &st);
                     set_status(&st, if view.is_muted() { "Tab muted" } else { "Tab unmuted" });
                 }
@@ -2964,6 +2986,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     });
                 }
             }
+            HostEffect::Hibernate => hibernation::run(state, Duration::ZERO),
             HostEffect::TogglePin => {
                 let mut st = state.borrow_mut();
                 let active = st.active_index;
@@ -2991,7 +3014,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let target = st
                         .tabs
                         .get(st.active_index)
-                        .map(|tab| (tab.id, tab.web_view.clone()));
+                        .and_then(Tab::with_view).map(|(tab, view)| (tab.id, view));
                     target.and_then(|(tab_id, web_view)| {
                         let settings = WebViewExt::settings(&web_view);
                         if let Some(handler_id) = st.inspector_open.remove(&tab_id) {
@@ -3016,7 +3039,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                             let removed = if let Ok(mut st) = state_ref.try_borrow_mut() {
                                 let handler_id = st.inspector_open.remove(&tab_id);
                                 if let Some(tab) = st.tabs.iter().find(|t| t.id == tab_id)
-                                    && let Some(settings) = WebViewExt::settings(&tab.web_view)
+                                    && let Some(settings) = tab.view().and_then(|view| WebViewExt::settings(&view))
                                 {
                                     settings.set_enable_developer_extras(false);
                                 }
@@ -3055,7 +3078,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let st = state.borrow();
                     st.tabs
                         .get(st.active_index)
-                        .map(|t| (st.window.clone(), t.web_view.clone(), t.url.clone()))
+                        .and_then(Tab::with_view).map(|(t, view)| (st.window.clone(), view, t.url.clone()))
                 };
                 if let Some((win, wv, url)) = target {
                     if let Some(resource) = wv.main_resource() {
@@ -3087,11 +3110,11 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                 cancel_hints_if_active(state);
                 let target = {
                     let st = state.borrow();
-                    st.tabs.get(st.active_index).map(|tab| {
-                        let js_on = WebViewExt::settings(&tab.web_view)
+                    st.active_view().map(|view| {
+                        let js_on = WebViewExt::settings(&view)
                             .map(|s| s.enables_javascript())
                             .unwrap_or(true);
-                        (tab.web_view.clone(), js_on)
+                        (view, js_on)
                     })
                 };
                 let Some((wv, js_on)) = target else {
@@ -3198,7 +3221,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     let st = state.borrow();
                     st.tabs
                         .get(st.active_index)
-                        .map(|tab| (st.window.clone(), tab.web_view.clone()))
+                        .and_then(Tab::view).map(|view| (st.window.clone(), view))
                 };
                 if let Some((win, wv)) = target {
                     let op = PrintOperation::new(&wv);
@@ -3221,7 +3244,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     set_mode(&mut st, Mode::Find);
                     st.find_bar.set_visible(true);
                     let clear_wv = if prev_links && !links_only {
-                        st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+                        st.active_view()
                     } else {
                         None
                     };
@@ -3287,6 +3310,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         if let Some(context) = webkit6::WebContext::default() {
                             crate::configure_spellcheck(&context, opts.spellcheck);
                         }
+                        state.borrow().session_coord.schedule_hibernation(opts.hibernate_after_secs);
                         let hls = rt.highlights();
                         theme::apply_highlights(&hls);
                         let next_block = opts.block_enabled;
@@ -3307,7 +3331,8 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                             let tabs_to_update: Vec<_> = st
                                 .tabs
                                 .iter()
-                                .map(|tab| {
+                                .filter_map(Tab::with_view)
+                                .map(|(tab, view)| {
                                     let js_enabled = if next_js != prev_js {
                                         js_enabled_for_url(
                                             &opts,
@@ -3317,11 +3342,11 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                                             &tab.url,
                                         )
                                     } else {
-                                        WebViewExt::settings(&tab.web_view)
+                                        WebViewExt::settings(&view)
                                             .is_none_or(|s| s.enables_javascript())
                                     };
                                     let developer_extras = st.inspector_open.contains_key(&tab.id);
-                                    (tab.web_view.clone(), js_enabled, developer_extras)
+                                    (view, js_enabled, developer_extras)
                                 })
                                 .collect();
                             for (wv, js_enabled, developer_extras) in tabs_to_update {
@@ -3367,7 +3392,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     .and_then(|id| st.tabs.iter().find(|t| t.id == id))
                     .or_else(|| st.tabs.get(st.active_index));
                 if let Some(tab) = target
-                    && let Some(settings) = WebViewExt::settings(&tab.web_view)
+                    && let Some(settings) = tab.view().and_then(|view| WebViewExt::settings(&view))
                 {
                     set_js_enabled_on_settings(&settings, enabled);
                     set_status(
@@ -3437,30 +3462,29 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
             } else if st.active_index >= st.tabs.len() {
                 st.active_index = st.tabs.len() - 1;
             }
-            rebuild_tab_strip(state, &st);
-            sync_active_tab_ui(&mut st);
             None
         };
-        (stack, removed.web_view, removed_inspector_handler, close_window)
+        (stack, removed.page, removed_inspector_handler, close_window)
     };
-    let (stack, removed_wv, removed_inspector_handler, close_window) = outcome;
-    if let Some(handler_id) = removed_inspector_handler {
-        if let Some(inspector) = removed_wv.inspector() {
-            inspector.disconnect(handler_id);
-            inspector.close();
+    let (stack, removed_page, removed_inspector_handler, close_window) = outcome;
+    if let Some(page) = removed_page {
+        let removed_wv = page.view;
+        if let Some(handler_id) = removed_inspector_handler {
+            if let Some(inspector) = removed_wv.inspector() {
+                inspector.disconnect(handler_id);
+                inspector.close();
+            }
+            if let Some(settings) = WebViewExt::settings(&removed_wv) {
+                settings.set_enable_developer_extras(false);
+            }
         }
-        if let Some(settings) = WebViewExt::settings(&removed_wv) {
-            settings.set_enable_developer_extras(false);
-        }
+        stack.remove(&removed_wv);
     }
-    stack.remove(&removed_wv);
     if let Some(win) = close_window {
         persist_session(state);
         win.close();
     } else {
-        focus_active_webview(state);
-        refresh_sidebar_if_open(state);
-        persist_session(state);
+        show_selected_tab(state);
     }
 }
 
@@ -3472,12 +3496,11 @@ fn rebuild_tab_strip(state: &Rc<RefCell<BrowserState>>, st: &BrowserState) {
     for (idx, tab) in st.tabs.iter().enumerate() {
         let label = format_tab_label(idx, &tab.title, &tab.url, &tab.container, tab.private);
         let label = if tab.pinned { format!("[pin] {label}") } else { label };
-        let label = if tab.web_view.is_muted() {
-            format!("[muted] {label}")
-        } else if tab.web_view.is_playing_audio() {
-            format!("[audio] {label}")
-        } else {
-            label
+        let label = match &tab.page {
+            None => format!("[zzz] {label}"),
+            Some(_) if tab.muted => format!("[muted] {label}"),
+            Some(page) if page.view.is_playing_audio() => format!("[audio] {label}"),
+            _ => label,
         };
         let btn = Button::with_label(&label);
         btn.add_css_class("ws-tab");
@@ -3521,12 +3544,10 @@ fn sync_all_shields(state: &Rc<RefCell<BrowserState>>) {
         let rt = Rc::clone(&st.runtime);
         let history = Rc::clone(&st.history);
         let mut targets = Vec::new();
-        for tab in &mut st.tabs {
+        for tab in st.tabs.iter_mut().filter(|tab| tab.page.is_some()) {
             let enabled = shield_enabled_for_url(&rt, &history, &tab.url);
-            let next_shield = (enabled, filter_gen);
-            if tab.applied_shield != Some(next_shield) {
-                tab.applied_shield = Some(next_shield);
-                targets.push((tab.ucm.clone(), enabled));
+            if let Some(ucm) = tab.update_shield(enabled, filter_gen) {
+                targets.push((ucm, enabled));
             }
         }
         sync_shield_pill(&st);
@@ -3562,7 +3583,7 @@ fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
         let tab = st.tabs.get(st.active_index);
         let url = tab.map(|t| t.url.clone()).unwrap_or_default();
         let is_private = tab.is_some_and(|t| t.private) || st.window_private;
-        let wv = tab.map(|t| t.web_view.clone());
+        let wv = tab.and_then(Tab::view);
         let shield_disabled_file = st.runtime.paths().shield_disabled_file;
         (
             Rc::clone(&st.history),
@@ -3749,7 +3770,8 @@ fn dispatch_hint_filter(state: &Rc<RefCell<BrowserState>>) {
         let Some(tab) = st.tabs.get(st.active_index) else {
             return;
         };
-        let (tab_id, wv) = (tab.id, tab.web_view.clone());
+        let tab_id = tab.id;
+        let Some(wv) = tab.view() else { return; };
         st.hints_in_flight = true;
         (tab_id, wv, prefix, hint_gen)
     };
@@ -3792,12 +3814,12 @@ fn format_yanked_status(text: &str) -> String {
 fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
     let target = {
         let st = state.borrow();
-        st.tabs.get(st.active_index).map(|tab| {
-            let js_on = WebViewExt::settings(&tab.web_view)
+        st.tabs.get(st.active_index).and_then(Tab::with_view).map(|(tab, view)| {
+            let js_on = WebViewExt::settings(&view)
                 .map(|s| s.enables_javascript())
                 .unwrap_or(true);
-            let live_uri = tab.web_view.uri().map(|u| u.to_string()).unwrap_or_default();
-            (tab.id, tab.web_view.clone(), js_on, tab.url.clone(), live_uri)
+            let live_uri = view.uri().map(|u| u.to_string()).unwrap_or_default();
+            (tab.id, view, js_on, tab.url.clone(), live_uri)
         })
     };
     let Some((tab_id, wv, js_on, tab_url, live_uri)) = target else {
@@ -3918,7 +3940,7 @@ fn handle_hint_filter_result(
             return;
         }
         st.hints_in_flight = false;
-        let active_wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let active_wv = st.active_view();
         match outcome.as_deref() {
             Ok("click") => {
                 reset_hint_state(&mut st);
@@ -4045,7 +4067,7 @@ fn cancel_hints_if_active(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> 
         if st.mode == Mode::Hint {
             set_mode(&mut st, Mode::Normal);
         }
-        st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+        st.active_view()
     };
     if let Some(wv) = wv.as_ref() {
         clear_hints_on_webview(wv);
@@ -4071,7 +4093,8 @@ fn travel(state: &Rc<RefCell<BrowserState>>, direction: Direction) {
             None
         };
         if next.is_some() { nav.pending = Some(direction); }
-        (tab.web_view.clone(), target)
+        let Some(view) = tab.view() else { return; };
+        (view, target)
     };
     let native = view.back_forward_list().and_then(|list| {
         if forward { list.forward_item() } else { list.back_item() }
@@ -4123,6 +4146,13 @@ fn invalidate_password_lookup(st: &mut BrowserState) {
 }
 
 fn sync_active_tab_ui(st: &mut BrowserState) {
+    for (idx, tab) in st.tabs.iter_mut().enumerate() {
+        if idx == st.active_index {
+            tab.background_since = None;
+        } else {
+            tab.background_since.get_or_insert_with(Instant::now);
+        }
+    }
     st.command_menu.clear();
     invalidate_password_lookup(st);
     st.find_count_label.set_text("");
@@ -4158,9 +4188,14 @@ fn is_active_tab(st: &BrowserState, tab_id: u64) -> bool {
         .is_some_and(|t| t.id == tab_id)
 }
 
+impl BrowserState {
+    fn active_view(&self) -> Option<WebView> {
+        self.tabs.get(self.active_index).and_then(Tab::view)
+    }
+}
+
 fn active_webview(state: &Rc<RefCell<BrowserState>>) -> Option<WebView> {
-    let st = state.borrow();
-    st.tabs.get(st.active_index).map(|t| t.web_view.clone())
+    state.borrow().active_view()
 }
 
 fn save_active_page(state: &Rc<RefCell<BrowserState>>) {
@@ -4169,7 +4204,7 @@ fn save_active_page(state: &Rc<RefCell<BrowserState>>) {
         let downloads_dir = st.runtime.paths().downloads_dir;
         st.tabs
             .get(st.active_index)
-            .map(|t| (t.web_view.clone(), t.url.clone(), t.title.clone(), downloads_dir))
+            .and_then(Tab::with_view).map(|(t, view)| (view, t.url.clone(), t.title.clone(), downloads_dir))
     };
     let Some((wv, url, title, downloads_dir)) = target else {
         set_status(&state.borrow(), "No active tab");
@@ -4232,7 +4267,7 @@ fn clear_link_find_if_active(state: &Rc<RefCell<BrowserState>>) {
         if !st.find_links_only {
             return;
         }
-        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let wv = st.active_view();
         reset_link_find_state(&mut st);
         if st.mode == Mode::Find {
             st.find_bar.set_visible(false);
@@ -4261,16 +4296,11 @@ fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_p
         if query.is_empty() {
             st.find_count_label.set_text("");
         }
-        let tab_info = st.tabs.get(st.active_index).map(|tab| {
-            let js_on = WebViewExt::settings(&tab.web_view)
+        let tab_info = st.tabs.get(st.active_index).and_then(Tab::with_view).map(|(tab, view)| {
+            let js_on = WebViewExt::settings(&view)
                 .map(|s| s.enables_javascript())
                 .unwrap_or(true);
-            (
-                tab.id,
-                tab.web_view.clone(),
-                tab.web_view.find_controller(),
-                js_on,
-            )
+            (tab.id, view.clone(), view.find_controller(), js_on)
         });
         (links_only, prev_links && force_full_page, tab_info)
     };
@@ -4329,7 +4359,7 @@ fn step_find(state: &Rc<RefCell<BrowserState>>, delta: i32) {
         let st = state.borrow();
         st.tabs
             .get(st.active_index)
-            .map(|tab| (st.find_links_only, tab.web_view.clone(), tab.web_view.find_controller()))
+            .and_then(Tab::view).map(|view| (st.find_links_only, view.clone(), view.find_controller()))
     };
     let Some((links_only, wv, fc)) = target else {
         return;
@@ -4365,18 +4395,17 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
         };
         let (win, tab_info) = {
             let st = state.borrow();
-            let tab_info = st.tabs.get(st.active_index).map(|t| {
-                let js_on = WebViewExt::settings(&t.web_view)
+            let tab_info = st.tabs.get(st.active_index).and_then(Tab::with_view).map(|(t, view)| {
+                let js_on = WebViewExt::settings(&view)
                     .map(|s| s.enables_javascript())
                     .unwrap_or(true);
-                let live_url = t
-                    .web_view
+                let live_url = view
                     .uri()
                     .map(|u| u.to_string())
                     .unwrap_or_else(|| t.url.clone());
                 let secure = is_secure_for_autofill(&live_url);
                 let expected_origin = origin_from_url(&live_url);
-                (t.web_view.clone(), js_on, secure, expected_origin)
+                (view, js_on, secure, expected_origin)
             });
             (st.window.clone(), tab_info)
         };
@@ -4508,7 +4537,8 @@ fn handle_password_command(state: &Rc<RefCell<BrowserState>>, mode: PasswordMode
 
 fn lookup_target(st: &BrowserState, request: &passwords::Lookup) -> Option<WebView> {
     let tab = st.tabs.get(st.active_index)?;
-    let live = tab.web_view.uri()?;
+    let view = tab.view()?;
+    let live = view.uri()?;
     if tab.id != request.tab_id
         || st.password_generation != request.generation
         || origin_from_url(&tab.url).as_deref() != Some(&request.origin)
@@ -4516,7 +4546,7 @@ fn lookup_target(st: &BrowserState, request: &passwords::Lookup) -> Option<WebVi
     {
         return None;
     }
-    Some(tab.web_view.clone())
+    Some(view)
 }
 
 fn confirm_login_save(
@@ -4933,27 +4963,31 @@ fn switch_to_tab_with(
 ) {
     cancel_hints_if_active(state);
     clear_link_find_if_active(state);
-    let switched = {
+    {
         let mut st = state.borrow_mut();
-        if st.tabs.is_empty() {
-            false
-        } else {
-            let idx = target_idx(st.active_index, st.tabs.len());
-            if idx < st.tabs.len() {
-                st.active_index = idx;
-                rebuild_tab_strip(state, &st);
-                sync_active_tab_ui(&mut st);
-                true
-            } else {
-                false
-            }
-        }
-    };
-    if switched {
-        focus_active_webview(state);
-        refresh_sidebar_if_open(state);
-        persist_session(state);
+        if st.tabs.is_empty() { return; }
+        let idx = target_idx(st.active_index, st.tabs.len());
+        if idx >= st.tabs.len() { return; }
+        st.active_index = idx;
     }
+    show_selected_tab(state);
+}
+
+fn show_selected_tab(state: &Rc<RefCell<BrowserState>>) {
+    let wake = {
+        let mut st = state.borrow_mut();
+        let wake = hibernation::wake_selected(&mut st);
+        rebuild_tab_strip(state, &st);
+        sync_active_tab_ui(&mut st);
+        wake
+    };
+    if let Some((id, view, url)) = wake {
+        wire_tab_signals(state, id, &view);
+        view.load_uri(&url);
+    }
+    focus_active_webview(state);
+    refresh_sidebar_if_open(state);
+    persist_session(state);
 }
 
 fn spawn_browser_window(state: &Rc<RefCell<BrowserState>>, private: bool) {
@@ -5014,7 +5048,7 @@ fn open_command_bar(state: &Rc<RefCell<BrowserState>>, prefill: &str, select_fro
 fn close_find_bar(state: &Rc<RefCell<BrowserState>>, clear_command_if_focused: bool) {
     let (fc, was_links_only, wv) = {
         let mut st = state.borrow_mut();
-        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let wv = st.active_view();
         let focus = GtkWindowExt::focus(&st.window);
         let (fc, was_links_only) = if !clear_command_if_focused || entry_focused_by(&st.find_entry, focus.as_ref()) {
             let was_links = st.find_links_only;
@@ -5057,7 +5091,7 @@ fn navigate_active_tab_checked(
         let tab = st.tabs.get(st.active_index);
         (
             tab.map(|t| t.url.clone()).unwrap_or_default(),
-            tab.map(|t| t.web_view.clone()),
+            tab.and_then(Tab::view),
         )
     };
     if should_block_navigation(&cur_url, target) {
@@ -5623,7 +5657,7 @@ fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
     let (closing, sidebar, wv) = {
         let st = state.borrow();
         let closing = st.sidebar.is_visible() && st.sidebar.active_kind() == Some(kind);
-        let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
+        let wv = st.active_view();
         (closing, Rc::clone(&st.sidebar), wv)
     };
     if closing {

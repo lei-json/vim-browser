@@ -143,6 +143,7 @@ fn main() {
     let filters: Rc<RefCell<Option<Rc<blocking::FilterManager>>>> = Rc::new(RefCell::new(None));
     let session_coord = window::SessionCoordinator::new();
     session_coord.schedule_filter_updates();
+    session_coord.schedule_hibernation(runtime.options().hibernate_after_secs);
     let session_restored = Rc::new(Cell::new(false));
     let web_context_configured = Rc::new(Cell::new(false));
     let app = Application::builder().application_id(APP_ID).build();

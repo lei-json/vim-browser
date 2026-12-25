@@ -56,6 +56,7 @@ pub enum ParsedCommand {
     ToggleSpellcheck,
     ToggleMute,
     TogglePlayback,
+    Hibernate,
     TogglePin,
     DevTools,
     Password(PasswordMode),
@@ -120,6 +121,7 @@ builtin_commands! {
     Find => "find", "Find text on the page";
     Forward => "forward", "Go forward";
     HardReload => "hardreload", "Reload without cache";
+    Hibernate => "hibernate", "Unload idle background tabs";
     History => "history", "Show history or clear visits";
     Js => "js", "Control JavaScript for this site";
     Map => "map", "Create a key binding";
@@ -418,6 +420,11 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         Builtin::Mute => Err(CommandParseError::InvalidArg { cmd: "mute", detail: "expected no arguments".into() }),
         Builtin::Play if rest.is_empty() => Ok(ParsedCommand::TogglePlayback),
         Builtin::Play => Err(CommandParseError::InvalidArg { cmd: "play", detail: "expected no arguments".into() }),
+        Builtin::Hibernate if rest.is_empty() => Ok(ParsedCommand::Hibernate),
+        Builtin::Hibernate => Err(CommandParseError::InvalidArg {
+            cmd: "hibernate",
+            detail: "expected no arguments".into(),
+        }),
         Builtin::Pin if rest.is_empty() => Ok(ParsedCommand::TogglePin),
         Builtin::Pin => Err(CommandParseError::InvalidArg { cmd: "pin", detail: "expected no arguments".into() }),
         Builtin::DevTools => {

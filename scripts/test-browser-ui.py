@@ -22,7 +22,38 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Page(BaseHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/submitted":
+            self.send_error(404)
+            return
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b"""<script>document.addEventListener("visibilitychange", () => {
+            if (!document.hidden) fetch("/post-kept");
+        });</script>""")
+
     def do_GET(self):
+        if self.path == "/post-kept":
+            self.server.post_kept.set()
+        if self.path == "/pin-kept":
+            self.server.pin_kept.set()
+        if self.path == "/watch":
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.server.watching.set()
+            try:
+                while True:
+                    self.wfile.write(b": ping\n\n")
+                    time.sleep(.05)
+            except ConnectionError:
+                self.server.disconnected.set()
+            return
+        if self.path == "/draft-kept":
+            self.server.draft_kept.set()
         if self.path == "/sample.pdf":
             buf = io.BytesIO()
             surface = cairo.PDFSurface(buf, 300, 300)
@@ -58,7 +89,29 @@ class Page(BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/html")
         self.end_headers()
         if self.path == "/long":
-            self.wfile.write(b'<!doctype html><div style="height:5000px"></div><script>const t=setInterval(()=>{if(scrollY>500){clearInterval(t);fetch("/scrolled")}},100)</script>')
+            self.wfile.write(b'<!doctype html><div style="height:5000px"></div><script>window.stream=new EventSource("/watch");const t=setInterval(()=>{if(scrollY>500){clearInterval(t);fetch("/scrolled")}},100)</script>')
+            return
+        if self.path == "/submit":
+            self.wfile.write(b'<form action="/submitted" method="post"><input name="test" value="data"></form><script>setTimeout(() => document.forms[0].submit(), 100)</script>')
+            return
+        if self.path == "/protected":
+            self.wfile.write(b"""<script>
+                let hidden = false;
+                document.addEventListener("visibilitychange", () => {
+                    if (document.hidden) hidden = true;
+                    else if (hidden) fetch("/pin-kept");
+                });
+            </script>""")
+            return
+        if self.path == "/draft":
+            self.wfile.write(b"""<textarea></textarea><script>
+                const draft = document.querySelector("textarea");
+                draft.value = "unsent";
+                document.addEventListener("visibilitychange", () => {
+                    if (!document.hidden && draft.value === "unsent") fetch("/draft-kept");
+                });
+            </script>""")
+            return
         if self.path == "/private":
             self.wfile.write(b'<script>window.onload=()=>fetch("/private-ready")</script>')
         if self.path == "/book":
@@ -109,6 +162,11 @@ def run(stack, home):
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
     server.cookies = []
     server.scrolled = threading.Event()
+    server.watching = threading.Event()
+    server.disconnected = threading.Event()
+    server.draft_kept = threading.Event()
+    server.pin_kept = threading.Event()
+    server.post_kept = threading.Event()
     server.intercepted = threading.Event()
     server.filled = threading.Event()
     server.play = threading.Event()
@@ -326,6 +384,57 @@ esac
     wait_for(lambda: url + "/long" in rows("history"), "long page loaded")
     keys("G")
     wait_for(server.scrolled.is_set, "Vim G reached the bottom")
+    wait_for(server.watching.is_set, "long page opened a live connection")
+    keys(f":tabnew {url}/protected\n")
+    wait_for(lambda: url + "/protected" in rows("history"), "pinnable page loaded")
+    keys(f":pin\n:tabnew {url}/submit\n")
+    wait_for(lambda: url + "/submitted" in rows("history"), "POST response loaded")
+    keys(f":tabnew {url}/draft\n")
+    wait_for(lambda: url + "/draft" in rows("history"), "unsent draft loaded")
+    keys(f":tabnew {url}/foreground\n")
+    wait_for(lambda: url + "/foreground" in rows("history"), "foreground tab loaded")
+    if server.disconnected.is_set():
+        raise AssertionError("background page unloaded before hibernation")
+    server.scrolled.clear()
+    server.watching.clear()
+    keys(":hib\t\n")
+    wait_for(server.disconnected.is_set, "hibernate released the background page before selection")
+    if server.watching.is_set() or len(tabs()) != 5 or tabs()[-1] != (url + "/foreground", 1):
+        raise AssertionError("hibernation reloaded a page or changed tab selection")
+    keys("gt")
+    wait_for(server.pin_kept.is_set, "hibernate kept the pinned page live")
+    keys("gt")
+    wait_for(lambda: server.watching.is_set() and server.scrolled.is_set(),
+             "gt woke the page and restored its scroll position")
+    wait_for(lambda: rows("history").count(url + "/long") == 1 and tabs()[1] == (url + "/long", 1),
+             "wake preserved the tab position without a duplicate visit")
+    keys("gt")
+    wait_for(server.post_kept.is_set, "hibernate preserved the POST response without replay")
+    keys(":tabclose\n")
+    wait_for(server.draft_kept.is_set, "hibernate kept the unsent draft alive")
+    keys(":tabclose\n:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/protected", 0), (url + "/long", 1)], "protected tab remained pinned")
+    keys("gt:pin\n:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)], "original tab remained after hibernation")
+    server.disconnected.clear()
+    server.watching.clear()
+    server.scrolled.clear()
+    with (config / "init.lua").open("a") as lua:
+        lua.write("b.opt.hibernate_after_secs = 1\n")
+    keys(f":source\n:tabnew {url}/timer\n")
+    wait_for(server.disconnected.is_set, "reloading config enabled idle hibernation")
+    keys(":tabclose\n")
+    wait_for(lambda: server.watching.is_set() and server.scrolled.is_set(),
+             "closing the foreground tab woke its sleeping neighbor")
+    keys(":back\n")
+    wait_for(lambda: tabs() == [(url + "/sample.pdf", 1)], "back navigation worked after wake")
+    server.scrolled.clear()
+    server.watching.clear()
+    keys(":forward\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)] and server.watching.is_set(),
+             "forward navigation worked after wake")
+    keys("G")
+    wait_for(server.scrolled.is_set, "page scrolled after resumed navigation")
     time.sleep(.3)
     keys(":pin\n:q\n")
     if app.wait(timeout=8) != 0:
