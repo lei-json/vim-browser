@@ -156,6 +156,11 @@ impl HistoryStore {
                 visited_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_history_visited_at ON history(visited_at DESC);
+            CREATE TABLE IF NOT EXISTS command_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                cmd TEXT NOT NULL UNIQUE,
+                run_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS bookmarks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 url TEXT NOT NULL UNIQUE,
@@ -567,9 +572,42 @@ impl HistoryStore {
         Ok(())
     }
 
+    pub fn record_command(&self, raw: &str) -> Result<()> {
+        const MAX_CMD_LEN: usize = 2048;
+        const MAX_COMMANDS: i64 = 500;
+        let cmd = raw.trim().strip_prefix(':').unwrap_or(raw.trim()).trim();
+        if cmd.is_empty()
+            || cmd.len() > MAX_CMD_LEN
+            || cmd.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            return Ok(());
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM command_history WHERE cmd = ?1", params![cmd])?;
+        tx.execute(
+            "INSERT INTO command_history (cmd, run_at) VALUES (?1, ?2)",
+            params![cmd, unix_now()],
+        )?;
+        tx.execute(
+            "DELETE FROM command_history WHERE id NOT IN (SELECT id FROM command_history ORDER BY id DESC LIMIT ?1)",
+            params![MAX_COMMANDS],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn recent_commands(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT cmd FROM command_history ORDER BY id DESC LIMIT ?1")?;
+        let rows = stmt.query_map(params![limit as i64], |row| row.get(0))?;
+        rows.collect()
+    }
+
     pub fn clear_history(&self) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM history", [])?;
+        tx.execute("DELETE FROM command_history", [])?;
         tx.execute("UPDATE session_tabs SET navigation = NULL", [])?;
         tx.commit()?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
@@ -1029,5 +1067,28 @@ mod tests {
                 .any(|w| w == b"secret-sentinel")
         );
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn records_dedupes_caps_and_clears_command_history() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        store.record_command(":open https://a.example").unwrap();
+        store.record_command("bookmarks").unwrap();
+        store.record_command("open https://a.example").unwrap();
+        store.record_command("   ").unwrap();
+        store.record_command("bad\ncmd").unwrap();
+        store.record_command(&"x".repeat(2049)).unwrap();
+        assert_eq!(
+            store.recent_commands(10).unwrap(),
+            vec!["open https://a.example", "bookmarks"]
+        );
+        for i in 0..505 {
+            store.record_command(&format!("cmd-{i}")).unwrap();
+        }
+        let all = store.recent_commands(600).unwrap();
+        assert_eq!(all.len(), 500);
+        assert_eq!(all[0], "cmd-504");
+        store.clear_history().unwrap();
+        assert!(store.recent_commands(10).unwrap().is_empty());
     }
 }

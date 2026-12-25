@@ -72,6 +72,8 @@ No match is selected initially. Pressing Enter on `:clear ` leaves browsing data
 
 Use `o`, `:open` or `:tabnew` to match bookmark titles, URLs and recent history. Press Enter without choosing a match to open or search for your original text. Type `!` to complete a configured search shortcut. Suggestions stay local. Private tabs and windows skip saved pages and container names.
 
+In `:` command mode, `Up` and `Down` cycle command history (matching the typed prefix when non-empty and restoring your draft past the newest entry), and `Ctrl-R` opens reverse substring search across prior commands (`Ctrl-R`/`Down`/`Tab`/`Ctrl-N` cycle older matches, `Ctrl-Y` accepts into the command line, `Enter` executes the highlighted match, `Ctrl-E` restores your input). Normal command history persists in `history.sqlite3` (up to 500 entries) and is cleared by `:history clear` and `:clear all`. Private tabs and windows keep command history in memory only and clear it when the last private tab closes or on `:clear all` in a private window.
+
 ## Passwords and one-time codes
 
 Autofill skips fields marked `new-password` or `one-time-code`. It checks the main page first, then up to 32 direct, visible same-origin login frames. It skips sandboxed and srcdoc frames. Open an external login provider in its own tab.

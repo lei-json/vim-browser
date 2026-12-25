@@ -228,12 +228,15 @@ esac
     def rows(table):
         return [r[0] for r in conn.execute(f"SELECT url FROM {table}")]
 
+    def keyval(code, modifiers=0):
+        for event in (7, 8):
+            ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, code, modifiers))
+        time.sleep(.015)
+
     def keys(sequence, modifiers=0):
         for ch in sequence:
             key = {"\t": 65289, "\n": 65293, "\x1b": 65307}.get(ch, ord(ch))
-            for event in (7, 8):
-                ws.send_binary(struct.pack(">5i", event, 0, int(time.monotonic()*1000) % 2**31, key, modifiers | int(ch.isupper())))
-            time.sleep(.015)
+            keyval(key, modifiers | int(ch.isupper()))
 
     wait_for(lambda: url + "/start" in rows("history"), "startup page loaded")
     wait_for(lambda: server.cookies == [None], "cookie policy works on the first page with shields off")
@@ -517,8 +520,43 @@ esac
     wait_for(lambda: tabs() == [(url + "/long", 1)], "returned to /long tab")
     print("PASS vim marks (local, global, reopen+scroll, ``, :marks, :delmarks, private isolation)")
 
+    def cmd_history():
+        return [r[0] for r in conn.execute("SELECT cmd FROM command_history ORDER BY id DESC")]
+
+    # Command history: Up/Down prefix recall, draft restore, Ctrl-R reverse search, private isolation.
+    wait_for(lambda: "pin" in cmd_history() and "delmarks aABC" in cmd_history(),
+             "normal commands persisted to command_history")
+    keys(":")
+    keyval(65362)  # Up -> recalls most recent ("tabclose")
+    keyval(65364)  # Down -> restores empty draft
+    keys("delm")
+    keyval(65362)  # Up -> matches prefix "delmarks aABC"
+    keyval(65364)  # Down -> restores draft "delm"
+    keys("\x1b")
+    keys(":")
+    keys("r", control)  # Ctrl-R reverse history search
+    keys("pin\n")
+    wait_for(lambda: pinned() == [(url + "/long", 0, 1)],
+             "Ctrl-R reverse search executed matched :pin command")
+    keys(":")
+    keyval(65362)  # Up -> recalls "pin"
+    keys("\n")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1)],
+             "Up arrow recalled and re-ran :pin")
+    server.private_ready.clear()
+    keys("z")
+    wait_for(server.private_ready.is_set, "private tab opened for command history isolation")
+    keys(f":open {url}/private-cmd-check\n")
+    time.sleep(0.2)
+    if any("private-cmd-check" in c for c in cmd_history()):
+        raise AssertionError(f"private command leaked into SQLite: {cmd_history()}")
+    keys(":tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)], "closed private tab after command history check")
+    print("PASS command history (Up/Down, draft restore, Ctrl-R, private isolation)")
+
     keys(":history clear\n")
-    wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
+    wait_for(lambda: not rows("history") and not cmd_history() and rows("bookmarks"),
+             ":history clear wiped visits and command history while keeping bookmarks")
     keys(":q\n")
     if app.wait(timeout=8) != 0:
         raise AssertionError("browser exited abnormally")

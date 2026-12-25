@@ -331,6 +331,7 @@ struct BrowserState {
     last_blocked_permission: Option<(String, PermissionKind)>,
     private_permissions: HashSet<(String, String)>,
     private_zoom: HashMap<String, f64>,
+    private_command_history: Vec<String>,
     private_marks: BTreeMap<char, MarkPosition>,
     previous_mark: Option<marks::PreviousMark>,
     private_previous_mark: Option<marks::PreviousMark>,
@@ -561,6 +562,7 @@ pub fn open_window(
         last_blocked_permission: None,
         private_permissions: HashSet::new(),
         private_zoom: HashMap::new(),
+        private_command_history: Vec::new(),
         private_marks: BTreeMap::new(),
         previous_mark: None,
         private_previous_mark: None,
@@ -692,13 +694,15 @@ pub fn open_window(
     {
         let state = Rc::clone(&state);
         command_entry.connect_activate(move |entry| {
-            let line = entry.text().to_string();
-            let (rt, wv) = {
+            let raw_line = entry.text().to_string();
+            let (rt, wv, line) = {
                 let mut st = state.borrow_mut();
+                let line = command_menu::resolve_submit(&mut st, &raw_line);
+                command_menu::record_command(&mut st, &line);
                 set_mode(&mut st, Mode::Normal);
                 entry.set_text("");
                 let wv = st.active_view();
-                (Rc::clone(&st.runtime), wv)
+                (Rc::clone(&st.runtime), wv, line)
             };
             if let Some(wv) = wv {
                 wv.grab_focus();
@@ -1763,6 +1767,7 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                             let mut st = state.borrow_mut();
                             st.private_permissions.clear();
                             st.private_zoom.clear();
+                            st.private_command_history.clear();
                             st.private_marks.clear();
                             st.private_previous_mark = None;
                             for tab in &mut st.tabs {
@@ -3470,6 +3475,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
             st.ephemeral_session = None;
             st.private_permissions.clear();
             st.private_zoom.clear();
+            st.private_command_history.clear();
             st.private_marks.clear();
             st.private_previous_mark = None;
             st.last_blocked_permission = None;
