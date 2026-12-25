@@ -554,6 +554,24 @@ esac
     wait_for(lambda: tabs() == [(url + "/long", 1)], "closed private tab after command history check")
     print("PASS command history (Up/Down, draft restore, Ctrl-R, private isolation)")
 
+    # Vim jumplist: <C-o>, <C-i>, :jumps picker.
+    keys(f":open {url}/sample.pdf\n")
+    wait_for(lambda: tabs() == [(url + "/sample.pdf", 1)],
+             "navigated from /long to /sample.pdf for jumplist")
+    server.scrolled.clear()
+    keys("o", control)
+    wait_for(lambda: tabs() == [(url + "/long", 1)] and server.scrolled.is_set(),
+             "Ctrl-O jumped back to /long and restored scroll > 500")
+    keys("i", control)
+    wait_for(lambda: tabs() == [(url + "/sample.pdf", 1)],
+             "Ctrl-I jumped forward to /sample.pdf")
+    keys(":jumps\n")
+    time.sleep(0.15)
+    keys("long\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)],
+             ":jumps picker jumped to /long")
+    print("PASS vim jumplist (Ctrl-O + scroll, Ctrl-I, :jumps)")
+
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and not cmd_history() and rows("bookmarks"),
              ":history clear wiped visits and command history while keeping bookmarks")

@@ -140,6 +140,8 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
         bind(normal, &format!("`{name}"), Action::JumpMark(name), jump);
     }
     bind(normal, "``", Action::JumpMark('`'), "Return to previous position");
+    bind(normal, "<C-o>", Action::JumpBack, "Jump backward in jumplist");
+    bind(normal, "<C-i>", Action::JumpForward, "Jump forward in jumplist");
 
     // Scrolling
     bind(normal, "j", Action::ScrollLine(1), "Scroll down");

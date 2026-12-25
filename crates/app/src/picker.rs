@@ -17,6 +17,7 @@ const MAX_PICKER_ROWS: usize = 12;
 pub enum PickerTarget {
     Account(Lookup, String),
     Mark(char),
+    Jump(usize),
     OpenTab(u64),
     Url(String),
 }
@@ -25,6 +26,7 @@ enum PickerMode {
     Pages,
     Accounts(Lookup),
     Marks,
+    Jumps,
 }
 
 /// Inline fuzzy picker embedded above the bottom status bar.
@@ -94,6 +96,13 @@ impl Picker {
         self.mode.replace(PickerMode::Marks);
         self.entry.set_placeholder_text(Some("filter marks"));
         self.header.set_text(&format!("-- marks ({})", items.len()));
+        self.show_items(items);
+    }
+
+    pub fn open_jumps(&self, items: Vec<PickerItem>) {
+        self.mode.replace(PickerMode::Jumps);
+        self.entry.set_placeholder_text(Some("filter jumps"));
+        self.header.set_text(&format!("-- jumps ({})", items.len()));
         self.show_items(items);
     }
 
@@ -196,6 +205,13 @@ impl Picker {
                 let index = self.ranked.borrow().get(row_idx?)?.index;
                 return match self.items.borrow().get(index)?.kind {
                     PickerKind::Mark(name) => Some(PickerTarget::Mark(name)),
+                    _ => None,
+                };
+            }
+            PickerMode::Jumps => {
+                let index = self.ranked.borrow().get(row_idx?)?.index;
+                return match self.items.borrow().get(index)?.kind {
+                    PickerKind::Jump(jump_idx) => Some(PickerTarget::Jump(jump_idx)),
                     _ => None,
                 };
             }

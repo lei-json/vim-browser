@@ -1,6 +1,7 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
     Mark(char),
+    Jump(usize),
     Account,
     Bookmark,
     History,
@@ -111,7 +112,7 @@ pub fn rank_picker_items(query: &str, items: &[PickerItem]) -> Vec<PickerMatch> 
             let kind_bonus = match item.kind {
                 PickerKind::Bookmark => 2,
                 PickerKind::Tab => 1,
-                PickerKind::Mark(_) | PickerKind::Account | PickerKind::History => 0,
+                PickerKind::Mark(_) | PickerKind::Jump(_) | PickerKind::Account | PickerKind::History => 0,
             };
             matches.push(PickerMatch {
                 index,

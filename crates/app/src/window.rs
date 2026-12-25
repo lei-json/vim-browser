@@ -1,5 +1,6 @@
 mod command_menu;
 mod hibernation;
+mod jumplist;
 mod marks;
 mod sidebar_pages;
 
@@ -199,15 +200,18 @@ struct Navigation {
     back: Vec<String>,
     forward: Vec<String>,
     pending: Option<Direction>,
+    skip_next_jump: bool,
     restored: bool,
     scroll_y: i32,
     restore_y: Option<i32>,
 }
 
 impl Navigation {
-    fn commit(&mut self, uri: &str) {
+    fn commit(&mut self, uri: &str) -> Option<(String, i32)> {
         let direction = self.pending.take();
-        if uri == self.current { return; }
+        let skip = std::mem::take(&mut self.skip_next_jump);
+        if uri == self.current { return None; }
+        let old_scroll = self.scroll_y;
         let previous = std::mem::replace(&mut self.current, uri.to_owned());
         self.scroll_y = 0;
         self.restore_y = None;
@@ -225,10 +229,12 @@ impl Navigation {
                 &mut self.back
             }
         };
-        if session_url(&previous) {
+        let is_valid = session_url(&previous);
+        if is_valid {
             if stack.len() >= 50 { stack.remove(0); }
-            stack.push(previous);
+            stack.push(previous.clone());
         }
+        (direction.is_none() && !skip && is_valid).then_some((previous, old_scroll))
     }
 }
 
@@ -335,6 +341,8 @@ struct BrowserState {
     private_marks: BTreeMap<char, MarkPosition>,
     previous_mark: Option<marks::PreviousMark>,
     private_previous_mark: Option<marks::PreviousMark>,
+    jumplist: jumplist::JumpList,
+    private_jumplist: jumplist::JumpList,
     redirect_rewrites: HashMap<u64, VecDeque<(String, Instant)>>,
     popup_tabs: HashSet<u64>,
     popup_counts: HashMap<u64, u32>,
@@ -566,6 +574,8 @@ pub fn open_window(
         private_marks: BTreeMap::new(),
         previous_mark: None,
         private_previous_mark: None,
+        jumplist: jumplist::JumpList::default(),
+        private_jumplist: jumplist::JumpList::default(),
         redirect_rewrites: HashMap::new(),
         popup_tabs: HashSet::new(),
         popup_counts: HashMap::new(),
@@ -1237,6 +1247,7 @@ pub fn open_window(
                         scroll_y: tab.scroll_y,
                         restore_y: (tab.scroll_y > 0).then_some(tab.scroll_y),
                         pending: None,
+                        skip_next_jump: false,
                     };
                 }
             }
@@ -1770,6 +1781,7 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                             st.private_command_history.clear();
                             st.private_marks.clear();
                             st.private_previous_mark = None;
+                            st.private_jumplist.clear();
                             for tab in &mut st.tabs {
                                 tab.local_marks.clear();
                             }
@@ -1817,6 +1829,7 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                 let mut st = window.borrow_mut();
                 if target != ClearTarget::Session {
                     command_menu::invalidate_pages(&mut st);
+                    st.jumplist.clear();
                 }
                 st.closed_tabs.clear();
                 for tab in &mut st.tabs {
@@ -2298,8 +2311,16 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             }
             if event == LoadEvent::Committed {
                 let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
-                if let Some(tab) = state.borrow_mut().tabs.iter_mut().find(|t| t.id == tab_id) {
-                    tab.navigation.commit(&uri);
+                {
+                    let mut st = state.borrow_mut();
+                    let recorded = st
+                        .tabs
+                        .iter_mut()
+                        .find(|t| t.id == tab_id)
+                        .and_then(|tab| tab.navigation.commit(&uri));
+                    if let Some((prev_url, prev_y)) = recorded {
+                        jumplist::record_for_tab(&mut st, tab_id, prev_url, prev_y);
+                    }
                 }
                 apply_zoom_for_tab(&state, tab_id, &uri);
                 return;
@@ -2314,6 +2335,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else { return; };
                 let Some(page) = tab.page.as_mut().filter(|page| page.view == *wv) else { return; };
                 let scroll = tab.navigation.restore_y.take();
+                if let Some(y) = scroll {
+                    tab.navigation.scroll_y = y;
+                }
                 let resumed = std::mem::take(&mut page.waking) && scroll.is_some();
                 let private = tab.private;
                 tab.url = uri.clone();
@@ -3010,6 +3034,9 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::JumpMark(name) => marks::jump_mark(state, name),
             HostEffect::ListMarks => marks::list_marks(state),
             HostEffect::DeleteMarks(names) => marks::delete_marks(state, &names),
+            HostEffect::JumpBack => jumplist::jump_back(state),
+            HostEffect::JumpForward => jumplist::jump_forward(state),
+            HostEffect::ListJumps => jumplist::list_jumps(state),
             HostEffect::Hibernate => hibernation::run(state, Duration::ZERO),
             HostEffect::TogglePin => {
                 let mut st = state.borrow_mut();
@@ -3478,6 +3505,7 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
             st.private_command_history.clear();
             st.private_marks.clear();
             st.private_previous_mark = None;
+            st.private_jumplist.clear();
             st.last_blocked_permission = None;
         }
         let stack = st.stack.clone();
@@ -3742,6 +3770,10 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         Some(PickerTarget::Mark(name)) => {
             focus_active_webview(state);
             marks::jump_mark(state, name);
+        }
+        Some(PickerTarget::Jump(idx)) => {
+            focus_active_webview(state);
+            jumplist::jump_to_index(state, idx);
         }
         Some(PickerTarget::OpenTab(tab_id)) => {
             let idx = state

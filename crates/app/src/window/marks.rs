@@ -38,7 +38,7 @@ fn active_tab_snapshot(st: &BrowserState) -> Option<(u64, String, ContainerId, b
     ))
 }
 
-fn read_scroll_y(
+pub(super) fn read_scroll_y(
     view: &Option<WebView>,
     fallback: i32,
     done: impl FnOnce(i32) + 'static,
@@ -65,7 +65,7 @@ fn record_previous(st: &mut BrowserState, private: bool, prev: PreviousMark) {
     }
 }
 
-fn scroll_live_tab(st: &mut BrowserState, tab_id: u64, y: i32) -> Option<WebView> {
+pub(super) fn scroll_live_tab(st: &mut BrowserState, tab_id: u64, y: i32) -> Option<WebView> {
     let tab = st.tabs.iter_mut().find(|t| t.id == tab_id)?;
     tab.navigation.scroll_y = y.max(0);
     tab.navigation.restore_y = None;
@@ -292,6 +292,7 @@ pub(super) fn jump_mark(state: &Rc<RefCell<BrowserState>>, name: char) {
                 scroll_y: cur_scroll_y,
             };
             record_previous(&mut st, private, prev);
+            super::jumplist::record_for_tab(&mut st, cur_id, cur_url.clone(), cur_scroll_y);
             true
         };
         if !valid_origin {

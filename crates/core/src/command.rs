@@ -58,6 +58,7 @@ pub enum ParsedCommand {
     TogglePlayback,
     ListMarks,
     DeleteMarks(String),
+    ListJumps,
     Hibernate,
     TogglePin,
     DevTools,
@@ -127,6 +128,7 @@ builtin_commands! {
     Hibernate => "hibernate", "Unload idle background tabs";
     History => "history", "Show history or clear visits";
     Js => "js", "Control JavaScript for this site";
+    Jumps => "jumps", "List jump history";
     Map => "map", "Create a key binding";
     Marks => "marks", "Find and jump to a mark";
     Mode => "mode", "Switch mode";
@@ -427,6 +429,11 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         Builtin::Marks if rest.is_empty() => Ok(ParsedCommand::ListMarks),
         Builtin::Marks => Err(CommandParseError::InvalidArg {
             cmd: "marks",
+            detail: "expected no arguments".into(),
+        }),
+        Builtin::Jumps if rest.is_empty() => Ok(ParsedCommand::ListJumps),
+        Builtin::Jumps => Err(CommandParseError::InvalidArg {
+            cmd: "jumps",
             detail: "expected no arguments".into(),
         }),
         Builtin::DelMarks => {
