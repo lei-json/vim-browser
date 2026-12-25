@@ -87,6 +87,69 @@ impl fmt::Display for CommandParseError {
 
 impl Error for CommandParseError {}
 
+macro_rules! builtin_commands {
+    ($($variant:ident => $name:literal $(| $alias:literal)*, $description:literal;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Builtin { $($variant,)+ }
+
+        impl Builtin {
+            pub(crate) fn parse(name: &str) -> Option<Self> {
+                match name {
+                    $($name $(| $alias)* => Some(Self::$variant),)+
+                    _ => None,
+                }
+            }
+        }
+
+        pub(crate) const COMMANDS: &[(&str, &[&str], &str)] = &[
+            $(($name, &[$($alias),*], $description),)+
+        ];
+    };
+}
+
+builtin_commands! {
+    Back => "back", "Go back";
+    Bookmark => "bookmark", "Save this page";
+    Bookmarks => "bookmarks", "Show bookmarks";
+    Cache => "cache", "Clear the cache";
+    Clear => "clear", "Clear selected browsing data";
+    Container => "container", "Switch container";
+    Cookies => "cookies", "Clear cookies";
+    DevTools => "devtools", "Toggle developer tools";
+    Downloads => "downloads", "Show downloads";
+    Find => "find", "Find text on the page";
+    Forward => "forward", "Go forward";
+    HardReload => "hardreload", "Reload without cache";
+    History => "history", "Show history or clear visits";
+    Js => "js", "Control JavaScript for this site";
+    Map => "map", "Create a key binding";
+    Mode => "mode", "Switch mode";
+    Mute => "mute", "Toggle tab audio";
+    Open => "open" | "o", "Open a URL or search";
+    Perm => "perm", "Manage site permissions";
+    Pick => "pick" | "picker", "Search tabs, bookmarks and history";
+    Pin => "pin", "Pin or unpin this tab";
+    Play => "play", "Play or pause media";
+    Pw => "pw" | "passwords", "Manage logins and passwords";
+    Quit => "quit" | "q", "Quit the browser";
+    Reader => "reader", "Toggle reader mode";
+    Reload => "reload", "Reload the page";
+    Session => "session", "Clear the saved session";
+    SessionClear => "session-clear", "Clear the saved session";
+    Shield => "shield", "Control content blocking";
+    Sidebar => "sidebar", "Toggle a sidebar";
+    Source => "source" | "reload-config", "Reload Lua configuration";
+    Spell => "spell", "Toggle spellchecking";
+    Stop => "stop", "Stop loading";
+    TabClose => "tabclose" | "tc", "Close this tab";
+    TabNew => "tabnew" | "t", "Open a new tab";
+    Unmap => "unmap", "Remove a key binding";
+    WhichKey => "which-key" | "whichkey" | "wk" | "keymaps" | "help", "Show keyboard shortcuts";
+    YankHint => "yank-hint" | "yh", "Copy text using hints";
+    YankLink => "yank-link" | "yl", "Copy a link using hints";
+    Zoom => "zoom", "Change page zoom";
+}
+
 pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
     let line = line.trim();
     let trimmed = line.strip_prefix(':').unwrap_or(line).trim();
@@ -100,25 +163,28 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
     };
     let name = raw_name.to_ascii_lowercase();
 
-    match name.as_str() {
-        "open" | "o" => {
+    let Some(command) = Builtin::parse(&name) else {
+        return Ok(ParsedCommand::Custom { name, args: split_args(rest) });
+    };
+    match command {
+        Builtin::Open => {
             if rest.is_empty() {
                 return Err(CommandParseError::MissingArg("open"));
             }
             Ok(ParsedCommand::Open(rest.to_string()))
         }
-        "tabnew" | "t" => Ok(ParsedCommand::TabNew(if rest.is_empty() {
+        Builtin::TabNew => Ok(ParsedCommand::TabNew(if rest.is_empty() {
             None
         } else {
             Some(rest.to_string())
         })),
-        "tabclose" | "tc" => Ok(ParsedCommand::TabClose),
-        "reload" => Ok(ParsedCommand::Reload),
-        "hardreload" => Ok(ParsedCommand::HardReload),
-        "back" => Ok(ParsedCommand::Back),
-        "forward" => Ok(ParsedCommand::Forward),
-        "stop" => Ok(ParsedCommand::Stop),
-        "container" => {
+        Builtin::TabClose => Ok(ParsedCommand::TabClose),
+        Builtin::Reload => Ok(ParsedCommand::Reload),
+        Builtin::HardReload => Ok(ParsedCommand::HardReload),
+        Builtin::Back => Ok(ParsedCommand::Back),
+        Builtin::Forward => Ok(ParsedCommand::Forward),
+        Builtin::Stop => Ok(ParsedCommand::Stop),
+        Builtin::Container => {
             if rest.is_empty() {
                 return Err(CommandParseError::MissingArg("container"));
             }
@@ -128,8 +194,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             })?;
             Ok(ParsedCommand::Container(id))
         }
-        "quit" | "q" => Ok(ParsedCommand::Quit),
-        "mode" => {
+        Builtin::Quit => Ok(ParsedCommand::Quit),
+        Builtin::Mode => {
             if rest.is_empty() {
                 return Err(CommandParseError::MissingArg("mode"));
             }
@@ -139,7 +205,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             })?;
             Ok(ParsedCommand::Mode(mode))
         }
-        "map" => {
+        Builtin::Map => {
             let parts = split_args(rest);
             if parts.len() < 3 {
                 return Err(CommandParseError::MissingArg("map <modes> <lhs> <rhs>"));
@@ -150,7 +216,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 rhs: parts[2..].join(" "),
             })
         }
-        "unmap" => {
+        Builtin::Unmap => {
             let parts = split_args(rest);
             if parts.len() != 2 {
                 return Err(CommandParseError::MissingArg("unmap <modes> <lhs>"));
@@ -160,8 +226,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 lhs: parts[1].clone(),
             })
         }
-        "find" => Ok(ParsedCommand::Find(rest.to_string())),
-        "zoom" => match rest.to_ascii_lowercase().as_str() {
+        Builtin::Find => Ok(ParsedCommand::Find(rest.to_string())),
+        Builtin::Zoom => match rest.to_ascii_lowercase().as_str() {
             "" | "reset" | "1" | "100%" => Ok(ParsedCommand::Zoom(ZoomArg::Reset)),
             "in" | "+" => Ok(ParsedCommand::Zoom(ZoomArg::In)),
             "out" | "-" => Ok(ParsedCommand::Zoom(ZoomArg::Out)),
@@ -184,7 +250,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 }
             }
         },
-        "js" => match rest.to_ascii_lowercase().as_str() {
+        Builtin::Js => match rest.to_ascii_lowercase().as_str() {
             "on" | "true" | "enable" | "1" => Ok(ParsedCommand::Js(true)),
             "off" | "false" | "disable" | "0" => Ok(ParsedCommand::Js(false)),
             _ => Err(CommandParseError::InvalidArg {
@@ -192,7 +258,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 detail: format!("expected on or off (got '{rest}')"),
             }),
         },
-        "shield" => match rest.to_ascii_lowercase().as_str() {
+        Builtin::Shield => match rest.to_ascii_lowercase().as_str() {
             "" | "toggle" => Ok(ParsedCommand::Shield(ShieldArg::Toggle)),
             "on" | "true" | "enable" | "1" => Ok(ParsedCommand::Shield(ShieldArg::On)),
             "off" | "false" | "disable" | "0" => Ok(ParsedCommand::Shield(ShieldArg::Off)),
@@ -202,8 +268,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 detail: format!("expected on, off, toggle, or update (got '{rest}')"),
             }),
         },
-        "pick" | "picker" => Ok(ParsedCommand::Pick),
-        "history" => {
+        Builtin::Pick => Ok(ParsedCommand::Pick),
+        Builtin::History => {
             if rest.is_empty() {
                 Ok(ParsedCommand::Sidebar(SidebarKind::History))
             } else if rest.eq_ignore_ascii_case("clear") {
@@ -215,7 +281,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "cookies" => {
+        Builtin::Cookies => {
             if rest.eq_ignore_ascii_case("clear") {
                 Ok(ParsedCommand::ClearData(ClearTarget::Cookies))
             } else if rest.is_empty() {
@@ -227,7 +293,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "cache" => {
+        Builtin::Cache => {
             if rest.eq_ignore_ascii_case("clear") {
                 Ok(ParsedCommand::ClearData(ClearTarget::Cache))
             } else if rest.is_empty() {
@@ -239,7 +305,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "clear" => {
+        Builtin::Clear => {
             if rest.is_empty() {
                 Err(CommandParseError::MissingArg(
                     "clear <history|cookies|cache|session|all>",
@@ -255,8 +321,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 Ok(ParsedCommand::ClearData(target))
             }
         }
-        "bookmarks" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
-        "session" => {
+        Builtin::Bookmarks => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
+        Builtin::Session => {
             if rest.eq_ignore_ascii_case("clear") {
                 Ok(ParsedCommand::ClearData(ClearTarget::Session))
             } else if rest.is_empty() {
@@ -268,11 +334,11 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "session-clear" => Ok(ParsedCommand::ClearData(ClearTarget::Session)),
-        "yank-hint" | "yh" => Ok(ParsedCommand::Hint(HintMode::YankText)),
-        "yank-link" | "yl" => Ok(ParsedCommand::Hint(HintMode::YankLink)),
-        "downloads" => Ok(ParsedCommand::Sidebar(SidebarKind::Downloads)),
-        "sidebar" => match rest.to_ascii_lowercase().as_str() {
+        Builtin::SessionClear => Ok(ParsedCommand::ClearData(ClearTarget::Session)),
+        Builtin::YankHint => Ok(ParsedCommand::Hint(HintMode::YankText)),
+        Builtin::YankLink => Ok(ParsedCommand::Hint(HintMode::YankLink)),
+        Builtin::Downloads => Ok(ParsedCommand::Sidebar(SidebarKind::Downloads)),
+        Builtin::Sidebar => match rest.to_ascii_lowercase().as_str() {
             "bookmarks" | "bookmark" | "b" => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
             "history" | "hist" | "h" => Ok(ParsedCommand::Sidebar(SidebarKind::History)),
             "passwords" | "password" | "pw" | "p" => {
@@ -288,7 +354,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 ),
             }),
         },
-        "perm" => {
+        Builtin::Perm => {
             let parts = split_args(rest);
             match parts.as_slice() {
                 [] => Ok(ParsedCommand::Perm(PermAction::List)),
@@ -325,7 +391,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 }),
             }
         }
-        "bookmark" => {
+        Builtin::Bookmark => {
             if rest.is_empty() {
                 Ok(ParsedCommand::Bookmark)
             } else {
@@ -335,8 +401,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "source" | "reload-config" => Ok(ParsedCommand::Source),
-        "reader" => {
+        Builtin::Source => Ok(ParsedCommand::Source),
+        Builtin::Reader => {
             if rest.is_empty() {
                 Ok(ParsedCommand::Reader)
             } else {
@@ -346,15 +412,15 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "spell" if rest.is_empty() => Ok(ParsedCommand::ToggleSpellcheck),
-        "spell" => Err(CommandParseError::InvalidArg { cmd: "spell", detail: "expected no arguments".into() }),
-        "mute" if rest.is_empty() => Ok(ParsedCommand::ToggleMute),
-        "mute" => Err(CommandParseError::InvalidArg { cmd: "mute", detail: "expected no arguments".into() }),
-        "play" if rest.is_empty() => Ok(ParsedCommand::TogglePlayback),
-        "play" => Err(CommandParseError::InvalidArg { cmd: "play", detail: "expected no arguments".into() }),
-        "pin" if rest.is_empty() => Ok(ParsedCommand::TogglePin),
-        "pin" => Err(CommandParseError::InvalidArg { cmd: "pin", detail: "expected no arguments".into() }),
-        "devtools" => {
+        Builtin::Spell if rest.is_empty() => Ok(ParsedCommand::ToggleSpellcheck),
+        Builtin::Spell => Err(CommandParseError::InvalidArg { cmd: "spell", detail: "expected no arguments".into() }),
+        Builtin::Mute if rest.is_empty() => Ok(ParsedCommand::ToggleMute),
+        Builtin::Mute => Err(CommandParseError::InvalidArg { cmd: "mute", detail: "expected no arguments".into() }),
+        Builtin::Play if rest.is_empty() => Ok(ParsedCommand::TogglePlayback),
+        Builtin::Play => Err(CommandParseError::InvalidArg { cmd: "play", detail: "expected no arguments".into() }),
+        Builtin::Pin if rest.is_empty() => Ok(ParsedCommand::TogglePin),
+        Builtin::Pin => Err(CommandParseError::InvalidArg { cmd: "pin", detail: "expected no arguments".into() }),
+        Builtin::DevTools => {
             if rest.is_empty() {
                 Ok(ParsedCommand::DevTools)
             } else {
@@ -364,7 +430,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 })
             }
         }
-        "pw" | "passwords" => {
+        Builtin::Pw => {
             let parts = split_args(rest);
             match parts.as_slice() {
                 [sub] if sub == "otp" => Ok(ParsedCommand::Password(PasswordMode::Otp)),
@@ -412,11 +478,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
                 }),
             }
         }
-        "which-key" | "whichkey" | "wk" | "keymaps" | "help" => Ok(ParsedCommand::WhichKey),
-        _ => Ok(ParsedCommand::Custom {
-            name,
-            args: split_args(rest),
-        }),
+        Builtin::WhichKey => Ok(ParsedCommand::WhichKey),
     }
 }
 

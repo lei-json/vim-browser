@@ -156,20 +156,24 @@ pub fn resolve_input(raw: &str, search_template: &str) -> String {
         return "about:blank".to_string();
     }
 
+    direct_url(trimmed).unwrap_or_else(|| expand_search_template(search_template, trimmed))
+}
+
+pub(crate) fn direct_url(trimmed: &str) -> Option<String> {
     if has_explicit_scheme(trimmed) {
-        return trimmed.to_string();
+        return Some(trimmed.to_string());
     }
 
     if !trimmed.contains(char::is_whitespace) {
         if is_localhost_or_ip(trimmed) {
-            return format!("http://{trimmed}");
+            return Some(format!("http://{trimmed}"));
         }
         if looks_like_domain(trimmed) {
-            return format!("https://{trimmed}");
+            return Some(format!("https://{trimmed}"));
         }
     }
 
-    expand_search_template(search_template, trimmed)
+    None
 }
 
 /// Strips known tracking query parameters from `http://` and `https://` URLs

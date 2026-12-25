@@ -517,6 +517,17 @@ impl BrowserRuntime {
         (result, self.drain_effects())
     }
 
+    pub fn complete_command(
+        &self,
+        line: &str,
+        pages: &[crate::PickerItem],
+        containers: &[String],
+    ) -> Vec<crate::completion::Completion> {
+        let inner = self.inner.borrow();
+        let live = &inner.live;
+        crate::completion::complete(line, live.commands.keys(), &live.options, pages, containers)
+    }
+
     pub fn run_command(&self, line: &str) -> (Result<(), String>, Vec<HostEffect>) {
         let res = self.execute_command_line(line);
         (res, self.drain_effects())
@@ -1661,6 +1672,22 @@ mod tests {
             base.join("data"),
             base.join("cache"),
         )
+    }
+
+    #[test]
+    fn command_completion_tracks_only_live_lua_commands_without_calling_them() {
+        let paths = temp_paths("command-completion");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        rt.load_lua(r#"b.cmd.create("work", function() b.notify("ran") end)"#, "good").unwrap();
+        let rows = rt.complete_command(":wor", &[], &[]);
+        assert_eq!(rows[0].line, ":work");
+        assert!(rt.drain_effects().is_empty());
+        assert!(rt.load_lua(r#"b.cmd.create("wrong", function() end) error("no")"#, "bad").is_err());
+        assert_eq!(rt.complete_command(":wor", &[], &[]), rows);
+        assert!(rt.complete_command(":wro", &[], &[]).is_empty());
+        rt.load_lua("", "reset").unwrap();
+        assert!(rt.complete_command(":wor", &[], &[]).is_empty());
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 
     #[test]
