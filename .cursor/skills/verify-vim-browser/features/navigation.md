@@ -14,6 +14,8 @@ Run `python3 scripts/test-browser-ui.py` after building. Check for a second URL 
 
 The driver registers two Lua commands to check forward and reverse cycling, acceptance and cancellation. It checks that Enter on `:clear ` preserves the first visit. After deleting all visits to a bookmarked page, the same title must open the bookmark in a normal tab and issue a search in a private tab.
 
+For `:hibernate`, the long page opens an event stream on the fixture server. The stream must disconnect before selection. After `gt`, it reconnects and reports the restored scroll position without adding a second visit. The driver also checks the pinned page, POST response and draft, then reloads the idle timeout and closes the foreground tab to wake its neighbor.
+
 ## Gotchas
 
 Use the dynamically allocated loopback port.

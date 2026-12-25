@@ -138,6 +138,23 @@ Inline PDFs use WebKit's PDF.js viewer when available. Use the browser's zoom ke
 
 Session restore saves up to 50 HTTP(S) navigation URLs in each direction and the current page's vertical scroll position. After restart, `H` and `L` can reload these URLs. The browser does not save POST bodies, field values, or WebKit's serialized session. Same-document app state and scroll positions inside nested panels are outside this restore format. `:history clear` also removes saved navigation.
 
+## Tab hibernation
+
+Run `:hibernate` to unload eligible background pages in this window. Sleeping tabs stay in place with a `[zzz]` label. Select one with `gt`, `gT`, the tab picker or a click to reload it. Closing the active tab also wakes a sleeping neighbor if it becomes the selected tab.
+
+Automatic hibernation is off by default. For a 30-minute idle timeout and an optional Normal-mode shortcut, add these lines to `init.lua` and run `:source`.
+
+```lua
+b.opt.hibernate_after_secs = 1800
+b.keymap.set("n", "<Leader>zh", "hibernate")
+```
+
+Set the timeout to `0` to disable the timer across windows. The manual command still works. The timer checks background tabs at intervals of up to 30 seconds.
+
+The browser skips active, pinned and private tabs. It also skips pages that are loading, playing media, capturing audio or video, downloading, using the inspector or associated with popups. Only ordinary HTTP(S) pages with a successful safety check qualify. Frames, edited fields, editable content, reader mode and non-GET navigations can keep a page awake.
+
+Wake restores the URL in the original container, mute setting, navigation history and vertical scroll position. The page may need a network connection. JavaScript memory, app-specific drafts and nested scroll positions can be lost. Pin tabs that hold work you cannot reload. Hibernation releases the WebKit view. The operating system may keep shared processes and caches in memory.
+
 ## Platform limits
 
 The tested WebKitGTK 2.54.5 build exposes neither `PublicKeyCredential` nor `navigator.credentials` on a secure loopback page. Passkeys are unavailable in this build. DNS follows the system resolver. The browser has no separate DNS-over-HTTPS setting.

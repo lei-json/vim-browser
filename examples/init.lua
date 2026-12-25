@@ -13,6 +13,8 @@
 -- b.opt.cookie_policy = "itp"       -- "itp", "block_third_party", or "block_all"
 -- b.opt.cookie_block_hosts = { "tracker.example" }  -- HTTP requests, restart to apply
 -- b.opt.restore_session = true
+-- b.opt.hibernate_after_secs = 1800  -- 30 minutes in the background. Default 0 disables the timer.
+-- b.keymap.set("n", "<Leader>zh", "hibernate")
 -- b.opt.firefox_defaults = false  -- disable built-in Firefox defaults and define only your own
 
 -- Extend or trim search bangs (!ddg, !g, !gh, !w, !yt, !crates, !mdn by default).
