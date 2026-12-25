@@ -335,25 +335,17 @@ impl Sidebar {
         }
     }
 
-    pub fn select_first_activatable(&self) {
-        let entries = self.entries.borrow();
-        if let Some(idx) = entries
-            .iter()
-            .position(|e| !matches!(e, SidebarEntry::Static))
-            && let Ok(i) = i32::try_from(idx)
-            && let Some(row) = self.list_box.row_at_index(i)
-        {
-            self.list_box.select_row(Some(&row));
-        }
-    }
-
-    pub fn select_first_leaf(&self) {
+    fn select_first_matching(&self, include_groups: bool) {
         let idx = {
             let entries = self.entries.borrow();
+            let pred = |e: &SidebarEntry| {
+                !matches!(e, SidebarEntry::Static)
+                    && (include_groups || !matches!(e, SidebarEntry::Group { .. }))
+            };
             entries
                 .iter()
-                .position(|e| !matches!(e, SidebarEntry::Static | SidebarEntry::Group { .. }))
-                .or_else(|| entries.iter().position(|e| !matches!(e, SidebarEntry::Static)))
+                .position(pred)
+                .or_else(|| (!include_groups).then(|| entries.iter().position(|e| !matches!(e, SidebarEntry::Static))).flatten())
         };
         if let Some(idx) = idx
             && let Ok(i) = i32::try_from(idx)
@@ -361,6 +353,14 @@ impl Sidebar {
         {
             self.list_box.select_row(Some(&row));
         }
+    }
+
+    pub fn select_first_activatable(&self) {
+        self.select_first_matching(true);
+    }
+
+    pub fn select_first_leaf(&self) {
+        self.select_first_matching(false);
     }
 
     pub fn move_selection(&self, delta: i32, focus_row: bool) {

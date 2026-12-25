@@ -237,20 +237,19 @@ impl Highlights {
         );
 
         // Page hint overlays
-        insert(
-            &mut groups,
-            "HintClick",
-            Highlight {
-                fg: Some("#f2f2f2".to_string()),
-                bg: Some("#000000".to_string()),
-                border: Some("#f2f2f2".to_string()),
-                bold: Some(true),
-                radius: Some(0),
-                font_size: Some(11),
-                font_family: Some("JetBrainsMono Nerd Font Mono, JetBrainsMono Nerd Font, ui-monospace, monospace".to_string()),
-                link: None,
-            },
-        );
+        const MONO_FONT: &str =
+            "JetBrainsMono Nerd Font Mono, JetBrainsMono Nerd Font, ui-monospace, monospace";
+        let hint_style = |fg: &str, bg: &str, border: &str| Highlight {
+            fg: Some(fg.to_string()),
+            bg: Some(bg.to_string()),
+            border: Some(border.to_string()),
+            bold: Some(true),
+            radius: Some(0),
+            font_size: Some(11),
+            font_family: Some(MONO_FONT.to_string()),
+            link: None,
+        };
+        insert(&mut groups, "HintClick", hint_style("#f2f2f2", "#000000", "#f2f2f2"));
         insert(
             &mut groups,
             "HintNewTab",
@@ -259,34 +258,8 @@ impl Highlights {
                 ..Highlight::default()
             },
         );
-        insert(
-            &mut groups,
-            "HintYankText",
-            Highlight {
-                fg: Some("#000000".to_string()),
-                bg: Some("#67d9f0".to_string()),
-                border: Some("#000000".to_string()),
-                bold: Some(true),
-                radius: Some(0),
-                font_size: Some(11),
-                font_family: Some("JetBrainsMono Nerd Font Mono, JetBrainsMono Nerd Font, ui-monospace, monospace".to_string()),
-                link: None,
-            },
-        );
-        insert(
-            &mut groups,
-            "HintYankLink",
-            Highlight {
-                fg: Some("#000000".to_string()),
-                bg: Some("#a6e32d".to_string()),
-                border: Some("#000000".to_string()),
-                bold: Some(true),
-                radius: Some(0),
-                font_size: Some(11),
-                font_family: Some("JetBrainsMono Nerd Font Mono, JetBrainsMono Nerd Font, ui-monospace, monospace".to_string()),
-                link: None,
-            },
-        );
+        insert(&mut groups, "HintYankText", hint_style("#000000", "#67d9f0", "#000000"));
+        insert(&mut groups, "HintYankLink", hint_style("#000000", "#a6e32d", "#000000"));
 
         // Link-only quick find (')
         insert(

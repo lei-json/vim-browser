@@ -297,6 +297,17 @@ fn step_history(st: &mut BrowserState, older: bool) {
     }
 }
 
+fn select_index(menu: &mut CommandMenu, next: usize) {
+    let offset = menu.offset();
+    menu.selected = Some(next);
+    if offset == menu.offset() {
+        let row = menu.list.row_at_index((next - offset) as i32);
+        menu.list.select_row(row.as_ref());
+    } else {
+        menu.render();
+    }
+}
+
 pub(super) fn handle(st: &mut BrowserState, chord: &KeyChord) -> bool {
     let mods = chord.mods;
     if mods.alt || mods.super_key {
@@ -318,14 +329,7 @@ pub(super) fn handle(st: &mut BrowserState, chord: &KeyChord) -> bool {
         } else if !st.command_menu.choices.is_empty() {
             let len = st.command_menu.choices.len();
             let next = st.command_menu.selected.map_or(0, |i| (i + 1) % len);
-            let offset = st.command_menu.offset();
-            st.command_menu.selected = Some(next);
-            if offset == st.command_menu.offset() {
-                let row = st.command_menu.list.row_at_index((next - offset) as i32);
-                st.command_menu.list.select_row(row.as_ref());
-            } else {
-                st.command_menu.render();
-            }
+            select_index(&mut st.command_menu, next);
         }
         return true;
     }
@@ -350,15 +354,8 @@ pub(super) fn handle(st: &mut BrowserState, chord: &KeyChord) -> bool {
         if let Some(step) = delta {
             let len = st.command_menu.choices.len();
             if len > 0 {
-                let offset = st.command_menu.offset();
                 let next = (st.command_menu.selected.unwrap_or(0) + step) % len;
-                st.command_menu.selected = Some(next);
-                if offset == st.command_menu.offset() {
-                    let row = st.command_menu.list.row_at_index((next - offset) as i32);
-                    st.command_menu.list.select_row(row.as_ref());
-                } else {
-                    st.command_menu.render();
-                }
+                select_index(&mut st.command_menu, next);
             }
             return true;
         }

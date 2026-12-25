@@ -50,33 +50,18 @@ fn link_find_styles(highlights: &Highlights) -> LinkFindStyles {
     }
 }
 
-pub const CLEAR_LINK_FIND_JS: &str = r#"(function() {
+pub fn clear_link_find_js() -> String {
+    format!(
+        r#"(function() {{
   var state = window.__browser_link_find;
   var nodes = (state && Array.isArray(state.matches))
     ? state.matches
     : document.querySelectorAll("[data-browser-orig-bg]");
-  for (var i = 0; i < nodes.length; i++) {
-    var el = nodes[i];
-    if (!el || !el.style) continue;
-    var bg = el.getAttribute("data-browser-orig-bg");
-    var color = el.getAttribute("data-browser-orig-color");
-    var outline = el.getAttribute("data-browser-orig-outline");
-    if (bg !== null) {
-      el.style.backgroundColor = bg;
-      el.removeAttribute("data-browser-orig-bg");
-    }
-    if (color !== null) {
-      el.style.color = color;
-      el.removeAttribute("data-browser-orig-color");
-    }
-    if (outline !== null) {
-      el.style.outline = outline;
-      el.removeAttribute("data-browser-orig-outline");
-    }
-  }
-  delete window.__browser_link_find;
+  {RESTORE_NODES_JS}
   return "ok";
-})();"#;
+}})();"#
+    )
+}
 
 pub fn follow_link_find_js() -> String {
     format!(

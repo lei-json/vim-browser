@@ -66,6 +66,7 @@ pub struct CosmeticPayload {
     pub generichide: bool,
 }
 
+#[cfg(test)]
 impl CosmeticPayload {
     pub fn is_empty_specific(&self) -> bool {
         self.hide_selectors.is_empty()

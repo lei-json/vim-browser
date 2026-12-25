@@ -3912,13 +3912,26 @@ fn sync_shield_pill(st: &BrowserState) {
     st.shield_label.set_visible(!enabled);
 }
 
+fn active_tab_url_and_privacy(st: &BrowserState) -> (String, bool) {
+    let tab = st.tabs.get(st.active_index);
+    let url = tab.map(|t| t.url.clone()).unwrap_or_default();
+    let is_private = tab.is_some_and(|t| t.private) || st.window_private;
+    (url, is_private)
+}
+
+fn fallback_tab_url(st: &BrowserState, wv: Option<&WebView>, tab_id: u64) -> String {
+    wv.and_then(WebViewExt::uri)
+        .map(|u| u.to_string())
+        .filter(|u| !u.is_empty())
+        .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
+        .unwrap_or_default()
+}
+
 fn toggle_shield(state: &Rc<RefCell<BrowserState>>, arg: ShieldArg) {
     let (history, shield_disabled_file, url, is_private, global_enabled, active_wv) = {
         let st = state.borrow();
-        let tab = st.tabs.get(st.active_index);
-        let url = tab.map(|t| t.url.clone()).unwrap_or_default();
-        let is_private = tab.is_some_and(|t| t.private) || st.window_private;
-        let wv = tab.and_then(Tab::view);
+        let (url, is_private) = active_tab_url_and_privacy(&st);
+        let wv = st.active_view();
         let shield_disabled_file = st.runtime.paths().shield_disabled_file;
         (
             Rc::clone(&st.history),
@@ -4236,12 +4249,7 @@ fn start_hints(state: &Rc<RefCell<BrowserState>>, mode: HintMode) {
                         }
                     }
                     Err(err) => {
-                        let url = wv_cb
-                            .uri()
-                            .map(|u| u.to_string())
-                            .filter(|u| !u.is_empty())
-                            .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
-                            .unwrap_or_default();
+                        let url = fallback_tab_url(&st, Some(&wv_cb), tab_id);
                         let safe_err = sanitize_display_text(&err.to_string());
                         eprintln!(
                             "[hints] show evaluate_javascript failed on {}: {safe_err}",
@@ -4340,13 +4348,7 @@ fn handle_hint_filter_result(
             }
             Ok(s) if s.starts_with("err:") => {
                 let msg = sanitize_display_text(s.strip_prefix("err:").unwrap_or_default());
-                let url = active_wv
-                    .as_ref()
-                    .and_then(WebViewExt::uri)
-                    .map(|u| u.to_string())
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
-                    .unwrap_or_default();
+                let url = fallback_tab_url(&st, active_wv.as_ref(), tab_id);
                 eprintln!("[hints] filter JS error on {}: {msg}", sanitize_display_text(&url));
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
@@ -4360,14 +4362,11 @@ fn handle_hint_filter_result(
                 (None, None, active_wv.clone(), active_wv, false)
             }
             Err(err) => {
-                let url = active_wv
-                    .as_ref()
-                    .and_then(WebViewExt::uri)
-                    .map(|u| u.to_string())
-                    .filter(|u| !u.is_empty())
-                    .or_else(|| st.tabs.iter().find(|t| t.id == tab_id).map(|t| t.url.clone()))
-                    .unwrap_or_default();
-                eprintln!("[hints] filter evaluate_javascript failed on {url}: {err}");
+                let url = fallback_tab_url(&st, active_wv.as_ref(), tab_id);
+                eprintln!(
+                    "[hints] filter evaluate_javascript failed on {}: {err}",
+                    sanitize_display_text(&url)
+                );
                 reset_hint_state(&mut st);
                 set_mode(&mut st, Mode::Normal);
                 set_status(&st, &format!("Hint failed: {err}"));
@@ -4621,7 +4620,7 @@ fn clear_link_find_if_active(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn clear_link_find_on_webview(wv: &WebView) {
-    eval_isolated_js(wv, link_find::CLEAR_LINK_FIND_JS, |_| {});
+    eval_isolated_js(wv, &link_find::clear_link_find_js(), |_| {});
 }
 
 fn run_find_query(state: &Rc<RefCell<BrowserState>>, query: String, force_full_page: bool) {
@@ -5489,9 +5488,7 @@ fn password_lookup_key(origin: &browser_core::UrlOrigin) -> String {
 fn handle_permission_command(state: &Rc<RefCell<BrowserState>>, action: PermAction) {
     let (win, history, url, is_private, last_blocked) = {
         let st = state.borrow();
-        let tab = st.tabs.get(st.active_index);
-        let url = tab.map(|t| t.url.clone()).unwrap_or_default();
-        let is_private = tab.is_some_and(|t| t.private) || st.window_private;
+        let (url, is_private) = active_tab_url_and_privacy(&st);
         (
             st.window.clone(),
             Rc::clone(&st.history),
