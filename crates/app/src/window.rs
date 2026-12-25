@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use browser_core::{
     BrowserRuntime, ClearTarget, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
     HostEffect, Key, KeyHandleResult, MAX_ZOOM, MIN_ZOOM, MarkPosition, Mode, PasswordMode, PermAction,
-    PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind,
+    PermissionKind, PickerItem, PickerKind, PickerSource, SessionAction, SessionTab, ShieldArg,
+    SidebarKind,
     generate_password, host_from_url, origin_from_url, parse_origin, read_firefox_places,
     resolve_firefox_places_path, resolve_input,
     sanitize_navigation_url, session_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
@@ -1227,84 +1228,7 @@ pub fn open_window(
     // Restore saved session tabs lazily: load only the active tab immediately and keep
     // restored background tabs sleeping (`page: None`) until selected.
     if let Some(saved_tabs) = initial_tabs.filter(|tabs| !tabs.is_empty()) {
-        let active_restore = saved_tabs.iter().position(|t| t.active).unwrap_or(0);
-        state.borrow_mut().restoring_session = true;
-        for (idx, tab) in saved_tabs.into_iter().enumerate() {
-            let navigation_for = |target_url: &str, back: Vec<String>, forward: Vec<String>, scroll_y: i32| {
-                if session_url(target_url) {
-                    let clean = |entries: Vec<String>| {
-                        entries.into_iter().filter(|u| session_url(u)).take(50).collect()
-                    };
-                    Navigation {
-                        current: target_url.to_owned(),
-                        restored: !back.is_empty() || !forward.is_empty(),
-                        back: clean(back),
-                        forward: clean(forward),
-                        scroll_y,
-                        restore_y: (scroll_y > 0).then_some(scroll_y),
-                        pending: None,
-                        skip_next_jump: false,
-                    }
-                } else {
-                    Navigation::default()
-                }
-            };
-            if idx == active_restore {
-                let url = (!tab.url.trim().is_empty()).then_some(tab.url);
-                add_tab(&state, url, Some(tab.container), private);
-                if let Some(restored) = state.borrow_mut().tabs.last_mut() {
-                    restored.pinned = tab.pinned;
-                    restored.navigation =
-                        navigation_for(&restored.url, tab.back, tab.forward, tab.scroll_y);
-                }
-            } else {
-                let mut st = state.borrow_mut();
-                let tab_id = st.next_tab_id;
-                st.next_tab_id += 1;
-                let opts = st.runtime.options();
-                let raw_target = if tab.url.trim().is_empty() {
-                    opts.home_url.clone()
-                } else {
-                    tab.url
-                };
-                let candidate = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
-                let target_url = if should_block_navigation("", &candidate) {
-                    "about:blank".to_string()
-                } else {
-                    candidate
-                };
-                let title = if tab.title.trim().is_empty() {
-                    target_url.clone()
-                } else {
-                    tab.title
-                };
-                let navigation = navigation_for(&target_url, tab.back, tab.forward, tab.scroll_y);
-                let tab_private = private || st.window_private;
-                st.tabs.push(Tab {
-                    navigation,
-                    local_marks: BTreeMap::new(),
-                    pinned: tab.pinned,
-                    id: tab_id,
-                    container: tab.container,
-                    private: tab_private,
-                    page: None,
-                    background_since: Some(Instant::now()),
-                    muted: false,
-                    title,
-                    url: target_url,
-                });
-            }
-        }
-        {
-            let mut st = state.borrow_mut();
-            st.restoring_session = false;
-            if active_restore < st.tabs.len() {
-                st.active_index = active_restore;
-            }
-            rebuild_tab_strip(&state, &st);
-            sync_active_tab_ui(&mut st);
-        }
-        focus_active_webview(&state);
+        restore_tabs_lazily(&state, saved_tabs, private);
     } else {
         let start_url = initial_url.unwrap_or_else(|| state.borrow().runtime.options().home_url);
         add_tab(&state, Some(start_url), None, private);
@@ -1855,6 +1779,206 @@ fn handle_import_firefox(state: &Rc<RefCell<BrowserState>>, explicit_path: Optio
         }
         glib::ControlFlow::Break
     });
+}
+
+fn restore_tabs_lazily(
+    state: &Rc<RefCell<BrowserState>>,
+    saved_tabs: Vec<SessionTab>,
+    private: bool,
+) {
+    let active_restore = saved_tabs.iter().position(|t| t.active).unwrap_or(0);
+    let offset = state.borrow().tabs.len();
+    state.borrow_mut().restoring_session = true;
+    for (idx, tab) in saved_tabs.into_iter().enumerate() {
+        let navigation_for =
+            |target_url: &str, back: Vec<String>, forward: Vec<String>, scroll_y: i32| {
+                if session_url(target_url) {
+                    let clean = |entries: Vec<String>| {
+                        entries
+                            .into_iter()
+                            .filter(|u| session_url(u))
+                            .take(50)
+                            .collect()
+                    };
+                    Navigation {
+                        current: target_url.to_owned(),
+                        restored: !back.is_empty() || !forward.is_empty(),
+                        back: clean(back),
+                        forward: clean(forward),
+                        scroll_y,
+                        restore_y: (scroll_y > 0).then_some(scroll_y),
+                        pending: None,
+                        skip_next_jump: false,
+                    }
+                } else {
+                    Navigation::default()
+                }
+            };
+        if idx == active_restore {
+            let url = (!tab.url.trim().is_empty()).then_some(tab.url);
+            add_tab(state, url, Some(tab.container), private);
+            if let Some(restored) = state.borrow_mut().tabs.last_mut() {
+                restored.pinned = tab.pinned;
+                restored.navigation =
+                    navigation_for(&restored.url, tab.back, tab.forward, tab.scroll_y);
+            }
+        } else {
+            let mut st = state.borrow_mut();
+            let tab_id = st.next_tab_id;
+            st.next_tab_id += 1;
+            let opts = st.runtime.options();
+            let raw_target = if tab.url.trim().is_empty() {
+                opts.home_url.clone()
+            } else {
+                tab.url
+            };
+            let candidate =
+                sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
+            let target_url = if should_block_navigation("", &candidate) {
+                "about:blank".to_string()
+            } else {
+                candidate
+            };
+            let title = if tab.title.trim().is_empty() {
+                target_url.clone()
+            } else {
+                tab.title
+            };
+            let navigation = navigation_for(&target_url, tab.back, tab.forward, tab.scroll_y);
+            let tab_private = private || st.window_private;
+            st.tabs.push(Tab {
+                navigation,
+                local_marks: BTreeMap::new(),
+                pinned: tab.pinned,
+                id: tab_id,
+                container: tab.container,
+                private: tab_private,
+                page: None,
+                background_since: Some(Instant::now()),
+                muted: false,
+                title,
+                url: target_url,
+            });
+        }
+    }
+    {
+        let mut st = state.borrow_mut();
+        st.restoring_session = false;
+        if offset + active_restore < st.tabs.len() {
+            st.active_index = offset + active_restore;
+        }
+        rebuild_tab_strip(state, &st);
+        sync_active_tab_ui(&mut st);
+    }
+    focus_active_webview(state);
+}
+
+fn handle_session_action(state: &Rc<RefCell<BrowserState>>, action: SessionAction) {
+    if state.borrow().window_private {
+        set_status(&state.borrow(), "Named sessions are disabled in private windows");
+        return;
+    }
+    match action {
+        SessionAction::Save(name) => {
+            let (history, tabs) = {
+                let st = state.borrow();
+                (Rc::clone(&st.history), collect_session_tabs(&st))
+            };
+            if tabs.is_empty() {
+                set_status(&state.borrow(), "No normal tabs to save");
+                return;
+            }
+            let count = tabs.len();
+            match history.save_named_session(&name, &tabs) {
+                Ok(()) => set_status(
+                    &state.borrow(),
+                    &format!("Saved session '{name}' ({count} tab(s))"),
+                ),
+                Err(err) => set_status(&state.borrow(), &format!("Session save failed: {err}")),
+            }
+        }
+        SessionAction::List => {
+            let res = state.borrow().history.list_named_sessions();
+            match res {
+                Ok(list) if list.is_empty() => set_status(&state.borrow(), "No saved sessions"),
+                Ok(list) => {
+                    let summary = list
+                        .into_iter()
+                        .map(|(name, n)| format!("{name} ({n})"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    set_status(&state.borrow(), &format!("Sessions: {summary}"));
+                }
+                Err(err) => set_status(&state.borrow(), &format!("Session list failed: {err}")),
+            }
+        }
+        SessionAction::Delete(name) => {
+            let res = state.borrow().history.delete_named_session(&name);
+            match res {
+                Ok(true) => set_status(&state.borrow(), &format!("Deleted session '{name}'")),
+                Ok(false) => set_status(&state.borrow(), &format!("No session named '{name}'")),
+                Err(err) => set_status(&state.borrow(), &format!("Session delete failed: {err}")),
+            }
+        }
+        SessionAction::Load(name) => {
+            let saved = match state.borrow().history.load_named_session(&name) {
+                Ok(tabs) if tabs.is_empty() => {
+                    set_status(&state.borrow(), &format!("No session named '{name}'"));
+                    return;
+                }
+                Ok(tabs) => tabs,
+                Err(err) => {
+                    set_status(&state.borrow(), &format!("Session load failed: {err}"));
+                    return;
+                }
+            };
+            // Remove existing normal tabs while keeping open private tabs untouched.
+            let (stack, removed_items) = {
+                let mut st = state.borrow_mut();
+                let mut kept = Vec::new();
+                let mut removed = Vec::new();
+                for tab in std::mem::take(&mut st.tabs) {
+                    if tab.private {
+                        kept.push(tab);
+                    } else {
+                        let insp = st.inspector_open.remove(&tab.id);
+                        st.redirect_rewrites.remove(&tab.id);
+                        st.popup_counts.remove(&tab.id);
+                        if st.popup_tabs.remove(&tab.id) {
+                            st.global_popups = st.global_popups.saturating_sub(1);
+                        }
+                        removed.push((tab.page, insp));
+                    }
+                }
+                st.tabs = kept;
+                st.active_index = 0;
+                st.jumplist.clear();
+                st.previous_mark = None;
+                (st.stack.clone(), removed)
+            };
+            for (page, insp) in removed_items {
+                if let Some(page) = page {
+                    if let Some(handler_id) = insp {
+                        if let Some(inspector) = page.view.inspector() {
+                            inspector.disconnect(handler_id);
+                            inspector.close();
+                        }
+                        if let Some(settings) = WebViewExt::settings(&page.view) {
+                            settings.set_enable_developer_extras(false);
+                        }
+                    }
+                    stack.remove(&page.view);
+                }
+            }
+            let count = saved.len();
+            restore_tabs_lazily(state, saved, false);
+            persist_session(state);
+            set_status(
+                &state.borrow(),
+                &format!("Loaded session '{name}' ({count} tab(s))"),
+            );
+        }
+    }
 }
 
 fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
@@ -3148,6 +3272,7 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             HostEffect::JumpForward => jumplist::jump_forward(state),
             HostEffect::ListJumps => jumplist::list_jumps(state),
             HostEffect::ImportFirefox(path) => handle_import_firefox(state, path),
+            HostEffect::Session(action) => handle_session_action(state, action),
             HostEffect::Hibernate => hibernation::run(state, Duration::ZERO),
             HostEffect::TogglePin => {
                 let mut st = state.borrow_mut();
@@ -4284,29 +4409,31 @@ fn travel(state: &Rc<RefCell<BrowserState>>, direction: Direction) {
     }
 }
 
+fn collect_session_tabs(st: &BrowserState) -> Vec<SessionTab> {
+    st.tabs
+        .iter()
+        .enumerate()
+        .filter(|(_, tab)| !tab.private)
+        .map(|(idx, tab)| SessionTab {
+            url: tab.url.clone(),
+            title: tab.title.clone(),
+            container: tab.container.clone(),
+            active: idx == st.active_index,
+            pinned: tab.pinned,
+            back: tab.navigation.back.clone(),
+            forward: tab.navigation.forward.clone(),
+            scroll_y: tab.navigation.scroll_y,
+        })
+        .collect()
+}
+
 fn persist_session(state: &Rc<RefCell<BrowserState>>) {
     let (history, window_id, tabs) = {
         let st = state.borrow();
         if st.window_private || st.restoring_session || !st.runtime.options().restore_session {
             return;
         }
-        let tabs: Vec<SessionTab> = st
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, tab)| !tab.private)
-            .map(|(idx, tab)| SessionTab {
-                url: tab.url.clone(),
-                title: tab.title.clone(),
-                container: tab.container.clone(),
-                active: idx == st.active_index,
-                pinned: tab.pinned,
-                back: tab.navigation.back.clone(),
-                forward: tab.navigation.forward.clone(),
-                scroll_y: tab.navigation.scroll_y,
-            })
-            .collect();
-        (Rc::clone(&st.history), st.window_id, tabs)
+        (Rc::clone(&st.history), st.window_id, collect_session_tabs(&st))
     };
     let _ = history.save_window_session(window_id, &tabs);
 }

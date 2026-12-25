@@ -75,7 +75,8 @@ pub(crate) fn complete<'a>(
     let matches = |label: &&str| label.starts_with(&query);
     let values: &[&str] = match (cmd, before.trim().to_ascii_lowercase().as_str()) {
         (Builtin::Clear, "") => &["history", "cookies", "cache", "session", "all"],
-        (Builtin::Cache | Builtin::Cookies | Builtin::History | Builtin::Session, "") => &["clear"],
+        (Builtin::Cache | Builtin::Cookies | Builtin::History, "") => &["clear"],
+        (Builtin::Session, "") => &["clear", "save", "load", "list", "delete"],
         (Builtin::Import, "") => &["firefox"],
         (Builtin::Js, "") => &["on", "off"],
         (Builtin::Shield, "") => &["on", "off", "toggle", "update"],
@@ -258,7 +259,15 @@ mod tests {
             let results = lines(prompt);
             assert!(!results.is_empty());
             for line in results {
-                assert!(parse_command(&line).is_ok(), "{line}");
+                if matches!(
+                    line.as_str(),
+                    "session save" | "session load" | "session delete"
+                ) {
+                    assert!(parse_command(&line).is_err(), "{line}");
+                    assert!(parse_command(&format!("{line} work")).is_ok(), "{line} work");
+                } else {
+                    assert!(parse_command(&line).is_ok(), "{line}");
+                }
             }
         }
     }

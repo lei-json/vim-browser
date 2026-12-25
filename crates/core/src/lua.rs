@@ -667,6 +667,7 @@ impl BrowserRuntime {
             ParsedCommand::DeleteMarks(names) => self.push_effect(HostEffect::DeleteMarks(names)),
             ParsedCommand::ListJumps => self.push_effect(HostEffect::ListJumps),
             ParsedCommand::ImportFirefox(path) => self.push_effect(HostEffect::ImportFirefox(path)),
+            ParsedCommand::Session(action) => self.push_effect(HostEffect::Session(action)),
             ParsedCommand::Hibernate => self.push_effect(HostEffect::Hibernate),
             ParsedCommand::TogglePin => self.push_effect(HostEffect::TogglePin),
             ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
@@ -1707,6 +1708,26 @@ mod tests {
         );
         assert!(rt.run_command(":import").0.is_err());
         assert!(rt.run_command(":import chrome").0.is_err());
+        assert_eq!(
+            rt.run_command(":session save work"),
+            (Ok(()), vec![HostEffect::Session(crate::SessionAction::Save("work".into()))])
+        );
+        assert_eq!(
+            rt.run_command(":session load work"),
+            (Ok(()), vec![HostEffect::Session(crate::SessionAction::Load("work".into()))])
+        );
+        assert_eq!(
+            rt.run_command(":session list"),
+            (Ok(()), vec![HostEffect::Session(crate::SessionAction::List)])
+        );
+        assert_eq!(
+            rt.run_command(":session delete work"),
+            (Ok(()), vec![HostEffect::Session(crate::SessionAction::Delete("work".into()))])
+        );
+        assert!(rt.run_command(":session save clear").0.is_err());
+        assert!(rt.run_command(":session save ../bad").0.is_err());
+        assert!(rt.run_command(":session load").0.is_err());
+        assert!(rt.complete_command(":session ", &[], &[]).iter().any(|c| c.label == "save"));
         assert_eq!(rt.complete_command(":mar", &[], &[])[0].line, ":marks");
         assert_eq!(rt.complete_command(":jum", &[], &[])[0].line, ":jumps");
         assert_eq!(rt.run_command(":jumps"), (Ok(()), vec![HostEffect::ListJumps]));

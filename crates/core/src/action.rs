@@ -471,12 +471,21 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionAction {
+    Save(String),
+    Load(String),
+    List,
+    Delete(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEffect {
     ListMarks,
     DeleteMarks(String),
     ListJumps,
     ImportFirefox(Option<String>),
+    Session(SessionAction),
     NewTab {
         url: Option<String>,
         container: Option<ContainerId>,

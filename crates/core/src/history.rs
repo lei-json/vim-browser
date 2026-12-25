@@ -104,6 +104,23 @@ pub fn session_url(url: &str) -> bool {
         })
 }
 
+pub fn is_valid_session_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "clear" | "save" | "load" | "list" | "delete"
+        )
+}
+
+fn decode_navigation(raw: Option<String>) -> (Vec<String>, Vec<String>, i32) {
+    raw.and_then(|s| serde_json::from_str::<(Vec<String>, Vec<String>, i32)>(&s).ok())
+        .unwrap_or_default()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MarkPosition {
     pub url: String,
@@ -172,6 +189,17 @@ impl HistoryStore {
                 url TEXT NOT NULL,
                 container TEXT NOT NULL,
                 scroll_y INTEGER NOT NULL CHECK(scroll_y >= 0)
+            );
+            CREATE TABLE IF NOT EXISTS named_sessions (
+                name TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                container TEXT NOT NULL,
+                is_active INTEGER NOT NULL DEFAULT 0,
+                pinned INTEGER NOT NULL DEFAULT 0,
+                navigation TEXT,
+                PRIMARY KEY (name, position)
             );
             CREATE TABLE IF NOT EXISTS shield_disabled_hosts (
                 host TEXT PRIMARY KEY
@@ -535,9 +563,7 @@ impl HistoryStore {
             let title: String = row.get(2)?;
             let container: String = row.get(3)?;
             let active: i64 = row.get(4)?;
-            let navigation = row.get::<_, Option<String>>(6).ok().flatten()
-                .and_then(|raw| serde_json::from_str::<(Vec<String>, Vec<String>, i32)>(&raw).ok())
-                .unwrap_or_default();
+            let navigation = decode_navigation(row.get::<_, Option<String>>(6).ok().flatten());
             Ok((window_id, url, title, container, active != 0, row.get::<_, bool>(5)?, navigation))
         })?;
         let mut out: Vec<(i64, Vec<SessionTab>)> = Vec::new();
@@ -564,6 +590,92 @@ impl HistoryStore {
             }
         }
         Ok(out)
+    }
+
+    pub fn save_named_session(&self, name: &str, tabs: &[SessionTab]) -> Result<()> {
+        if !is_valid_session_name(name) {
+            return Err(rusqlite::Error::InvalidParameterName("invalid session name".into()));
+        }
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM named_sessions WHERE name = ?1", params![name])?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO named_sessions (name, position, url, title, container, is_active, pinned, navigation)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (idx, tab) in tabs.iter().enumerate() {
+                stmt.execute(params![
+                    name,
+                    idx as i64,
+                    tab.url,
+                    tab.title,
+                    tab.container.as_str(),
+                    i64::from(tab.active),
+                    tab.pinned,
+                    serde_json::to_string(&(&tab.back, &tab.forward, tab.scroll_y)).ok(),
+                ])?;
+            }
+        }
+        tx.commit()
+    }
+
+    pub fn load_named_session(&self, name: &str) -> Result<Vec<SessionTab>> {
+        if !is_valid_session_name(name) {
+            return Err(rusqlite::Error::InvalidParameterName("invalid session name".into()));
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT url, title, container, is_active, pinned,
+                    CASE WHEN length(navigation) <= 1048576 THEN navigation END
+             FROM named_sessions
+             WHERE name = ?1
+             ORDER BY pinned DESC, position ASC",
+        )?;
+        let rows = stmt.query_map(params![name], |row| {
+            let url: String = row.get(0)?;
+            let title: String = row.get(1)?;
+            let container: String = row.get(2)?;
+            let active: i64 = row.get(3)?;
+            let pinned: bool = row.get(4)?;
+            let navigation = decode_navigation(row.get::<_, Option<String>>(5).ok().flatten());
+            Ok((url, title, container, active != 0, pinned, navigation))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (url, title, raw_container, active, pinned, (back, forward, scroll_y)) = row?;
+            if let Ok(container) = ContainerId::new(&raw_container) {
+                out.push(SessionTab {
+                    url,
+                    title,
+                    container,
+                    active,
+                    pinned,
+                    back,
+                    forward,
+                    scroll_y,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_named_sessions(&self) -> Result<Vec<(String, usize)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT name, COUNT(*) FROM named_sessions GROUP BY name ORDER BY name ASC",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?.max(0) as usize))
+        })?;
+        rows.collect()
+    }
+
+    pub fn delete_named_session(&self, name: &str) -> Result<bool> {
+        if !is_valid_session_name(name) {
+            return Err(rusqlite::Error::InvalidParameterName("invalid session name".into()));
+        }
+        Ok(self
+            .conn
+            .execute("DELETE FROM named_sessions WHERE name = ?1", params![name])?
+            > 0)
     }
 
     pub fn clear_session(&self) -> Result<()> {
@@ -664,6 +776,7 @@ impl HistoryStore {
 
     pub fn clear_site_data_records(&self) -> Result<()> {
         self.conn.execute("DELETE FROM marks", [])?;
+        self.conn.execute("DELETE FROM named_sessions", [])?;
         self.conn.execute("DELETE FROM site_permissions", [])?;
         self.conn.execute("DELETE FROM shield_disabled_hosts", [])?;
         self.conn.execute("DELETE FROM site_zoom", [])?;
@@ -1181,5 +1294,49 @@ mod tests {
         assert!(bms.iter().any(|b| b.url == "https://rust-lang.org/" && b.title == "My Rust"));
         assert!(bms.iter().any(|b| b.url == "https://example.com/ff" && b.title == "FF Example"));
         assert_eq!(store.deduped_history(10).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn saves_loads_lists_deletes_and_clears_named_sessions() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        assert!(!is_valid_session_name(""));
+        assert!(!is_valid_session_name("clear"));
+        assert!(!is_valid_session_name("../evil"));
+        assert!(is_valid_session_name("work_2026-q1"));
+        let tabs = vec![
+            SessionTab {
+                url: "https://a.example".into(),
+                title: "A".into(),
+                container: ContainerId::new("work").unwrap(),
+                active: false,
+                pinned: true,
+                back: vec!["https://prev.example".into()],
+                forward: vec![],
+                scroll_y: 420,
+            },
+            SessionTab {
+                url: "https://b.example".into(),
+                title: "B".into(),
+                container: ContainerId::default(),
+                active: true,
+                pinned: false,
+                back: vec![],
+                forward: vec![],
+                scroll_y: 0,
+            },
+        ];
+        store.save_named_session("work", &tabs).unwrap();
+        assert_eq!(store.list_named_sessions().unwrap(), vec![("work".into(), 2)]);
+        let loaded = store.load_named_session("work").unwrap();
+        assert_eq!(loaded, tabs);
+        // :session clear leaves named sessions intact.
+        store.clear_session().unwrap();
+        assert_eq!(store.list_named_sessions().unwrap().len(), 1);
+        assert!(store.delete_named_session("work").unwrap());
+        assert!(!store.delete_named_session("work").unwrap());
+        assert!(store.list_named_sessions().unwrap().is_empty());
+        store.save_named_session("research", &tabs).unwrap();
+        store.clear_site_data_records().unwrap();
+        assert!(store.list_named_sessions().unwrap().is_empty());
     }
 }

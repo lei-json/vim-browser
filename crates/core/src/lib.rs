@@ -19,7 +19,7 @@ pub mod permissions;
 pub mod url;
 
 pub use action::{
-    Action, ClearTarget, HintMode, HostEffect, PermAction, ShieldArg, SidebarKind,
+    Action, ClearTarget, HintMode, HostEffect, PermAction, SessionAction, ShieldArg, SidebarKind,
     parse_action_name,
 };
 pub use command::{CommandParseError, MAX_ZOOM, MIN_ZOOM, ParsedCommand, ZoomArg, parse_command};
@@ -31,7 +31,10 @@ pub use firefox::{FirefoxImport, ImportedEntry, read_firefox_places, resolve_fir
 pub use fs_sec::{current_euid, is_trusted_unix_dir_mode, is_trusted_unix_mode, set_unix_mode_nofollow};
 pub use fuzzy::{PickerItem, PickerKind, PickerMatch, PickerSource, fuzzy_score, rank_picker_items};
 pub use highlights::{Highlight, Highlights, VALID_HIGHLIGHT_GROUPS};
-pub use history::{BookmarkEntry, HistoryEntry, HistoryStore, MarkPosition, SessionTab, session_url};
+pub use history::{
+    BookmarkEntry, HistoryEntry, HistoryStore, MarkPosition, SessionTab, is_valid_session_name,
+    session_url,
+};
 pub use key::{Key, KeyChord, KeyParseError, KeySeq, Modifiers, parse_key_seq};
 pub use keymap::{Binding, BindingInfo, CallbackId, KeyMatch, Keymap};
 pub use lua::{BrowserRuntime, KeyHandleResult};

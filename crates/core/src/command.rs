@@ -1,7 +1,7 @@
 use std::error::Error;
 use std::fmt;
 
-use crate::action::{ClearTarget, HintMode, PermAction, ShieldArg, SidebarKind};
+use crate::action::{ClearTarget, HintMode, PermAction, SessionAction, ShieldArg, SidebarKind};
 use crate::config::ContainerId;
 use crate::mode::Mode;
 use crate::passwords::PasswordMode;
@@ -47,6 +47,7 @@ pub enum ParsedCommand {
     ShieldUpdate,
     Pick,
     ClearData(ClearTarget),
+    Session(SessionAction),
     Sidebar(SidebarKind),
     Hint(HintMode),
     Perm(PermAction),
@@ -144,7 +145,7 @@ builtin_commands! {
     Quit => "quit" | "q", "Quit the browser";
     Reader => "reader", "Toggle reader mode";
     Reload => "reload", "Reload the page";
-    Session => "session", "Clear the saved session";
+    Session => "session", "Manage or clear saved sessions";
     SessionClear => "session-clear", "Clear the saved session";
     Shield => "shield", "Control content blocking";
     Sidebar => "sidebar", "Toggle a sidebar";
@@ -333,15 +334,43 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         }
         Builtin::Bookmarks => Ok(ParsedCommand::Sidebar(SidebarKind::Bookmarks)),
         Builtin::Session => {
-            if rest.eq_ignore_ascii_case("clear") {
-                Ok(ParsedCommand::ClearData(ClearTarget::Session))
-            } else if rest.is_empty() {
-                Err(CommandParseError::MissingArg("session <clear>"))
-            } else {
-                Err(CommandParseError::InvalidArg {
+            let parts = split_args(rest);
+            match parts.as_slice() {
+                [] => Err(CommandParseError::MissingArg(
+                    "session <clear|save|load|list|delete>",
+                )),
+                [sub] if sub.eq_ignore_ascii_case("clear") => {
+                    Ok(ParsedCommand::ClearData(ClearTarget::Session))
+                }
+                [sub] if sub.eq_ignore_ascii_case("list") => {
+                    Ok(ParsedCommand::Session(SessionAction::List))
+                }
+                [sub, name]
+                    if matches!(
+                        sub.to_ascii_lowercase().as_str(),
+                        "save" | "load" | "delete"
+                    ) =>
+                {
+                    if !crate::history::is_valid_session_name(name) {
+                        return Err(CommandParseError::InvalidArg {
+                            cmd: "session",
+                            detail: format!("invalid session name '{name}'"),
+                        });
+                    }
+                    let action = match sub.to_ascii_lowercase().as_str() {
+                        "save" => SessionAction::Save(name.clone()),
+                        "load" => SessionAction::Load(name.clone()),
+                        "delete" => SessionAction::Delete(name.clone()),
+                        _ => unreachable!(),
+                    };
+                    Ok(ParsedCommand::Session(action))
+                }
+                _ => Err(CommandParseError::InvalidArg {
                     cmd: "session",
-                    detail: format!("expected 'clear' (got '{rest}')"),
-                })
+                    detail: format!(
+                        "expected 'clear', 'list', or 'save|load|delete <name>' (got '{rest}')"
+                    ),
+                }),
             }
         }
         Builtin::SessionClear => Ok(ParsedCommand::ClearData(ClearTarget::Session)),

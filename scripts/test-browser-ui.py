@@ -614,6 +614,31 @@ esac
         raise AssertionError("re-running :import firefox duplicated history")
     print("PASS :import firefox (snapshot copy, unsafe filter, idempotent)")
 
+    # Named sessions: save, navigate away, load lazily (background tab stays unloaded), delete.
+    server.lazy_loaded.clear()
+    keys(f":tabnew {url}/lazy\n")
+    wait_for(server.lazy_loaded.is_set, "opened /lazy for named session")
+    keys("gT:session save work\n")
+    wait_for(lambda: conn.execute(
+        "SELECT COUNT(*) FROM named_sessions WHERE name = 'work'"
+    ).fetchone()[0] == 2, ":session save work stored 2 tabs")
+    keys("gt:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)], "closed /lazy before loading named session")
+    server.lazy_loaded.clear()
+    keys(":session load work\n")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1), (url + "/lazy", 0, 0)],
+             ":session load work restored both tabs")
+    time.sleep(0.3)
+    if server.lazy_loaded.is_set():
+        raise AssertionError(":session load eagerly loaded background tab")
+    keys("gt:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)], "closed background tab after named session load")
+    keys(":session delete work\n")
+    wait_for(lambda: conn.execute(
+        "SELECT COUNT(*) FROM named_sessions WHERE name = 'work'"
+    ).fetchone()[0] == 0, ":session delete work removed saved session")
+    print("PASS named sessions (save, lazy load, delete)")
+
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and not cmd_history() and rows("bookmarks"),
              ":history clear wiped visits and command history while keeping bookmarks")
