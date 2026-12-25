@@ -663,7 +663,6 @@ impl BrowserRuntime {
             ParsedCommand::ToggleSpellcheck => self.push_effect(HostEffect::ToggleSpellcheck),
             ParsedCommand::ToggleMute => self.push_effect(HostEffect::ToggleMute),
             ParsedCommand::TogglePlayback => self.push_effect(HostEffect::TogglePlayback),
-            ParsedCommand::ListMarks => self.push_effect(HostEffect::ListMarks),
             ParsedCommand::DeleteMarks(names) => self.push_effect(HostEffect::DeleteMarks(names)),
             ParsedCommand::ListJumps => self.push_effect(HostEffect::ListJumps),
             ParsedCommand::ImportFirefox(path) => self.push_effect(HostEffect::ImportFirefox(path)),
@@ -1732,7 +1731,10 @@ mod tests {
         assert_eq!(rt.complete_command(":jum", &[], &[])[0].line, ":jumps");
         assert_eq!(rt.run_command(":jumps"), (Ok(()), vec![HostEffect::ListJumps]));
         assert!(rt.run_command(":jumps extra").0.is_err());
-        assert_eq!(rt.run_command(":marks"), (Ok(()), vec![HostEffect::ListMarks]));
+        assert_eq!(
+            rt.run_command(":marks"),
+            (Ok(()), vec![HostEffect::ToggleSidebar(SidebarKind::Marks)])
+        );
         assert_eq!(rt.run_command(":delmarks aB C"), (Ok(()), vec![HostEffect::DeleteMarks("aBC".into())]));
         for invalid in [":marks extra", ":delmarks", ":delmarks a1", ":delmarks A λ"] {
             let (result, effects) = rt.run_command(invalid);

@@ -48,8 +48,8 @@ use crate::passwords;
 use crate::picker::{Picker, PickerTarget};
 use crate::reader;
 use crate::sidebar::{
-    DownloadKeyAction, PageAction, PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT, Sidebar, SidebarData,
-    SidebarEntry, download_key_action,
+    DownloadKeyAction, MarkSidebarItem, PageAction, PasswordSidebarMeta, SIDEBAR_HISTORY_LIMIT,
+    Sidebar, SidebarData, SidebarEntry, download_key_action,
 };
 use crate::theme;
 use crate::which_key::WhichKey;
@@ -801,7 +801,7 @@ pub fn open_window(
                 set_mode(&mut st, Mode::Normal);
                 Rc::clone(&st.sidebar)
             };
-            sidebar.select_first_activatable();
+            sidebar.select_first_leaf();
             sidebar.list_box.grab_focus();
         });
     }
@@ -3311,7 +3311,6 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
             }
             HostEffect::SetMark(name) => marks::set_mark(state, name),
             HostEffect::JumpMark(name) => marks::jump_mark(state, name),
-            HostEffect::ListMarks => marks::list_marks(state),
             HostEffect::DeleteMarks(names) => marks::delete_marks(state, &names),
             HostEffect::JumpBack => jumplist::jump_back(state),
             HostEffect::JumpForward => jumplist::jump_forward(state),
@@ -4047,10 +4046,6 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         Some(PickerTarget::Account(request, account)) => {
             focus_active_webview(state);
             start_lookup(state, request, Some(account));
-        }
-        Some(PickerTarget::Mark(name)) => {
-            focus_active_webview(state);
-            marks::jump_mark(state, name);
         }
         Some(PickerTarget::Jump(idx)) => {
             focus_active_webview(state);
@@ -5700,6 +5695,7 @@ fn activate_sidebar_row(state: &Rc<RefCell<BrowserState>>, idx: usize) {
             };
             navigate_active_tab_checked(state, &sanitized, true);
         }
+        SidebarEntry::Mark { name, .. } => marks::jump_mark(state, name),
         SidebarEntry::DownloadDir(dir) => open_download_folder(state, &dir),
         SidebarEntry::Download {
             id,
@@ -6039,11 +6035,16 @@ fn refresh_sidebar_if_open(state: &Rc<RefCell<BrowserState>>) {
 }
 
 fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bool) {
-    let (sidebar, history, downloads, runtime, active_url, include_private_downloads) = {
+    let (sidebar, history, downloads, runtime, active_url, include_private_downloads, mark_items) = {
         let st = state.borrow();
         let active = st.tabs.get(st.active_index);
         let url = active.map(|t| t.url.clone()).unwrap_or_default();
         let is_private = active_tab_is_private(&st);
+        let mark_items = if kind == SidebarKind::Marks {
+            marks::sidebar_items(&st)
+        } else {
+            Vec::new()
+        };
         (
             Rc::clone(&st.sidebar),
             Rc::clone(&st.history),
@@ -6051,6 +6052,7 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
             Rc::clone(&st.runtime),
             url,
             is_private,
+            mark_items,
         )
     };
     let data = load_sidebar_data(
@@ -6059,6 +6061,7 @@ fn render_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind, show: bo
         &runtime,
         &active_url,
         include_private_downloads,
+        mark_items,
         kind,
     );
     if show {
@@ -6074,6 +6077,7 @@ fn load_sidebar_data(
     runtime: &BrowserRuntime,
     active_url: &str,
     include_private_downloads: bool,
+    mark_items: Vec<MarkSidebarItem>,
     kind: SidebarKind,
 ) -> SidebarData {
     match kind {
@@ -6083,6 +6087,7 @@ fn load_sidebar_data(
         SidebarKind::History => {
             SidebarData::History(history.deduped_history(SIDEBAR_HISTORY_LIMIT).unwrap_or_default())
         }
+        SidebarKind::Marks => SidebarData::Marks(mark_items),
         SidebarKind::Passwords => {
             let opts = runtime.options();
             let resolved_provider =

@@ -65,7 +65,7 @@ impl Section {
 }
 
 const COMMAND_REFERENCE: &[(&str, &str)] = &[
-    (":marks / :delmarks", "Search or delete marks"),
+    (":marks / :delmarks", "Marks sidebar / delete marks"),
     (":jumps", "Browse jumplist"),
     (":session save|load|list|delete", "Manage named sessions"),
     (":import firefox [path]", "Import bookmarks & history"),

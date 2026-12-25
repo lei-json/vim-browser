@@ -130,7 +130,7 @@ In `Normal` mode, Vim marks save and jump to exact vertical scroll positions whi
 | `mA`–`mZ` | Save a global mark with URL, container, and scroll position (SQLite for normal tabs, in-memory for private tabs) |
 | `` `A ``–`` `Z `` | Jump to a global mark (switching and waking a matching tab, or opening a new tab) |
 | ``` `` ``` | Return to the previous position before the last mark jump |
-| `:marks` | Open the inline fuzzy picker listing current local marks and global marks |
+| `:marks` / `:sidebar marks` | Toggle the left Marks sidebar (`local` and `global` groups, `o`/`Return` jump, `yy` copy URL, `dd` delete, `/` filter, `q`/`Esc` close; bind `toggle_marks_sidebar` in Lua) |
 | `:delmarks <letters>` | Delete matching local (`a-z`) and global (`A-Z`) marks |
 
 Global marks require `http://` or `https://` URLs without userinfo or control characters. Private global marks and private previous-mark state stay strictly in memory and clear when the last private tab closes or on `:clear all` in a private window. Normal `:clear all` clears persisted global marks and normal tabs' local marks.

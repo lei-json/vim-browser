@@ -81,7 +81,7 @@ pub(crate) fn complete<'a>(
         (Builtin::Js, "") => &["on", "off"],
         (Builtin::Shield, "") => &["on", "off", "toggle", "update"],
         (Builtin::Zoom, "") => &["in", "out", "reset"],
-        (Builtin::Sidebar, "") => &["bookmarks", "history", "passwords", "downloads"],
+        (Builtin::Sidebar, "") => &["bookmarks", "history", "passwords", "downloads", "marks"],
         (Builtin::Perm, "") => &["allow", "deny", "list"],
         (Builtin::Perm, "allow" | "deny") => &[
             "notifications",
@@ -149,7 +149,7 @@ fn destinations(
             PickerKind::Bookmark => "Bookmark",
             PickerKind::History => "History",
             PickerKind::Tab => "Tab",
-            PickerKind::Mark(_) | PickerKind::Jump(_) | PickerKind::Account => continue,
+            PickerKind::Jump(_) | PickerKind::Account => continue,
         };
         if !seen.insert(item.url.as_str())
             || parse_origin(&item.url).is_none()

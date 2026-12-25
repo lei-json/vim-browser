@@ -507,9 +507,22 @@ esac
              "double backtick returned to previous tab")
     keys(":marks\n")
     time.sleep(0.15)
-    keys("A\n")
+    keys("/A\n")
+    time.sleep(0.15)
+    keyval(65293)  # Return jumps to global mark A while keeping sidebar open
     wait_for(lambda: tabs() == [(url + "/long", 1), (url + "/sample.pdf", 0)],
-             ":marks picker filtered A and jumped to global mark A")
+             ":marks sidebar filtered A and jumped to global mark A")
+    # Re-open/refocus marks sidebar to verify dd deletes a global mark directly.
+    keys(":sidebar marks\n")
+    time.sleep(0.1)
+    keys(":sidebar marks\n")
+    time.sleep(0.15)
+    keys("/B\n")
+    time.sleep(0.15)
+    keys("dd")
+    wait_for(lambda: "B" not in saved_marks(), "dd in Marks sidebar deleted global mark B")
+    keys("q")
+    time.sleep(0.1)
     # Unpin and close /long, then jump to global mark A to verify new tab + scroll restore.
     keys(":pin\n:tabclose\n")
     wait_for(lambda: tabs() == [(url + "/sample.pdf", 1)], "closed /long tab")

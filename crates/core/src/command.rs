@@ -57,7 +57,6 @@ pub enum ParsedCommand {
     ToggleSpellcheck,
     ToggleMute,
     TogglePlayback,
-    ListMarks,
     DeleteMarks(String),
     ListJumps,
     ImportFirefox(Option<String>),
@@ -386,6 +385,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
             "downloads" | "download" | "dl" | "d" => {
                 Ok(ParsedCommand::Sidebar(SidebarKind::Downloads))
             }
+            "marks" | "mark" | "m" => Ok(ParsedCommand::Sidebar(SidebarKind::Marks)),
             _ => Err(CommandParseError::InvalidArg {
                 cmd: "sidebar",
                 detail: format!(
@@ -457,7 +457,7 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         Builtin::Mute => Err(CommandParseError::InvalidArg { cmd: "mute", detail: "expected no arguments".into() }),
         Builtin::Play if rest.is_empty() => Ok(ParsedCommand::TogglePlayback),
         Builtin::Play => Err(CommandParseError::InvalidArg { cmd: "play", detail: "expected no arguments".into() }),
-        Builtin::Marks if rest.is_empty() => Ok(ParsedCommand::ListMarks),
+        Builtin::Marks if rest.is_empty() => Ok(ParsedCommand::Sidebar(SidebarKind::Marks)),
         Builtin::Marks => Err(CommandParseError::InvalidArg {
             cmd: "marks",
             detail: "expected no arguments".into(),
@@ -730,6 +730,14 @@ mod tests {
         assert_eq!(
             parse_command(":sidebar downloads").unwrap(),
             ParsedCommand::Sidebar(SidebarKind::Downloads)
+        );
+        assert_eq!(
+            parse_command(":sidebar marks").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Marks)
+        );
+        assert_eq!(
+            parse_command(":marks").unwrap(),
+            ParsedCommand::Sidebar(SidebarKind::Marks)
         );
         assert_eq!(
             parse_command(":yank-hint").unwrap(),

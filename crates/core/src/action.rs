@@ -27,6 +27,7 @@ pub enum SidebarKind {
     History,
     Passwords,
     Downloads,
+    Marks,
 }
 
 impl fmt::Display for SidebarKind {
@@ -36,6 +37,7 @@ impl fmt::Display for SidebarKind {
             SidebarKind::History => f.write_str("history"),
             SidebarKind::Passwords => f.write_str("passwords"),
             SidebarKind::Downloads => f.write_str("downloads"),
+            SidebarKind::Marks => f.write_str("marks"),
         }
     }
 }
@@ -401,6 +403,7 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
         "toggle_downloads_sidebar" | "open_downloads" | "downloads" => {
             Some(Action::ToggleSidebar(SidebarKind::Downloads))
         }
+        "toggle_marks_sidebar" | "open_marks" => Some(Action::ToggleSidebar(SidebarKind::Marks)),
         "which_key" | "toggle_which_key" | "whichkey" | "keymaps" => Some(Action::ToggleWhichKey),
         "bookmark_page" | "bookmark" => Some(Action::BookmarkPage),
         "bookmark_all_tabs" => Some(Action::BookmarkAllTabs),
@@ -481,7 +484,6 @@ pub enum SessionAction {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEffect {
-    ListMarks,
     DeleteMarks(String),
     ListJumps,
     ImportFirefox(Option<String>),

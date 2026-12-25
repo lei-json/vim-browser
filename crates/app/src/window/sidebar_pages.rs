@@ -61,10 +61,21 @@ pub(super) fn handle(state: &Rc<RefCell<BrowserState>>, action: PageAction) {
         (PageAction::Pending('d'), _) => set_status(&state.borrow(), "d  delete with dd"),
         (PageAction::Pending(_), _) => set_status(&state.borrow(), "y  copy with yy"),
         (PageAction::Cancel, _) => set_status(&state.borrow(), "Ready"),
-        (PageAction::Undo | PageAction::Rename | PageAction::Delete, _) if private => {
+        (PageAction::Undo | PageAction::Rename | PageAction::Delete, _)
+            if private && kind != SidebarKind::Marks =>
+        {
             set_status(
                 &state.borrow(),
                 "Private tabs cannot edit bookmarks or history",
+            );
+        }
+        (
+            PageAction::NewTab | PageAction::Background | PageAction::Rename | PageAction::Undo,
+            _,
+        ) if kind == SidebarKind::Marks => {
+            set_status(
+                &state.borrow(),
+                "Marks support o/Enter jump, dd delete, yy copy",
             );
         }
         (PageAction::Undo | PageAction::Rename, _) if kind == SidebarKind::History => {
@@ -140,6 +151,10 @@ pub(super) fn handle(state: &Rc<RefCell<BrowserState>>, action: PageAction) {
             );
         }
         (PageAction::Delete, _) => {
+            if let Some((_, SidebarEntry::Mark { name, .. })) = selected {
+                marks::delete_marks(state, &name.to_string());
+                return;
+            }
             let result = match selected {
                 Some((_, SidebarEntry::Bookmark(bookmark))) => {
                     history.delete_bookmark(bookmark.id).map(|deleted| {

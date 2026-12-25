@@ -2,16 +2,14 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use browser_core::{
-    ContainerId, MarkPosition, Mode, PickerItem, PickerKind, session_url,
-};
-use gtk4::prelude::WidgetExt;
+use browser_core::{ContainerId, MarkPosition, session_url};
 use webkit6::WebView;
 
+use crate::sidebar::MarkSidebarItem;
+
 use super::{
-    BrowserState, add_tab, cancel_hints_if_active, clear_link_find_if_active, eval_isolated_js,
-    is_active_tab, sanitize_for_runtime, set_mode, set_status, should_block_navigation,
-    switch_to_tab_index,
+    BrowserState, SidebarKind, add_tab, eval_isolated_js, is_active_tab, refresh_sidebar_if_open,
+    sanitize_for_runtime, set_status, should_block_navigation, switch_to_tab_index,
 };
 
 #[derive(Clone, Debug)]
@@ -93,32 +91,44 @@ pub(super) fn set_mark(state: &Rc<RefCell<BrowserState>>, name: char) {
     let weak = Rc::downgrade(state);
     read_scroll_y(&view, fallback_y, move |scroll_y| {
         let Some(state) = weak.upgrade() else { return; };
-        let Ok(mut st) = state.try_borrow_mut() else { return; };
-        let window_private = st.window_private;
-        let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else { return; };
-        let tab_private = tab.private || window_private;
-        if tab.url != url || tab_private != private {
-            return;
-        }
-        tab.navigation.scroll_y = scroll_y;
-        if name.is_ascii_lowercase() {
-            tab.local_marks.insert(name, (url, scroll_y));
-            set_status(&st, &format!("Mark '{name}' set (y={scroll_y})"));
-            return;
-        }
-        let pos = MarkPosition {
-            url,
-            container,
-            scroll_y,
-        };
-        if private {
-            st.private_marks.insert(name, pos);
-            set_status(&st, &format!("Private mark '{name}' set (y={scroll_y})"));
-        } else {
-            match st.history.set_mark(name, &pos) {
-                Ok(()) => set_status(&st, &format!("Mark '{name}' set (y={scroll_y})")),
-                Err(err) => set_status(&st, &format!("Failed to save mark '{name}': {err}")),
+        let mut refresh = false;
+        {
+            let Ok(mut st) = state.try_borrow_mut() else { return; };
+            let window_private = st.window_private;
+            let Some(tab) = st.tabs.iter_mut().find(|t| t.id == tab_id) else { return; };
+            let tab_private = tab.private || window_private;
+            if tab.url != url || tab_private != private {
+                return;
             }
+            tab.navigation.scroll_y = scroll_y;
+            if name.is_ascii_lowercase() {
+                tab.local_marks.insert(name, (url, scroll_y));
+                set_status(&st, &format!("Mark '{name}' set (y={scroll_y})"));
+                refresh = st.sidebar.is_visible()
+                    && st.sidebar.active_kind() == Some(SidebarKind::Marks);
+            } else {
+                let pos = MarkPosition {
+                    url,
+                    container,
+                    scroll_y,
+                };
+                if private {
+                    st.private_marks.insert(name, pos);
+                    set_status(&st, &format!("Private mark '{name}' set (y={scroll_y})"));
+                    refresh = true;
+                } else {
+                    match st.history.set_mark(name, &pos) {
+                        Ok(()) => {
+                            set_status(&st, &format!("Mark '{name}' set (y={scroll_y})"));
+                            refresh = true;
+                        }
+                        Err(err) => set_status(&st, &format!("Failed to save mark '{name}': {err}")),
+                    }
+                }
+            }
+        }
+        if refresh {
+            refresh_sidebar_if_open(&state);
         }
     });
 }
@@ -322,52 +332,39 @@ pub(super) fn jump_mark(state: &Rc<RefCell<BrowserState>>, name: char) {
     });
 }
 
-pub(super) fn list_marks(state: &Rc<RefCell<BrowserState>>) {
-    cancel_hints_if_active(state);
-    clear_link_find_if_active(state);
-    let (picker, items) = {
-        let mut st = state.borrow_mut();
-        let private = is_private_scope(&st);
-        let mut items = Vec::new();
-        if let Some(tab) = st.tabs.get(st.active_index) {
-            for (&name, (url, scroll_y)) in &tab.local_marks {
-                if url == &tab.url {
-                    items.push(PickerItem {
-                        kind: PickerKind::Mark(name),
-                        title: format!("local y={scroll_y}"),
-                        url: url.clone(),
-                        tab_id: Some(tab.id),
-                    });
-                }
+pub(super) fn sidebar_items(st: &BrowserState) -> Vec<MarkSidebarItem> {
+    let private = is_private_scope(st);
+    let mut items = Vec::new();
+    if let Some(tab) = st.tabs.get(st.active_index) {
+        for (&name, (url, scroll_y)) in &tab.local_marks {
+            if url == &tab.url {
+                items.push(MarkSidebarItem {
+                    name,
+                    is_local: true,
+                    url: url.clone(),
+                    container: tab.container.as_str().to_string(),
+                    scroll_y: (*scroll_y).max(0),
+                    private,
+                });
             }
         }
-        let global: BTreeMap<char, MarkPosition> = if private {
-            st.private_marks.clone()
-        } else {
-            st.history.marks().unwrap_or_default()
-        };
-        for (name, pos) in global {
-            let label = if private {
-                format!("private [{}] y={}", pos.container, pos.scroll_y)
-            } else {
-                format!("[{}] y={}", pos.container, pos.scroll_y)
-            };
-            items.push(PickerItem {
-                kind: PickerKind::Mark(name),
-                title: label,
-                url: pos.url,
-                tab_id: None,
-            });
-        }
-        if items.is_empty() {
-            set_status(&st, "No marks set");
-            return;
-        }
-        st.find_bar.set_visible(false);
-        set_mode(&mut st, Mode::Insert);
-        (Rc::clone(&st.picker), items)
+    }
+    let global: BTreeMap<char, MarkPosition> = if private {
+        st.private_marks.clone()
+    } else {
+        st.history.marks().unwrap_or_default()
     };
-    picker.open_marks(items);
+    for (name, pos) in global {
+        items.push(MarkSidebarItem {
+            name,
+            is_local: false,
+            url: pos.url,
+            container: pos.container.as_str().to_string(),
+            scroll_y: pos.scroll_y.max(0),
+            private,
+        });
+    }
+    items
 }
 
 pub(super) fn delete_marks(state: &Rc<RefCell<BrowserState>>, names: &str) {
@@ -409,5 +406,8 @@ pub(super) fn delete_marks(state: &Rc<RefCell<BrowserState>>, names: &str) {
             let label = if deleted == 1 { "mark" } else { "marks" };
             set_status(&st, &format!("Deleted {deleted} {label}"));
         }
+    }
+    if deleted > 0 {
+        refresh_sidebar_if_open(state);
     }
 }

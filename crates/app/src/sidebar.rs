@@ -69,11 +69,22 @@ pub enum PageAction {
     Cancel,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkSidebarItem {
+    pub name: char,
+    pub is_local: bool,
+    pub url: String,
+    pub container: String,
+    pub scroll_y: i32,
+    pub private: bool,
+}
+
 #[derive(Clone)]
 pub enum SidebarEntry {
     Group { key: String },
     Bookmark(BookmarkEntry),
     History(String),
+    Mark { name: char, url: String },
     DownloadDir(PathBuf),
     Download {
         id: u64,
@@ -89,7 +100,7 @@ impl SidebarEntry {
     pub fn url(&self) -> Option<&str> {
         match self {
             Self::Bookmark(bookmark) => Some(&bookmark.url),
-            Self::History(url) => Some(url),
+            Self::History(url) | Self::Mark { url, .. } => Some(url),
             _ => None,
         }
     }
@@ -106,6 +117,7 @@ pub struct PasswordSidebarMeta {
 pub enum SidebarData {
     Bookmarks(Vec<BookmarkEntry>),
     History(Vec<HistoryEntry>),
+    Marks(Vec<MarkSidebarItem>),
     Passwords(PasswordSidebarMeta),
     Downloads {
         dir: PathBuf,
@@ -239,7 +251,7 @@ impl Sidebar {
             || !chord.mods.is_empty()
             || !matches!(
                 self.active_kind(),
-                Some(SidebarKind::Bookmarks | SidebarKind::History)
+                Some(SidebarKind::Bookmarks | SidebarKind::History | SidebarKind::Marks)
             )
         {
             return None;
@@ -335,6 +347,22 @@ impl Sidebar {
         }
     }
 
+    pub fn select_first_leaf(&self) {
+        let idx = {
+            let entries = self.entries.borrow();
+            entries
+                .iter()
+                .position(|e| !matches!(e, SidebarEntry::Static | SidebarEntry::Group { .. }))
+                .or_else(|| entries.iter().position(|e| !matches!(e, SidebarEntry::Static)))
+        };
+        if let Some(idx) = idx
+            && let Ok(i) = i32::try_from(idx)
+            && let Some(row) = self.list_box.row_at_index(i)
+        {
+            self.list_box.select_row(Some(&row));
+        }
+    }
+
     pub fn move_selection(&self, delta: i32, focus_row: bool) {
         let indices: Vec<i32> = self
             .entries
@@ -392,7 +420,14 @@ impl Sidebar {
         self.pending.set(None);
         let had_focus = self.list_focus.contains_focus();
         let selected = self.selected_entry();
-        let prev_url = selected.as_ref().and_then(|(_, entry)| entry.url());
+        let prev_mark = selected.as_ref().and_then(|(_, entry)| match entry {
+            SidebarEntry::Mark { name, .. } => Some(*name),
+            _ => None,
+        });
+        let prev_url = selected.as_ref().and_then(|(_, entry)| match entry {
+            SidebarEntry::Mark { .. } => None,
+            _ => entry.url(),
+        });
         let prev_idx = selected.as_ref().map(|(idx, _)| *idx);
         self.clear_rows();
         let mut entries = Vec::new();
@@ -407,6 +442,7 @@ impl Sidebar {
             SidebarData::History(_) => {
                 "o open  t tab  v background  yy copy\ndd remove visits to this URL"
             }
+            SidebarData::Marks(_) => "o / Enter jump  yy copy  dd delete  / filter",
             SidebarData::Downloads { .. } => DOWNLOADS_HINT,
             SidebarData::Passwords(_) => "",
         };
@@ -514,6 +550,76 @@ impl Sidebar {
                                 self.append_row(
                                     &markup,
                                     SidebarEntry::History(h.url.clone()),
+                                    &mut entries,
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            SidebarData::Marks(items) => {
+                let filtered: Vec<&MarkSidebarItem> = items
+                    .iter()
+                    .filter(|m| matches_mark_query(query, m))
+                    .collect();
+                let header = format_section_header("marks", filtered.len(), items.len(), query);
+                self.header_label.set_markup(&span(PURPLE, true, &header));
+                let local: Vec<&MarkSidebarItem> =
+                    filtered.iter().copied().filter(|m| m.is_local).collect();
+                let global: Vec<&MarkSidebarItem> =
+                    filtered.iter().copied().filter(|m| !m.is_local).collect();
+                if local.is_empty() && global.is_empty() {
+                    self.append_empty_row(
+                        &mut entries,
+                        query,
+                        "No marks set (use ma-z or mA-Z)",
+                        "No matching marks",
+                    );
+                } else {
+                    for (key, label, color, list) in [
+                        ("m:local", "local", AMBER, local),
+                        ("m:global", "global", PURPLE, global),
+                    ] {
+                        if list.is_empty() {
+                            continue;
+                        }
+                        let is_collapsed = query.is_empty() && collapsed.contains(key);
+                        self.append_group_row(
+                            &mut entries,
+                            key.to_string(),
+                            is_collapsed,
+                            label,
+                            color,
+                            list.len(),
+                            FG_COMMENT,
+                        );
+                        if !is_collapsed {
+                            let last_idx = list.len().saturating_sub(1);
+                            for (i, mark) in list.iter().enumerate() {
+                                let branch = if i == last_idx { "└─" } else { "├─" };
+                                let meta = if mark.is_local {
+                                    format!("y={}", mark.scroll_y)
+                                } else if mark.private {
+                                    format!("private [{}] y={}", mark.container, mark.scroll_y)
+                                } else {
+                                    format!("[{}] y={}", mark.container, mark.scroll_y)
+                                };
+                                let host = host_from_url(&mark.url)
+                                    .unwrap_or_else(|| mark.url.clone());
+                                let markup = format!(
+                                    "  {} {}  {}  {}",
+                                    span(FG_COMMENT, false, branch),
+                                    span(CYAN, true, &format!("`{}", mark.name)),
+                                    span(AMBER, false, &meta),
+                                    span(FG_BRIGHT, false, &host),
+                                );
+                                self.append_row(
+                                    &markup,
+                                    SidebarEntry::Mark {
+                                        name: mark.name,
+                                        url: mark.url.clone(),
+                                    },
                                     &mut entries,
                                     true,
                                 );
@@ -690,8 +796,15 @@ impl Sidebar {
         }
 
         drop(collapsed);
-        let prev_idx = prev_url
-            .and_then(|url| entries.iter().position(|e| e.url() == Some(url)))
+        let prev_idx = prev_mark
+            .and_then(|name| {
+                entries
+                    .iter()
+                    .position(|e| matches!(e, SidebarEntry::Mark { name: n, .. } if *n == name))
+            })
+            .or_else(|| {
+                prev_url.and_then(|url| entries.iter().position(|e| e.url() == Some(url)))
+            })
             .or_else(|| prev_idx.map(|i| i.min(entries.len().saturating_sub(1))));
         *self.entries.borrow_mut() = entries;
 
@@ -706,7 +819,7 @@ impl Sidebar {
         {
             self.list_box.select_row(Some(&row));
         } else if !query.is_empty() {
-            self.select_first_activatable();
+            self.select_first_leaf();
         }
         if had_focus {
             self.focus_selection();
@@ -775,7 +888,9 @@ impl Sidebar {
         row.set_selectable(activatable);
         match &entry {
             SidebarEntry::Group { .. } => row.add_css_class("sidebar-group"),
-            SidebarEntry::Bookmark(BookmarkEntry { url, .. }) | SidebarEntry::History(url) => {
+            SidebarEntry::Bookmark(BookmarkEntry { url, .. })
+            | SidebarEntry::History(url)
+            | SidebarEntry::Mark { url, .. } => {
                 row.add_css_class("sidebar-leaf");
                 row.set_tooltip_text(Some(url));
             }
@@ -845,6 +960,17 @@ fn matches_query(query: &str, primary: &str, secondary: &str) -> bool {
         return true;
     }
     fuzzy_score(query, primary).is_some() || fuzzy_score(query, secondary).is_some()
+}
+
+fn matches_mark_query(query: &str, item: &MarkSidebarItem) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    if query.len() == 1 && query.as_bytes()[0].is_ascii_alphabetic() {
+        return query.starts_with(item.name);
+    }
+    let meta = format!("`{} {} y={}", item.name, item.container, item.scroll_y);
+    matches_query(query, &meta, &item.url)
 }
 
 fn group_bookmarks_by_host<'a>(
@@ -1090,5 +1216,32 @@ mod tests {
             download_key_action(&KeyChord::plain(Key::Char('j'))),
             None
         );
+    }
+
+    #[test]
+    fn filters_marks_by_exact_case_letter_and_metadata() {
+        let local_a = MarkSidebarItem {
+            name: 'a',
+            is_local: true,
+            url: "https://a.example/page".into(),
+            container: "default".into(),
+            scroll_y: 420,
+            private: false,
+        };
+        let global_a = MarkSidebarItem {
+            name: 'A',
+            is_local: false,
+            url: "https://a.example/page".into(),
+            container: "work".into(),
+            scroll_y: 900,
+            private: false,
+        };
+        assert!(matches_mark_query("", &local_a));
+        assert!(matches_mark_query("A", &global_a));
+        assert!(!matches_mark_query("A", &local_a));
+        assert!(matches_mark_query("a", &local_a));
+        assert!(!matches_mark_query("a", &global_a));
+        assert!(matches_mark_query("work", &global_a));
+        assert!(!matches_mark_query("work", &local_a));
     }
 }

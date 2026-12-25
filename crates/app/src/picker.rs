@@ -16,7 +16,6 @@ const MAX_PICKER_ROWS: usize = 12;
 
 pub enum PickerTarget {
     Account(Lookup, String),
-    Mark(char),
     Jump(usize),
     OpenTab(u64),
     Url(String),
@@ -25,7 +24,6 @@ pub enum PickerTarget {
 enum PickerMode {
     Pages,
     Accounts(Lookup),
-    Marks,
     Jumps,
 }
 
@@ -89,13 +87,6 @@ impl Picker {
         self.entry
             .set_placeholder_text(Some("filter tabs, bookmarks, history, or enter URL"));
         self.header.set_text(&format_picker_header(items.len()));
-        self.show_items(items);
-    }
-
-    pub fn open_marks(&self, items: Vec<PickerItem>) {
-        self.mode.replace(PickerMode::Marks);
-        self.entry.set_placeholder_text(Some("filter marks"));
-        self.header.set_text(&format!("-- marks ({})", items.len()));
         self.show_items(items);
     }
 
@@ -200,13 +191,6 @@ impl Picker {
                 let index = self.ranked.borrow().get(row_idx?)?.index;
                 let account = self.items.borrow().get(index)?.title.clone();
                 return Some(PickerTarget::Account(lookup.clone(), account));
-            }
-            PickerMode::Marks => {
-                let index = self.ranked.borrow().get(row_idx?)?.index;
-                return match self.items.borrow().get(index)?.kind {
-                    PickerKind::Mark(name) => Some(PickerTarget::Mark(name)),
-                    _ => None,
-                };
             }
             PickerMode::Jumps => {
                 let index = self.ranked.borrow().get(row_idx?)?.index;
