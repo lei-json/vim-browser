@@ -26,6 +26,13 @@ cargo build --workspace
 cargo run -p browser-app
 ```
 
+Benchmark startup time, process-tree RSS/PSS, `:hibernate` savings, and lazy session restore against disposable local profiles (and headless Firefox if installed):
+
+```bash
+cargo build --release --workspace
+python3 scripts/benchmark.py
+```
+
 ## XDG Layout
 
 Config lives at `$XDG_CONFIG_HOME/vim-browser/init.lua` (fallback `~/.config/vim-browser/init.lua`). On first launch, `vim-browser` writes the commented starter template from [init.lua](examples/init.lua) there (mode `0600`) without ever overwriting an existing file.
