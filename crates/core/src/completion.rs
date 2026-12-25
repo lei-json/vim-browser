@@ -147,7 +147,7 @@ fn destinations(
             PickerKind::Bookmark => "Bookmark",
             PickerKind::History => "History",
             PickerKind::Tab => "Tab",
-            PickerKind::Account => continue,
+            PickerKind::Mark(_) | PickerKind::Account => continue,
         };
         if !seen.insert(item.url.as_str())
             || parse_origin(&item.url).is_none()

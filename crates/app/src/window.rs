@@ -1,9 +1,10 @@
 mod command_menu;
 mod hibernation;
+mod marks;
 mod sidebar_pages;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::rc::{Rc, Weak};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use browser_core::{
     BrowserRuntime, ClearTarget, ContainerId, DEFAULT_PASSWORD_LEN, HintMode, HistoryStore,
-    HostEffect, Key, KeyHandleResult, MAX_ZOOM, MIN_ZOOM, Mode, PasswordMode, PermAction,
+    HostEffect, Key, KeyHandleResult, MAX_ZOOM, MIN_ZOOM, MarkPosition, Mode, PasswordMode, PermAction,
     PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind,
     generate_password, host_from_url, origin_from_url, parse_origin, resolve_input,
     sanitize_navigation_url, session_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
@@ -233,6 +234,7 @@ impl Navigation {
 
 struct Tab {
     navigation: Navigation,
+    local_marks: BTreeMap<char, (String, i32)>,
     pinned: bool,
     id: u64,
     container: ContainerId,
@@ -329,6 +331,9 @@ struct BrowserState {
     last_blocked_permission: Option<(String, PermissionKind)>,
     private_permissions: HashSet<(String, String)>,
     private_zoom: HashMap<String, f64>,
+    private_marks: BTreeMap<char, MarkPosition>,
+    previous_mark: Option<marks::PreviousMark>,
+    private_previous_mark: Option<marks::PreviousMark>,
     redirect_rewrites: HashMap<u64, VecDeque<(String, Instant)>>,
     popup_tabs: HashSet<u64>,
     popup_counts: HashMap<u64, u32>,
@@ -556,6 +561,9 @@ pub fn open_window(
         last_blocked_permission: None,
         private_permissions: HashSet::new(),
         private_zoom: HashMap::new(),
+        private_marks: BTreeMap::new(),
+        previous_mark: None,
+        private_previous_mark: None,
         redirect_rewrites: HashMap::new(),
         popup_tabs: HashSet::new(),
         popup_counts: HashMap::new(),
@@ -1755,6 +1763,11 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                             let mut st = state.borrow_mut();
                             st.private_permissions.clear();
                             st.private_zoom.clear();
+                            st.private_marks.clear();
+                            st.private_previous_mark = None;
+                            for tab in &mut st.tabs {
+                                tab.local_marks.clear();
+                            }
                             st.last_blocked_permission = None;
                         }
                         disable_live_js_permissions(state, true);
@@ -1867,8 +1880,17 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
             );
         }
         ClearTarget::All => {
-            if !has_private_tabs {
-                state.borrow_mut().last_blocked_permission = None;
+            {
+                let mut st = state.borrow_mut();
+                if !has_private_tabs {
+                    st.last_blocked_permission = None;
+                }
+                st.previous_mark = None;
+                for tab in &mut st.tabs {
+                    if !tab.private {
+                        tab.local_marks.clear();
+                    }
+                }
             }
             let (sessions, db_errors, failed_dirs) =
                 clear_all_persistent_sync(&history, &paths, &session_coord);
@@ -2041,6 +2063,7 @@ fn add_tab_with_options(
         let web_view = page.view.clone();
         st.tabs.push(Tab {
             navigation: Navigation::default(),
+            local_marks: BTreeMap::new(),
             pinned: false,
             id: tab_id,
             container: cid,
@@ -2375,6 +2398,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 let stack = st.stack.clone();
                 st.tabs.push(Tab {
                     navigation: Navigation::default(),
+                    local_marks: BTreeMap::new(),
                     pinned: false,
                     id: new_tab_id,
                     container: container.clone(),
@@ -2977,6 +3001,10 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                     });
                 }
             }
+            HostEffect::SetMark(name) => marks::set_mark(state, name),
+            HostEffect::JumpMark(name) => marks::jump_mark(state, name),
+            HostEffect::ListMarks => marks::list_marks(state),
+            HostEffect::DeleteMarks(names) => marks::delete_marks(state, &names),
             HostEffect::Hibernate => hibernation::run(state, Duration::ZERO),
             HostEffect::TogglePin => {
                 let mut st = state.borrow_mut();
@@ -3442,6 +3470,8 @@ fn close_tab_by_id(state: &Rc<RefCell<BrowserState>>, tab_id: u64) {
             st.ephemeral_session = None;
             st.private_permissions.clear();
             st.private_zoom.clear();
+            st.private_marks.clear();
+            st.private_previous_mark = None;
             st.last_blocked_permission = None;
         }
         let stack = st.stack.clone();
@@ -3702,6 +3732,10 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
         Some(PickerTarget::Account(request, account)) => {
             focus_active_webview(state);
             start_lookup(state, request, Some(account));
+        }
+        Some(PickerTarget::Mark(name)) => {
+            focus_active_webview(state);
+            marks::jump_mark(state, name);
         }
         Some(PickerTarget::OpenTab(tab_id)) => {
             let idx = state

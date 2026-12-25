@@ -56,6 +56,8 @@ pub enum ParsedCommand {
     ToggleSpellcheck,
     ToggleMute,
     TogglePlayback,
+    ListMarks,
+    DeleteMarks(String),
     Hibernate,
     TogglePin,
     DevTools,
@@ -116,6 +118,7 @@ builtin_commands! {
     Clear => "clear", "Clear selected browsing data";
     Container => "container", "Switch container";
     Cookies => "cookies", "Clear cookies";
+    DelMarks => "delmarks", "Delete named marks";
     DevTools => "devtools", "Toggle developer tools";
     Downloads => "downloads", "Show downloads";
     Find => "find", "Find text on the page";
@@ -125,6 +128,7 @@ builtin_commands! {
     History => "history", "Show history or clear visits";
     Js => "js", "Control JavaScript for this site";
     Map => "map", "Create a key binding";
+    Marks => "marks", "Find and jump to a mark";
     Mode => "mode", "Switch mode";
     Mute => "mute", "Toggle tab audio";
     Open => "open" | "o", "Open a URL or search";
@@ -420,6 +424,24 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         Builtin::Mute => Err(CommandParseError::InvalidArg { cmd: "mute", detail: "expected no arguments".into() }),
         Builtin::Play if rest.is_empty() => Ok(ParsedCommand::TogglePlayback),
         Builtin::Play => Err(CommandParseError::InvalidArg { cmd: "play", detail: "expected no arguments".into() }),
+        Builtin::Marks if rest.is_empty() => Ok(ParsedCommand::ListMarks),
+        Builtin::Marks => Err(CommandParseError::InvalidArg {
+            cmd: "marks",
+            detail: "expected no arguments".into(),
+        }),
+        Builtin::DelMarks => {
+            if rest.is_empty() {
+                return Err(CommandParseError::MissingArg("delmarks"));
+            }
+            let names: String = rest.split_whitespace().collect();
+            if !names.bytes().all(|b| b.is_ascii_alphabetic()) {
+                return Err(CommandParseError::InvalidArg {
+                    cmd: "delmarks",
+                    detail: "expected mark letters a-z or A-Z".into(),
+                });
+            }
+            Ok(ParsedCommand::DeleteMarks(names))
+        }
         Builtin::Hibernate if rest.is_empty() => Ok(ParsedCommand::Hibernate),
         Builtin::Hibernate => Err(CommandParseError::InvalidArg {
             cmd: "hibernate",

@@ -155,6 +155,34 @@ fn is_alt_tab_digit(b: &BindingInfo) -> Option<u8> {
     }
 }
 
+fn mark_action_group(b: &BindingInfo) -> Option<(&'static str, &'static str, &'static str)> {
+    let (prefix, is_set) = if let Some(rest) = b.action.strip_prefix("set_mark(") {
+        (rest, true)
+    } else {
+        (b.action.strip_prefix("jump_mark(")?, false)
+    };
+    let name = prefix.strip_suffix(')')?;
+    if name.len() != 1 {
+        return None;
+    }
+    let ch = name.chars().next()?;
+    if ch.is_ascii_lowercase() {
+        Some(if is_set {
+            ("set_mark_local", "ma-z", "Set local mark")
+        } else {
+            ("jump_mark_local", "`a-z", "Jump to local mark")
+        })
+    } else if ch.is_ascii_uppercase() {
+        Some(if is_set {
+            ("set_mark_global", "mA-Z", "Set global mark")
+        } else {
+            ("jump_mark_global", "`A-Z", "Jump to global mark")
+        })
+    } else {
+        None
+    }
+}
+
 fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<DisplayBinding> {
     if !is_top_level {
         return bindings
@@ -187,6 +215,7 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
     let mut groups: Vec<Group> = Vec::new();
     let mut index_by_action: HashMap<String, usize> = HashMap::new();
     let mut inserted_alt_range = false;
+    let mut inserted_mark_groups: Vec<&'static str> = Vec::new();
 
     for b in bindings {
         if collapse_alt_digits && is_alt_tab_digit(b).is_some() {
@@ -195,6 +224,16 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
                 groups.push(Group {
                     keys: vec![format!("A-{min_digit}..{max_digit}")],
                     desc: format!("Switch to tab {min_digit}-{max_digit}"),
+                });
+            }
+            continue;
+        }
+        if let Some((group_id, keys, desc)) = mark_action_group(b) {
+            if !inserted_mark_groups.contains(&group_id) {
+                inserted_mark_groups.push(group_id);
+                groups.push(Group {
+                    keys: vec![keys.to_string()],
+                    desc: desc.to_string(),
                 });
             }
             continue;
@@ -311,10 +350,14 @@ mod tests {
         let collapsed = collapse_bindings(&raw, true);
 
         let actions: std::collections::HashSet<_> = raw.iter()
-            .filter(|binding| is_alt_tab_digit(binding).is_none())
+            .filter(|binding| is_alt_tab_digit(binding).is_none() && mark_action_group(binding).is_none())
             .map(|binding| &binding.action)
             .collect();
-        assert_eq!(collapsed.len(), actions.len() + 1);
+        assert_eq!(collapsed.len(), actions.len() + 1 + 4);
+        assert!(collapsed.iter().any(|b| b.keys == "ma-z"));
+        assert!(collapsed.iter().any(|b| b.keys == "mA-Z"));
+        assert!(collapsed.iter().any(|b| b.keys == "`a-z"));
+        assert!(collapsed.iter().any(|b| b.keys == "`A-Z"));
         assert!(collapsed.iter().any(|row| {
             row.desc == "Toggle bookmarks sidebar" && row.keys == "C-b / C-S-B / C-S-O"
         }));

@@ -121,6 +121,8 @@ pub enum Action {
     ToggleSpellcheck,
     ToggleMute,
     TogglePlayback,
+    SetMark(char),
+    JumpMark(char),
     Hibernate,
     TogglePin,
     ToggleDevTools,
@@ -200,6 +202,8 @@ impl Action {
             Action::ToggleSpellcheck => "toggle_spellcheck".into(),
             Action::ToggleMute => "toggle_mute".into(),
             Action::TogglePlayback => "toggle_playback".into(),
+            Action::SetMark(name) => format!("set_mark({name})"),
+            Action::JumpMark(name) => format!("jump_mark({name})"),
             Action::Hibernate => "hibernate".into(),
             Action::TogglePin => "toggle_pin".into(),
             Action::ToggleDevTools => "toggle_devtools".to_string(),
@@ -293,6 +297,8 @@ impl Action {
             Action::ToggleSpellcheck => HostEffect::ToggleSpellcheck,
             Action::ToggleMute => HostEffect::ToggleMute,
             Action::TogglePlayback => HostEffect::TogglePlayback,
+            Action::SetMark(name) => HostEffect::SetMark(*name),
+            Action::JumpMark(name) => HostEffect::JumpMark(*name),
             Action::Hibernate => HostEffect::Hibernate,
             Action::TogglePin => HostEffect::TogglePin,
             Action::ToggleDevTools => HostEffect::ToggleDevTools,
@@ -332,7 +338,21 @@ impl Action {
 }
 
 pub fn parse_action_name(raw: &str) -> Option<Action> {
-    let normalized = raw.trim().to_ascii_lowercase().replace('-', "_");
+    let trimmed = raw.trim();
+    if let Some((prefix, rest)) = trimmed.split_once('(')
+        && let Some(arg) = rest.strip_suffix(')')
+        && arg.len() == 1
+        && let Some(ch) = arg.chars().next()
+    {
+        let p = prefix.to_ascii_lowercase().replace('-', "_");
+        if p == "set_mark" && ch.is_ascii_alphabetic() {
+            return Some(Action::SetMark(ch));
+        }
+        if p == "jump_mark" && (ch.is_ascii_alphabetic() || ch == '`') {
+            return Some(Action::JumpMark(ch));
+        }
+    }
+    let normalized = trimmed.to_ascii_lowercase().replace('-', "_");
     match normalized.as_str() {
         "new_tab" => Some(Action::NewTab),
         "close_tab" => Some(Action::CloseTab),
@@ -445,6 +465,8 @@ pub fn parse_action_name(raw: &str) -> Option<Action> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum HostEffect {
+    ListMarks,
+    DeleteMarks(String),
     NewTab {
         url: Option<String>,
         container: Option<ContainerId>,
@@ -480,6 +502,8 @@ pub enum HostEffect {
     ToggleSpellcheck,
     ToggleMute,
     TogglePlayback,
+    SetMark(char),
+    JumpMark(char),
     Hibernate,
     TogglePin,
     ToggleDevTools,
@@ -687,6 +711,24 @@ mod tests {
             Action::Password(PasswordMode::Copy).to_host_effect(),
             Some(HostEffect::Password(PasswordMode::Copy))
         );
+        assert_eq!(
+            parse_action_name("set_mark(a)"),
+            Some(Action::SetMark('a'))
+        );
+        assert_eq!(
+            parse_action_name("set_mark(A)"),
+            Some(Action::SetMark('A'))
+        );
+        assert_eq!(
+            parse_action_name("jump_mark(Z)"),
+            Some(Action::JumpMark('Z'))
+        );
+        assert_eq!(
+            parse_action_name("jump_mark(`)"),
+            Some(Action::JumpMark('`'))
+        );
+        assert_eq!(parse_action_name("set_mark(`)"), None);
+        assert_eq!(parse_action_name("set_mark(1)"), None);
         assert_eq!(parse_action_name("does_not_exist"), None);
     }
 }

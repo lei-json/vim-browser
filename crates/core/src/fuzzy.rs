@@ -1,5 +1,6 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerKind {
+    Mark(char),
     Account,
     Bookmark,
     History,
@@ -90,21 +91,27 @@ pub fn rank_picker_items(query: &str, items: &[PickerItem]) -> Vec<PickerMatch> 
             .collect();
     }
 
+    let trimmed = query.trim();
     let mut matches = Vec::new();
     for (index, item) in items.iter().enumerate() {
-        let title_score = fuzzy_score(query, &item.title).map(|s| s + 4);
-        let url_score = fuzzy_score(query, &item.url);
-        let best = match (title_score, url_score) {
-            (Some(t), Some(u)) => Some(t.max(u)),
-            (Some(t), None) => Some(t),
-            (None, Some(u)) => Some(u),
-            (None, None) => None,
+        let mark_score = match item.kind {
+            PickerKind::Mark(name) => {
+                if trimmed.len() == 1 && trimmed.starts_with(name) {
+                    Some(100)
+                } else {
+                    fuzzy_score(trimmed, &format!("mark {name}"))
+                }
+            }
+            _ => None,
         };
+        let title_score = fuzzy_score(trimmed, &item.title).map(|s| s + 4);
+        let url_score = fuzzy_score(trimmed, &item.url);
+        let best = [mark_score, title_score, url_score].into_iter().flatten().max();
         if let Some(raw_score) = best {
             let kind_bonus = match item.kind {
                 PickerKind::Bookmark => 2,
                 PickerKind::Tab => 1,
-                PickerKind::Account | PickerKind::History => 0,
+                PickerKind::Mark(_) | PickerKind::Account | PickerKind::History => 0,
             };
             matches.push(PickerMatch {
                 index,
@@ -171,5 +178,17 @@ mod tests {
             ranked.iter().map(|m| m.index).collect::<Vec<_>>(),
             vec![2, 1, 0]
         );
+    }
+
+    #[test]
+    fn ranks_marks_by_exact_case_letter() {
+        let items = vec![
+            item(PickerKind::Mark('A'), "[default] y=600", "https://a.example"),
+            item(PickerKind::Mark('B'), "[default] y=10", "https://b.example"),
+            item(PickerKind::Mark('a'), "local y=5", "https://a.example"),
+        ];
+        assert_eq!(rank_picker_items("B", &items)[0].index, 1);
+        assert_eq!(rank_picker_items("A", &items)[0].index, 0);
+        assert_eq!(rank_picker_items("a", &items)[0].index, 2);
     }
 }

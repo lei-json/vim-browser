@@ -448,6 +448,75 @@ esac
     wait_for(lambda: pinned() == [(url + "/sample.pdf", 1, 1)], "restored back navigation")
     keys(":forward\n")
     wait_for(lambda: pinned() == [(url + "/long", 1, 1)], "restored forward navigation")
+
+    def saved_marks():
+        return {
+            name: (mark_url, container, scroll_y)
+            for name, mark_url, container, scroll_y in conn.execute(
+                "SELECT name, url, container, scroll_y FROM marks"
+            )
+        }
+
+    # Vim marks: local ma, global mA, `` return, :marks picker, reopen + scroll restore, :delmarks, private isolation.
+    server.scrolled.clear()
+    keys("G")
+    wait_for(server.scrolled.is_set, "scrolled /long to bottom before setting marks")
+    keys("ma")
+    time.sleep(0.15)
+    keys("gg")
+    time.sleep(0.25)
+    keys("mB")
+    wait_for(lambda: "B" in saved_marks() and saved_marks()["B"][2] == 0,
+             "gg scrolled to top and mB recorded y=0")
+    keys("`a")
+    time.sleep(0.25)
+    keys("mC")
+    wait_for(lambda: "C" in saved_marks() and saved_marks()["C"][2] > 500,
+             "local mark `a restored scroll position > 500")
+    keys("mA")
+    wait_for(lambda: "A" in saved_marks() and saved_marks()["A"][0] == url + "/long"
+             and saved_marks()["A"][2] > 500, "global mark mA persisted to SQLite")
+    keys(f":tabnew {url}/sample.pdf\n")
+    wait_for(lambda: tabs() == [(url + "/long", 0), (url + "/sample.pdf", 1)],
+             "opened second tab for global mark jump")
+    keys("`A")
+    wait_for(lambda: tabs() == [(url + "/long", 1), (url + "/sample.pdf", 0)],
+             "global mark `A switched back to /long")
+    keys("``")
+    wait_for(lambda: tabs() == [(url + "/long", 0), (url + "/sample.pdf", 1)],
+             "double backtick returned to previous tab")
+    keys(":marks\n")
+    time.sleep(0.15)
+    keys("A\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1), (url + "/sample.pdf", 0)],
+             ":marks picker filtered A and jumped to global mark A")
+    # Unpin and close /long, then jump to global mark A to verify new tab + scroll restore.
+    keys(":pin\n:tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/sample.pdf", 1)], "closed /long tab")
+    server.scrolled.clear()
+    keys("`A")
+    wait_for(lambda: tabs() == [(url + "/sample.pdf", 0), (url + "/long", 1)]
+             and server.scrolled.is_set(),
+             "global mark `A reopened /long and restored scroll > 500")
+    keys(":pin\n")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1), (url + "/sample.pdf", 0, 0)],
+             "re-pinned /long at front")
+    keys(":delmarks aABC\n")
+    wait_for(lambda: not saved_marks(), ":delmarks removed persisted global marks")
+    server.private_ready.clear()
+    keys("z")
+    wait_for(server.private_ready.is_set, "private tab opened for mark isolation check")
+    keys("mP")
+    time.sleep(0.2)
+    if saved_marks():
+        raise AssertionError(f"private mark leaked into SQLite: {saved_marks()}")
+    keys(":tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/long", 0), (url + "/sample.pdf", 1)],
+             "closed private tab back to /sample.pdf")
+    keys(":tabclose\n")
+    wait_for(lambda: tabs() == [(url + "/long", 1)], "returned to /long tab")
+    print("PASS vim marks (local, global, reopen+scroll, ``, :marks, :delmarks, private isolation)")
+
     keys(":history clear\n")
     wait_for(lambda: not rows("history") and rows("bookmarks"), ":history clear kept bookmarks")
     keys(":q\n")

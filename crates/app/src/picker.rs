@@ -16,8 +16,15 @@ const MAX_PICKER_ROWS: usize = 12;
 
 pub enum PickerTarget {
     Account(Lookup, String),
+    Mark(char),
     OpenTab(u64),
     Url(String),
+}
+
+enum PickerMode {
+    Pages,
+    Accounts(Lookup),
+    Marks,
 }
 
 /// Inline fuzzy picker embedded above the bottom status bar.
@@ -26,7 +33,7 @@ pub struct Picker {
     header: Label,
     pub entry: Entry,
     pub list_box: ListBox,
-    lookup: RefCell<Option<Lookup>>,
+    mode: RefCell<PickerMode>,
     items: RefCell<Vec<PickerItem>>,
     ranked: RefCell<Vec<PickerMatch>>,
 }
@@ -65,7 +72,7 @@ impl Picker {
             header,
             entry,
             list_box,
-            lookup: RefCell::new(None),
+            mode: RefCell::new(PickerMode::Pages),
             items: RefCell::new(Vec::new()),
             ranked: RefCell::new(Vec::new()),
         })
@@ -76,10 +83,17 @@ impl Picker {
     }
 
     pub fn open(&self, items: Vec<PickerItem>) {
-        self.lookup.take();
+        self.mode.replace(PickerMode::Pages);
         self.entry
             .set_placeholder_text(Some("filter tabs, bookmarks, history, or enter URL"));
         self.header.set_text(&format_picker_header(items.len()));
+        self.show_items(items);
+    }
+
+    pub fn open_marks(&self, items: Vec<PickerItem>) {
+        self.mode.replace(PickerMode::Marks);
+        self.entry.set_placeholder_text(Some("filter marks"));
+        self.header.set_text(&format!("-- marks ({})", items.len()));
         self.show_items(items);
     }
 
@@ -87,7 +101,7 @@ impl Picker {
         self.header
             .set_text(&format!("-- accounts for {}", lookup.host));
         self.entry.set_placeholder_text(Some("filter accounts"));
-        self.lookup.replace(Some(lookup));
+        self.mode.replace(PickerMode::Accounts(lookup));
         self.show_items(
             accounts
                 .into_iter()
@@ -102,7 +116,7 @@ impl Picker {
     }
 
     pub fn choosing_account(&self) -> bool {
-        self.lookup.borrow().is_some()
+        matches!(*self.mode.borrow(), PickerMode::Accounts(_))
     }
 
     fn show_items(&self, items: Vec<PickerItem>) {
@@ -114,7 +128,7 @@ impl Picker {
     }
 
     pub fn close(&self) {
-        self.lookup.take();
+        self.mode.replace(PickerMode::Pages);
         self.container.set_visible(false);
         self.items.borrow_mut().clear();
         self.ranked.borrow_mut().clear();
@@ -172,10 +186,20 @@ impl Picker {
         search_bangs: &BTreeMap<String, String>,
     ) -> Option<PickerTarget> {
         let row_idx = self.list_box.selected_row().map(|r| r.index() as usize);
-        if let Some(lookup) = self.lookup.borrow().as_ref() {
-            let index = self.ranked.borrow().get(row_idx?)?.index;
-            let account = self.items.borrow().get(index)?.title.clone();
-            return Some(PickerTarget::Account(lookup.clone(), account));
+        match &*self.mode.borrow() {
+            PickerMode::Accounts(lookup) => {
+                let index = self.ranked.borrow().get(row_idx?)?.index;
+                let account = self.items.borrow().get(index)?.title.clone();
+                return Some(PickerTarget::Account(lookup.clone(), account));
+            }
+            PickerMode::Marks => {
+                let index = self.ranked.borrow().get(row_idx?)?.index;
+                return match self.items.borrow().get(index)?.kind {
+                    PickerKind::Mark(name) => Some(PickerTarget::Mark(name)),
+                    _ => None,
+                };
+            }
+            PickerMode::Pages => {}
         }
         if let Some(idx) = row_idx {
             let ranked = self.ranked.borrow();

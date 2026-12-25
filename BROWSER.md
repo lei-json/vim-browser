@@ -112,6 +112,20 @@ Open the combined inline picker with `:pick` or `b.picker.open("all")`. Use `<Do
 
 Press `f` in `Normal` mode to render prefix-free home-row link hints (`Mode::Hint`), or `F` to open the hinted link in a new tab. Use `<BS>` to step back and `<Esc>` to cancel.
 
+In `Normal` mode, Vim marks save and jump to exact vertical scroll positions while preserving `'` for link-only quick find:
+
+| Key / Command | Action |
+| --- | --- |
+| `ma`–`mz` | Save a tab-local mark for the current URL and scroll position |
+| `` `a ``–`` `z `` | Jump to a local mark on the same tab and URL |
+| `mA`–`mZ` | Save a global mark with URL, container, and scroll position (SQLite for normal tabs, in-memory for private tabs) |
+| `` `A ``–`` `Z `` | Jump to a global mark (switching and waking a matching tab, or opening a new tab) |
+| ``` `` ``` | Return to the previous position before the last mark jump |
+| `:marks` | Open the inline fuzzy picker listing current local marks and global marks |
+| `:delmarks <letters>` | Delete matching local (`a-z`) and global (`A-Z`) marks |
+
+Global marks require `http://` or `https://` URLs without userinfo or control characters. Private global marks and private previous-mark state stay strictly in memory and clear when the last private tab closes or on `:clear all` in a private window. Normal `:clear all` clears persisted global marks and normal tabs' local marks.
+
 Non-default containers display `[<container>]` badges in the tab strip, and private tabs display `[P]`. Multi-window session restore persists non-private tabs per `window_id` when `b.opt.restore_session` is `true` (default). Closing a normal window while another remains drops that window from the saved session, and quitting saves every open normal window. Legacy single-window `session_tabs` tables migrate automatically into window `1`. Explicit privacy clearing commands are `:history clear`, `:cookies clear`, `:cache clear`, `:session clear` (alias `:session-clear`), and `:clear <history|cookies|cache|session|all>` (bare `:clear` is rejected to avoid accidental wipes). In private windows, history and session clears refuse to touch the persistent SQLite database, while cookie/cache/all clears apply only to the private ephemeral session (and private in-memory permissions and zoom levels for `all`). In normal windows, `:cookies clear` targets opened normal container sessions without deleting unopened container `data_dir` directories (so IndexedDB/localStorage remain intact) and reports any unopened containers or open private tabs left untouched; `:cache clear` removes unopened container `cache_dir` directories and clears disk/memory cache on opened normal sessions; `:clear all` clears persistent history, saved session, site permissions, shield overrides, site zoom levels, unopened container data/cache directories, and all website data on opened normal sessions. Zoom levels persist per host in SQLite (in-memory only for private tabs, cleared when the last private tab closes or by `:clear all` in a private window).
 
 Press `<C-j>` or run `:downloads` to view tracked downloads and the active download directory. Download progress, completion, cancellation, and failure notices appear in the status bar. With focus in the Downloads sidebar list (not the `/` filter input), use `o`/`<Return>` to open a finished file, open the `dir` row folder, or retry a failed/cancelled `http(s)` download; `O` to open the containing folder; `c`/`x` to cancel an active download; `r` to retry a failed/cancelled download; and `y` to copy the destination path. Opening executable/script filenames, symlinks, or non-regular files is refused with a status warning pointing to `O`. Private and normal download views are strictly isolated (private windows and private tabs only show, cancel, and retry private downloads). Retries apply `sanitize_navigation_url` to the initial URL but run via `NetworkSession::download_uri`, which bypasses per-tab content blockers and redirect policy checks. WebKitGTK 6.0 exposes `cancel` only (no native pause/resume API), so vim-browser supports cancel and retry rather than pause/resume.

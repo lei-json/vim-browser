@@ -663,6 +663,8 @@ impl BrowserRuntime {
             ParsedCommand::ToggleSpellcheck => self.push_effect(HostEffect::ToggleSpellcheck),
             ParsedCommand::ToggleMute => self.push_effect(HostEffect::ToggleMute),
             ParsedCommand::TogglePlayback => self.push_effect(HostEffect::TogglePlayback),
+            ParsedCommand::ListMarks => self.push_effect(HostEffect::ListMarks),
+            ParsedCommand::DeleteMarks(names) => self.push_effect(HostEffect::DeleteMarks(names)),
             ParsedCommand::Hibernate => self.push_effect(HostEffect::Hibernate),
             ParsedCommand::TogglePin => self.push_effect(HostEffect::TogglePin),
             ParsedCommand::DevTools => self.push_effect(HostEffect::ToggleDevTools),
@@ -1681,6 +1683,20 @@ mod tests {
             base.join("data"),
             base.join("cache"),
         )
+    }
+
+    #[test]
+    fn mark_commands_complete_and_validate_before_deletion() {
+        let paths = temp_paths("mark-commands");
+        let rt = BrowserRuntime::new(paths.clone()).unwrap();
+        assert_eq!(rt.complete_command(":mar", &[], &[])[0].line, ":marks");
+        assert_eq!(rt.run_command(":marks"), (Ok(()), vec![HostEffect::ListMarks]));
+        assert_eq!(rt.run_command(":delmarks aB C"), (Ok(()), vec![HostEffect::DeleteMarks("aBC".into())]));
+        for invalid in [":marks extra", ":delmarks", ":delmarks a1", ":delmarks A λ"] {
+            let (result, effects) = rt.run_command(invalid);
+            assert!(result.is_err() && effects.is_empty());
+        }
+        let _ = fs::remove_dir_all(paths.config_dir.parent().unwrap());
     }
 
     #[test]

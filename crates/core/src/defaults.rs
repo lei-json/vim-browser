@@ -130,6 +130,17 @@ pub fn load_firefox_defaults(keymap: &mut Keymap, quit_shortcut: bool) {
     bind(normal, "i", Action::SetMode(Mode::Insert), "Enter insert mode");
     bind(normal, "<Space>", Action::ToggleWhichKey, "Toggle which-key help");
 
+    for name in ('a'..='z').chain('A'..='Z') {
+        let (set, jump) = if name.is_ascii_uppercase() {
+            ("Set global mark", "Jump to global mark")
+        } else {
+            ("Set local mark", "Jump to local mark")
+        };
+        bind(normal, &format!("m{name}"), Action::SetMark(name), set);
+        bind(normal, &format!("`{name}"), Action::JumpMark(name), jump);
+    }
+    bind(normal, "``", Action::JumpMark('`'), "Return to previous position");
+
     // Scrolling
     bind(normal, "j", Action::ScrollLine(1), "Scroll down");
     bind(normal, "k", Action::ScrollLine(-1), "Scroll up");
@@ -210,6 +221,20 @@ mod tests {
             last = km.resolve(mode, chord);
         }
         last
+    }
+
+    #[test]
+    fn marks_are_normal_mode_sequences_and_preserve_link_find() {
+        let mut km = Keymap::new();
+        load_firefox_defaults(&mut km, true);
+        for name in ['a', 'z', 'A', 'Z'] {
+            assert_eq!(resolve(&mut km, Mode::Normal, &format!("m{name}")), KeyMatch::Matched(Action::SetMark(name)));
+            assert_eq!(resolve(&mut km, Mode::Normal, &format!("`{name}")), KeyMatch::Matched(Action::JumpMark(name)));
+        }
+        assert_eq!(resolve(&mut km, Mode::Normal, "``"), KeyMatch::Matched(Action::JumpMark('`')));
+        assert_eq!(resolve(&mut km, Mode::Normal, "m<Esc>"), KeyMatch::Consumed);
+        assert_eq!(resolve(&mut km, Mode::Insert, "m"), KeyMatch::Unmatched);
+        assert_eq!(resolve(&mut km, Mode::Normal, "'"), KeyMatch::Matched(Action::FindOpen { links_only: true }));
     }
 
     #[test]
