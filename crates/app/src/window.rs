@@ -16,7 +16,7 @@ use browser_core::{
     HostEffect, Key, KeyHandleResult, MAX_ZOOM, MIN_ZOOM, Mode, PasswordMode, PermAction,
     PermissionKind, PickerItem, PickerKind, PickerSource, SessionTab, ShieldArg, SidebarKind,
     generate_password, host_from_url, origin_from_url, parse_origin, resolve_input,
-    sanitize_navigation_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
+    sanitize_navigation_url, session_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
@@ -201,15 +201,6 @@ struct Navigation {
     restored: bool,
     scroll_y: i32,
     restore_y: Option<i32>,
-}
-
-fn session_url(url: &str) -> bool {
-    url.len() <= 4096 && !url.chars().any(char::is_control)
-        && url.split_once("://").is_some_and(|(scheme, rest)| {
-            matches!(scheme, "http" | "https")
-                && !rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')
-                && parse_origin(url).is_some()
-        })
 }
 
 impl Navigation {

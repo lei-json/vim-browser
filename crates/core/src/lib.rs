@@ -29,7 +29,7 @@ pub use filters::{STARTER_FILTERS_JSON, UrlOrigin, host_from_url, origin_from_ur
 pub use fs_sec::{current_euid, is_trusted_unix_dir_mode, is_trusted_unix_mode, set_unix_mode_nofollow};
 pub use fuzzy::{PickerItem, PickerKind, PickerMatch, PickerSource, fuzzy_score, rank_picker_items};
 pub use highlights::{Highlight, Highlights, VALID_HIGHLIGHT_GROUPS};
-pub use history::{BookmarkEntry, HistoryEntry, HistoryStore, SessionTab};
+pub use history::{BookmarkEntry, HistoryEntry, HistoryStore, MarkPosition, SessionTab, session_url};
 pub use key::{Key, KeyChord, KeyParseError, KeySeq, Modifiers, parse_key_seq};
 pub use keymap::{Binding, BindingInfo, CallbackId, KeyMatch, Keymap};
 pub use lua::{BrowserRuntime, KeyHandleResult};

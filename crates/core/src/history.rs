@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -6,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 
 use crate::command::{MAX_ZOOM, MIN_ZOOM};
 use crate::config::ContainerId;
+use crate::filters::parse_origin;
 use crate::fs_sec::set_unix_mode_nofollow;
 
 pub const MAX_BOOKMARK_TITLE_LEN: usize = 512;
@@ -93,6 +95,22 @@ pub struct SessionTab {
     pub scroll_y: i32,
 }
 
+pub fn session_url(url: &str) -> bool {
+    url.len() <= 4096 && !url.chars().any(char::is_control)
+        && url.split_once("://").is_some_and(|(scheme, rest)| {
+            matches!(scheme, "http" | "https")
+                && !rest.split(['/', '?', '#']).next().unwrap_or_default().contains('@')
+                && parse_origin(url).is_some()
+        })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkPosition {
+    pub url: String,
+    pub container: ContainerId,
+    pub scroll_y: i32,
+}
+
 pub struct HistoryStore {
     conn: Connection,
 }
@@ -143,6 +161,12 @@ impl HistoryStore {
                 url TEXT NOT NULL UNIQUE,
                 title TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS marks (
+                name TEXT PRIMARY KEY NOT NULL CHECK(name GLOB '[A-Z]'),
+                url TEXT NOT NULL,
+                container TEXT NOT NULL,
+                scroll_y INTEGER NOT NULL CHECK(scroll_y >= 0)
             );
             CREATE TABLE IF NOT EXISTS shield_disabled_hosts (
                 host TEXT PRIMARY KEY
@@ -227,6 +251,41 @@ impl HistoryStore {
             params![MAX_HISTORY_ROWS],
         )?;
         Ok(())
+    }
+
+    pub fn set_mark(&self, name: char, position: &MarkPosition) -> Result<()> {
+        if !name.is_ascii_uppercase() || !session_url(&position.url) || position.scroll_y < 0 {
+            return Err(rusqlite::Error::InvalidParameterName("invalid global mark".into()));
+        }
+        self.conn.execute(
+            "INSERT INTO marks (name, url, container, scroll_y) VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(name) DO UPDATE SET url=excluded.url,
+             container=excluded.container, scroll_y=excluded.scroll_y",
+            params![name.to_string(), position.url, position.container.as_str(), position.scroll_y],
+        )?;
+        Ok(())
+    }
+
+    pub fn marks(&self) -> Result<BTreeMap<char, MarkPosition>> {
+        let mut stmt = self.conn.prepare("SELECT name, url, container, scroll_y FROM marks")?;
+        let mut rows = stmt.query([])?;
+        let mut marks = BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            let url: String = row.get(1)?;
+            let container = ContainerId::new(&row.get::<_, String>(2)?);
+            let scroll_y: i32 = row.get(3)?;
+            if let Ok(name) = name.parse::<char>() && name.is_ascii_uppercase()
+                && session_url(&url) && let Ok(container) = container && scroll_y >= 0
+            {
+                marks.insert(name, MarkPosition { url, container, scroll_y });
+            }
+        }
+        Ok(marks)
+    }
+
+    pub fn delete_marks(&self, names: &str) -> Result<usize> {
+        self.conn.execute("DELETE FROM marks WHERE instr(?1, name) > 0", [names])
     }
 
     pub fn add_bookmark(&self, url: &str, title: &str) -> Result<()> {
@@ -518,6 +577,7 @@ impl HistoryStore {
     }
 
     pub fn clear_site_data_records(&self) -> Result<()> {
+        self.conn.execute("DELETE FROM marks", [])?;
         self.conn.execute("DELETE FROM site_permissions", [])?;
         self.conn.execute("DELETE FROM shield_disabled_hosts", [])?;
         self.conn.execute("DELETE FROM site_zoom", [])?;
@@ -536,6 +596,33 @@ fn unix_now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn global_marks_retain_container_and_replace_only_the_requested_letter() {
+        let store = HistoryStore::open_in_memory().unwrap();
+        let mut pos = MarkPosition {
+            url: "https://example.org/docs".into(),
+            container: ContainerId::new("work").unwrap(),
+            scroll_y: 375,
+        };
+        assert!(store.set_mark('a', &pos).is_err());
+        store.set_mark('A', &pos).unwrap();
+        store.set_mark('B', &pos).unwrap();
+        pos.scroll_y = 42;
+        store.set_mark('A', &pos).unwrap();
+        store.clear_history().unwrap();
+        let marks = store.marks().unwrap();
+        assert_eq!(marks[&'A'], pos);
+        assert_eq!(marks[&'B'].scroll_y, 375);
+        assert_eq!(store.delete_marks("aB").unwrap(), 1);
+        assert_eq!(store.marks().unwrap().len(), 1);
+        for url in ["file:///tmp/file", "https://user:password@example.com", "javascript:alert(1)"] {
+            pos.url = url.to_owned();
+            assert!(store.set_mark('A', &pos).is_err());
+        }
+        store.clear_site_data_records().unwrap();
+        assert!(store.marks().unwrap().is_empty());
+    }
 
     #[test]
     fn undo_preserves_bookmark_order_and_never_overwrites_a_new_save() {
