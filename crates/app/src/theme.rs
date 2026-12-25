@@ -384,7 +384,13 @@ listbox.sidebar-list row.sidebar-static {
 
 .which-key-grid {
   background-color: #050505;
-  padding: 8px 12px 10px 12px;
+  padding: 6px 12px 10px 12px;
+}
+
+.which-key-section {
+  margin-top: 6px;
+  padding-bottom: 2px;
+  border-bottom: 1px solid #161616;
 }
 
 .which-key-item {

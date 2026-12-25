@@ -13,8 +13,71 @@ use gtk4::{
 const CYAN: &str = "#67d9f0";
 const AMBER: &str = "#fc951e";
 const FG: &str = "#bbbbbb";
+const FG_DIM: &str = "#888888";
 const FG_COMMENT: &str = "#545454";
-const MAX_PANEL_HEIGHT: i32 = 280;
+const MAX_PANEL_HEIGHT: i32 = 420;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    TabsAndWindows,
+    Navigation,
+    Marks,
+    ScrollingAndFind,
+    HintsAndYank,
+    SidebarsAndBookmarks,
+    PageAndTools,
+    PasswordsAndPrivacy,
+    ModesAndHelp,
+    Custom,
+    Commands,
+}
+
+impl Section {
+    const ALL: &[Self] = &[
+        Self::TabsAndWindows,
+        Self::Navigation,
+        Self::Marks,
+        Self::ScrollingAndFind,
+        Self::HintsAndYank,
+        Self::SidebarsAndBookmarks,
+        Self::PageAndTools,
+        Self::PasswordsAndPrivacy,
+        Self::ModesAndHelp,
+        Self::Custom,
+        Self::Commands,
+    ];
+
+    fn title(self) -> &'static str {
+        match self {
+            Self::TabsAndWindows => "Tabs & Windows",
+            Self::Navigation => "Navigation & Jumps",
+            Self::Marks => "Marks",
+            Self::ScrollingAndFind => "Scrolling & Find",
+            Self::HintsAndYank => "Hints, Yank & Paste",
+            Self::SidebarsAndBookmarks => "Sidebars & Bookmarks",
+            Self::PageAndTools => "Page & Tools",
+            Self::PasswordsAndPrivacy => "Passwords & Privacy",
+            Self::ModesAndHelp => "Modes & Help",
+            Self::Custom => "Custom",
+            Self::Commands => "Commands (unbound defaults)",
+        }
+    }
+}
+
+const COMMAND_REFERENCE: &[(&str, &str)] = &[
+    (":marks / :delmarks", "Search or delete marks"),
+    (":jumps", "Browse jumplist"),
+    (":session save|load|list|delete", "Manage named sessions"),
+    (":import firefox [path]", "Import bookmarks & history"),
+    (":hibernate / :pin", "Hibernate idle / pin tab"),
+    (":mute / :play", "Mute tab / toggle media"),
+    (":reader / :spell", "Reader mode / spellcheck"),
+    (":pw fill|user|copy|otp|gen|list", "Passwords & OTP"),
+    (":pick / :container <name>", "Fuzzy picker / container"),
+    (":shield / :js / :perm", "Blocking & site permissions"),
+    (":clear <target>", "Clear history/cookies/cache/all"),
+    (":source", "Reload Lua config"),
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct DisplayBinding {
@@ -22,10 +85,16 @@ struct DisplayBinding {
     desc: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SectionGroup {
+    section: Section,
+    items: Vec<DisplayBinding>,
+}
+
 pub struct WhichKey {
     pub container: GtkBox,
     header_label: Label,
-    flow: FlowBox,
+    sections_box: GtkBox,
     auto_pending: Cell<bool>,
 }
 
@@ -50,22 +119,15 @@ impl WhichKey {
         header_row.append(&header_label);
         header_row.append(&hint_label);
 
-        let flow = FlowBox::new();
-        flow.add_css_class("which-key-grid");
-        flow.set_orientation(Orientation::Horizontal);
-        flow.set_selection_mode(SelectionMode::None);
-        flow.set_homogeneous(false);
-        flow.set_min_children_per_line(2);
-        flow.set_max_children_per_line(4);
-        flow.set_column_spacing(24);
-        flow.set_row_spacing(6);
+        let sections_box = GtkBox::new(Orientation::Vertical, 4);
+        sections_box.add_css_class("which-key-grid");
 
         let scroll = ScrolledWindow::builder()
             .hscrollbar_policy(PolicyType::Never)
             .vscrollbar_policy(PolicyType::Automatic)
             .propagate_natural_height(true)
             .max_content_height(MAX_PANEL_HEIGHT)
-            .child(&flow)
+            .child(&sections_box)
             .build();
         scroll.add_css_class("nvim-scroll");
 
@@ -75,7 +137,7 @@ impl WhichKey {
         Rc::new(Self {
             container,
             header_label,
-            flow,
+            sections_box,
             auto_pending: Cell::new(false),
         })
     }
@@ -102,25 +164,57 @@ impl WhichKey {
         auto_pending: bool,
     ) {
         self.clear();
-        let display = collapse_bindings(bindings, prefix.is_empty());
-        let header = format_header_markup(mode, prefix, display.len());
+        let is_top_level = prefix.is_empty();
+        let groups = group_bindings(mode, bindings, is_top_level);
+        let binding_count: usize = groups
+            .iter()
+            .filter(|g| g.section != Section::Commands)
+            .map(|g| g.items.len())
+            .sum();
+        let header = format_header_markup(mode, prefix, binding_count);
         self.header_label.set_markup(&header);
 
-        if display.is_empty() {
+        if groups.is_empty() {
             let empty = Label::new(None);
             empty.set_markup(&format!(
                 "<span foreground=\"{FG_COMMENT}\">-- no bindings</span>"
             ));
             empty.set_halign(Align::Start);
-            self.flow.insert(&empty, -1);
+            self.sections_box.append(&empty);
         } else {
-            for item in &display {
-                let label = Label::new(None);
-                label.set_markup(&format_display_markup(item));
-                label.set_halign(Align::Start);
-                label.set_ellipsize(EllipsizeMode::End);
-                label.add_css_class("which-key-item");
-                self.flow.insert(&label, -1);
+            for group in &groups {
+                if is_top_level {
+                    let title = Label::new(None);
+                    title.set_markup(&format!(
+                        "<span foreground=\"{AMBER}\" weight=\"bold\">{}</span>",
+                        markup_escape_text(group.section.title())
+                    ));
+                    title.set_halign(Align::Start);
+                    title.add_css_class("which-key-section");
+                    self.sections_box.append(&title);
+                }
+                let is_cmd = group.section == Section::Commands;
+                let flow = FlowBox::new();
+                flow.set_orientation(Orientation::Horizontal);
+                flow.set_selection_mode(SelectionMode::None);
+                flow.set_homogeneous(false);
+                flow.set_min_children_per_line(2);
+                flow.set_max_children_per_line(if is_cmd { 2 } else { 4 });
+                flow.set_column_spacing(24);
+                flow.set_row_spacing(4);
+                for item in &group.items {
+                    let label = Label::new(None);
+                    label.set_markup(&if is_cmd {
+                        format_command_markup(item)
+                    } else {
+                        format_display_markup(item)
+                    });
+                    label.set_halign(Align::Start);
+                    label.set_ellipsize(EllipsizeMode::End);
+                    label.add_css_class("which-key-item");
+                    flow.insert(&label, -1);
+                }
+                self.sections_box.append(&flow);
             }
         }
 
@@ -129,8 +223,8 @@ impl WhichKey {
     }
 
     fn clear(&self) {
-        while let Some(child) = self.flow.first_child() {
-            self.flow.remove(&child);
+        while let Some(child) = self.sections_box.first_child() {
+            self.sections_box.remove(&child);
         }
     }
 }
@@ -183,15 +277,132 @@ fn mark_action_group(b: &BindingInfo) -> Option<(&'static str, &'static str, &'s
     }
 }
 
-fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<DisplayBinding> {
+fn section_for_action(action: &str) -> Section {
+    if action.starts_with("goto_tab(")
+        || matches!(
+            action,
+            "new_tab"
+                | "close_tab"
+                | "reopen_closed_tab"
+                | "next_tab"
+                | "prev_tab"
+                | "goto_last_tab"
+                | "move_tab_left"
+                | "move_tab_right"
+                | "new_window"
+                | "close_window"
+                | "new_private_window"
+                | "quit"
+                | "hibernate"
+                | "toggle_pin"
+        )
+    {
+        Section::TabsAndWindows
+    } else if matches!(
+        action,
+        "back"
+            | "forward"
+            | "reload"
+            | "hard_reload"
+            | "stop"
+            | "go_home"
+            | "jump_back"
+            | "jump_forward"
+            | "open_prompt"
+            | "focus_address_bar"
+            | "focus_search"
+    ) || action.starts_with("open_prompt(")
+    {
+        Section::Navigation
+    } else if action.starts_with("set_mark(") || action.starts_with("jump_mark(") {
+        Section::Marks
+    } else if action.starts_with("scroll_line(")
+        || action.starts_with("scroll_page(")
+        || matches!(
+            action,
+            "scroll_top"
+                | "scroll_bottom"
+                | "find_open"
+                | "find_links"
+                | "find_next"
+                | "find_prev"
+                | "find_close"
+        )
+    {
+        Section::ScrollingAndFind
+    } else if matches!(
+        action,
+        "start_hints"
+            | "hints_new_tab"
+            | "yank_url"
+            | "yank_hint"
+            | "yank_link_hint"
+            | "paste_open"
+            | "paste_open_new_tab"
+    ) {
+        Section::HintsAndYank
+    } else if action.starts_with("toggle_sidebar(")
+        || matches!(action, "bookmark_page" | "bookmark_all_tabs")
+    {
+        Section::SidebarsAndBookmarks
+    } else if matches!(
+        action,
+        "zoom_in"
+            | "zoom_out"
+            | "zoom_reset"
+            | "print_page"
+            | "save_page"
+            | "view_source"
+            | "toggle_devtools"
+            | "toggle_fullscreen"
+            | "toggle_reader"
+            | "toggle_spellcheck"
+            | "toggle_mute"
+            | "toggle_playback"
+    ) {
+        Section::PageAndTools
+    } else if action.starts_with("pw_")
+        || action.starts_with("clear_")
+        || matches!(
+            action,
+            "shield_on" | "shield_off" | "toggle_shield" | "update_filters"
+        )
+    {
+        Section::PasswordsAndPrivacy
+    } else if action.starts_with("mode(")
+        || action.starts_with("enter_command")
+        || action.starts_with("open_picker")
+        || matches!(action, "toggle_which_key" | "reload_config")
+    {
+        Section::ModesAndHelp
+    } else {
+        Section::Custom
+    }
+}
+
+fn collapse_bindings_with_sections(
+    bindings: &[BindingInfo],
+    is_top_level: bool,
+) -> Vec<(Section, DisplayBinding)> {
     if !is_top_level {
-        return bindings
+        let mut items: Vec<(Section, DisplayBinding)> = bindings
             .iter()
-            .map(|b| DisplayBinding {
-                keys: shorten_lhs(&b.lhs),
-                desc: binding_desc(b).to_string(),
+            .map(|b| {
+                (
+                    section_for_action(&b.action),
+                    DisplayBinding {
+                        keys: shorten_lhs(&b.lhs),
+                        desc: binding_desc(b).to_string(),
+                    },
+                )
             })
             .collect();
+        items.sort_by(|a, b| {
+            key_sort_rank(&a.1.keys)
+                .cmp(&key_sort_rank(&b.1.keys))
+                .then_with(|| a.1.keys.cmp(&b.1.keys))
+        });
+        return items;
     }
 
     let mut alt_digits: Vec<u8> = Vec::new();
@@ -202,12 +413,13 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
     }
     alt_digits.sort_unstable();
     alt_digits.dedup();
-    let collapse_alt_digits = alt_digits.len() >= 3
-        && alt_digits.windows(2).all(|w| w[1] == w[0] + 1);
+    let collapse_alt_digits =
+        alt_digits.len() >= 3 && alt_digits.windows(2).all(|w| w[1] == w[0] + 1);
     let min_digit = alt_digits.first().copied().unwrap_or(1);
     let max_digit = alt_digits.last().copied().unwrap_or(8);
 
     struct Group {
+        section: Section,
         keys: Vec<String>,
         desc: String,
     }
@@ -222,6 +434,7 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
             if !inserted_alt_range {
                 inserted_alt_range = true;
                 groups.push(Group {
+                    section: Section::TabsAndWindows,
                     keys: vec![format!("A-{min_digit}..{max_digit}")],
                     desc: format!("Switch to tab {min_digit}-{max_digit}"),
                 });
@@ -232,6 +445,7 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
             if !inserted_mark_groups.contains(&group_id) {
                 inserted_mark_groups.push(group_id);
                 groups.push(Group {
+                    section: Section::Marks,
                     keys: vec![keys.to_string()],
                     desc: desc.to_string(),
                 });
@@ -254,6 +468,7 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
             let gi = groups.len();
             index_by_action.insert(b.action.clone(), gi);
             groups.push(Group {
+                section: section_for_action(&b.action),
                 keys: vec![short_key],
                 desc: desc.to_string(),
             });
@@ -265,12 +480,65 @@ fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<Displa
         .map(|mut g| {
             // Put concise Vim keys before Ctrl/Alt/F-key aliases.
             g.keys.sort_by_key(|k| (key_sort_rank(k), k.len()));
-            DisplayBinding {
-                keys: g.keys.join(" / "),
-                desc: g.desc,
-            }
+            (
+                g.section,
+                DisplayBinding {
+                    keys: g.keys.join(" / "),
+                    desc: g.desc,
+                },
+            )
         })
         .collect()
+}
+
+#[cfg(test)]
+fn collapse_bindings(bindings: &[BindingInfo], is_top_level: bool) -> Vec<DisplayBinding> {
+    collapse_bindings_with_sections(bindings, is_top_level)
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
+}
+
+fn group_bindings(mode: Mode, bindings: &[BindingInfo], is_top_level: bool) -> Vec<SectionGroup> {
+    let flat = collapse_bindings_with_sections(bindings, is_top_level);
+    if !is_top_level {
+        return if flat.is_empty() {
+            Vec::new()
+        } else {
+            vec![SectionGroup {
+                section: Section::Custom,
+                items: flat.into_iter().map(|(_, item)| item).collect(),
+            }]
+        };
+    }
+
+    let mut out = Vec::new();
+    for &section in Section::ALL {
+        if section == Section::Commands {
+            if mode == Mode::Normal {
+                out.push(SectionGroup {
+                    section,
+                    items: COMMAND_REFERENCE
+                        .iter()
+                        .map(|(keys, desc)| DisplayBinding {
+                            keys: (*keys).to_string(),
+                            desc: (*desc).to_string(),
+                        })
+                        .collect(),
+                });
+            }
+            continue;
+        }
+        let items: Vec<DisplayBinding> = flat
+            .iter()
+            .filter(|(sec, _)| *sec == section)
+            .map(|(_, item)| item.clone())
+            .collect();
+        if !items.is_empty() {
+            out.push(SectionGroup { section, items });
+        }
+    }
+    out
 }
 
 fn is_function_key(key: &str) -> bool {
@@ -314,6 +582,14 @@ fn format_display_markup(item: &DisplayBinding) -> String {
     let desc_escaped = markup_escape_text(&item.desc);
     format!(
         "<span foreground=\"{CYAN}\" weight=\"bold\">{key}</span> <span foreground=\"{FG_COMMENT}\">→</span> <span foreground=\"{FG}\">{desc_escaped}</span>"
+    )
+}
+
+fn format_command_markup(item: &DisplayBinding) -> String {
+    let key = markup_escape_text(&item.keys);
+    let desc_escaped = markup_escape_text(&item.desc);
+    format!(
+        "<span foreground=\"{FG_DIM}\">{key}</span> <span foreground=\"{FG_COMMENT}\">→</span> <span foreground=\"{FG_DIM}\">{desc_escaped}</span>"
     )
 }
 
@@ -379,5 +655,59 @@ mod tests {
         let sparse_collapsed = collapse_bindings(&sparse, true);
         assert!(!sparse_collapsed.iter().any(|b| b.keys == "A-1..8"));
         assert_eq!(sparse_collapsed.len(), 3);
+    }
+
+    #[test]
+    fn organizes_normal_mode_bindings_into_sections_and_lists_commands() {
+        let mut km = Keymap::new();
+        load_firefox_defaults(&mut km, true);
+        let raw = km.list(Mode::Normal);
+        let collapsed = collapse_bindings(&raw, true);
+        let grouped = group_bindings(Mode::Normal, &raw, true);
+
+        let keybind_total: usize = grouped
+            .iter()
+            .filter(|g| g.section != Section::Commands)
+            .map(|g| g.items.len())
+            .sum();
+        assert_eq!(keybind_total, collapsed.len());
+        assert!(!grouped.iter().any(|g| g.section == Section::Custom));
+
+        let find_sec = |sec: Section| {
+            grouped
+                .iter()
+                .find(|g| g.section == sec)
+                .expect("expected section")
+        };
+        assert!(find_sec(Section::Marks).items.iter().any(|b| b.keys == "ma-z"));
+        assert!(find_sec(Section::Marks).items.iter().any(|b| b.keys == "``"));
+        assert!(find_sec(Section::Navigation).items.iter().any(|b| b.keys == "C-o"));
+        assert!(find_sec(Section::Navigation).items.iter().any(|b| b.keys == "C-i"));
+        assert!(find_sec(Section::PageAndTools).items.iter().any(|b| b.keys == "C-S-I / F12"));
+        assert!(find_sec(Section::SidebarsAndBookmarks).items.iter().any(|b| b.keys == "C-j"));
+
+        let cmds = find_sec(Section::Commands);
+        for cmd in [":marks", ":jumps", ":session", ":import firefox", ":hibernate", ":pw"] {
+            assert!(cmds.items.iter().any(|b| b.keys.contains(cmd)), "missing {cmd}");
+        }
+
+        // Insert mode and prefix views must not append the Normal-mode command reference.
+        let insert_groups = group_bindings(Mode::Insert, &km.list(Mode::Insert), true);
+        assert!(!insert_groups.iter().any(|g| g.section == Section::Commands));
+        let prefix_groups = group_bindings(Mode::Normal, &raw, false);
+        assert!(!prefix_groups.iter().any(|g| g.section == Section::Commands));
+
+        // Optional bound actions route into their dedicated sections instead of Custom.
+        let custom_rows = vec![
+            BindingInfo { mode: Mode::Normal, lhs: "<Space>zh".into(), action: "hibernate".into(), desc: Some("Hibernate".into()) },
+            BindingInfo { mode: Mode::Normal, lhs: "<Space>pf".into(), action: "pw_fill".into(), desc: Some("Fill".into()) },
+            BindingInfo { mode: Mode::Normal, lhs: "<Space>m".into(), action: "toggle_mute".into(), desc: Some("Mute".into()) },
+            BindingInfo { mode: Mode::Normal, lhs: "<Space>x".into(), action: "lua_fn(1)".into(), desc: Some("My fn".into()) },
+        ];
+        let custom_grouped = group_bindings(Mode::Normal, &custom_rows, true);
+        assert!(custom_grouped.iter().any(|g| g.section == Section::TabsAndWindows));
+        assert!(custom_grouped.iter().any(|g| g.section == Section::PasswordsAndPrivacy));
+        assert!(custom_grouped.iter().any(|g| g.section == Section::PageAndTools));
+        assert!(custom_grouped.iter().any(|g| g.section == Section::Custom));
     }
 }
