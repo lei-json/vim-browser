@@ -184,6 +184,42 @@ fn eval_in_cosmetic_world(page: &WebPage, cosmetic_world: &ScriptWorld, js: &str
     }
 }
 
+fn apply_cosmetic_styles(
+    page: &WebPage,
+    cosmetic_world: &ScriptWorld,
+    engine: &Rc<RefCell<AdblockEngine>>,
+    payload: Option<crate::engine::CosmeticPayload>,
+    clear_on_empty: bool,
+) {
+    match payload {
+        Some(payload) => {
+            if !payload.hide_selectors.is_empty() || !payload.style_rules.is_empty() {
+                let css_js = build_cosmetic_js(
+                    &payload.hide_selectors,
+                    &payload.style_rules,
+                    "",
+                );
+                eval_in_cosmetic_world(page, cosmetic_world, &css_js);
+            } else if clear_on_empty {
+                eval_in_cosmetic_world(page, cosmetic_world, CLEAR_COSMETIC_CSS_JS);
+            }
+            if clear_on_empty && !payload.injected_script.trim().is_empty() {
+                let script_js = build_cosmetic_js(&[], &[], &payload.injected_script);
+                eval_in_main_frame(page, &script_js);
+            }
+            if payload.generichide {
+                eval_in_cosmetic_world(page, cosmetic_world, CLEAR_GENERIC_CSS_JS);
+            } else {
+                apply_generic_cosmetics(page, cosmetic_world, engine, &payload.exceptions);
+            }
+        }
+        None if clear_on_empty => {
+            eval_in_cosmetic_world(page, cosmetic_world, CLEAR_COSMETIC_CSS_JS);
+        }
+        None => {}
+    }
+}
+
 fn apply_generic_cosmetics(
     page: &WebPage,
     cosmetic_world: &ScriptWorld,
@@ -331,14 +367,10 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                     let Some(payload) = payload else {
                         return;
                     };
-                    if payload.is_empty_specific() {
+                    if payload.injected_script.trim().is_empty() {
                         return;
                     }
-                    let js = build_cosmetic_js(
-                        &payload.hide_selectors,
-                        &payload.style_rules,
-                        &payload.injected_script,
-                    );
+                    let js = build_cosmetic_js(&[], &[], &payload.injected_script);
                     if let Some(ctx) = frame.js_context_for_script_world(world) {
                         let _ = ctx.evaluate(&js);
                     }
@@ -474,27 +506,7 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             };
                             guard.cosmetic_payload(&uri_str)
                         };
-                        let Some(payload) = payload else {
-                            return;
-                        };
-                        if !payload.hide_selectors.is_empty() || !payload.style_rules.is_empty() {
-                            let js = build_cosmetic_js(
-                                &payload.hide_selectors,
-                                &payload.style_rules,
-                                "",
-                            );
-                            eval_in_cosmetic_world(page, &cosmetic_world, &js);
-                        }
-                        if payload.generichide {
-                            eval_in_cosmetic_world(page, &cosmetic_world, CLEAR_GENERIC_CSS_JS);
-                        } else {
-                            apply_generic_cosmetics(
-                                page,
-                                &cosmetic_world,
-                                &engine,
-                                &payload.exceptions,
-                            );
-                        }
+                        apply_cosmetic_styles(page, &cosmetic_world, &engine, payload, false);
                     }));
                 });
             }
@@ -525,49 +537,7 @@ pub unsafe extern "C" fn webkit_web_process_extension_initialize_with_user_data(
                             };
                             guard.cosmetic_payload(&uri_str)
                         };
-                        match payload {
-                            Some(payload) => {
-                                if !payload.hide_selectors.is_empty()
-                                    || !payload.style_rules.is_empty()
-                                {
-                                    let css_js = build_cosmetic_js(
-                                        &payload.hide_selectors,
-                                        &payload.style_rules,
-                                        "",
-                                    );
-                                    eval_in_cosmetic_world(page, &cosmetic_world, &css_js);
-                                } else {
-                                    eval_in_cosmetic_world(
-                                        page,
-                                        &cosmetic_world,
-                                        CLEAR_COSMETIC_CSS_JS,
-                                    );
-                                }
-                                if !payload.injected_script.trim().is_empty() {
-                                    let script_js = build_cosmetic_js(&[], &[], &payload.injected_script);
-                                    eval_in_main_frame(page, &script_js);
-                                }
-                                if payload.generichide {
-                                    eval_in_cosmetic_world(
-                                        page,
-                                        &cosmetic_world,
-                                        CLEAR_GENERIC_CSS_JS,
-                                    );
-                                } else {
-                                    apply_generic_cosmetics(
-                                        page,
-                                        &cosmetic_world,
-                                        &engine,
-                                        &payload.exceptions,
-                                    );
-                                }
-                            }
-                            None => eval_in_cosmetic_world(
-                                page,
-                                &cosmetic_world,
-                                CLEAR_COSMETIC_CSS_JS,
-                            ),
-                        }
+                        apply_cosmetic_styles(page, &cosmetic_world, &engine, payload, true);
                     }));
                 });
             }

@@ -177,7 +177,7 @@ fn apply_jump(state: &Rc<RefCell<BrowserState>>, private: bool, point: JumpPoint
         let st = state.borrow();
         sanitize_for_runtime(&st.runtime, &point.url)
     };
-    if should_block_navigation("", &sanitized) {
+    if should_block_navigation(&sanitized) {
         set_status(&state.borrow(), "Blocked navigation to unsafe jump URL");
         return;
     }
@@ -190,16 +190,17 @@ fn apply_jump(state: &Rc<RefCell<BrowserState>>, private: bool, point: JumpPoint
         })
     };
     if let Some(idx) = reuse_idx {
-        switch_to_tab_index(state, idx);
         let view = {
             let mut st = state.borrow_mut();
             let tab = &mut st.tabs[idx];
             tab.navigation.skip_next_jump = true;
             tab.navigation.current = sanitized.clone();
+            tab.navigation.scroll_y = point.scroll_y.max(0);
             tab.navigation.restore_y = (point.scroll_y > 0).then_some(point.scroll_y);
             tab.url = sanitized.clone();
             tab.view()
         };
+        switch_to_tab_index(state, idx);
         if let Some(wv) = view {
             wv.load_uri(&sanitized);
         }

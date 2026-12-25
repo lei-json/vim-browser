@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::Connection;
 
-use crate::fs_sec::set_unix_mode_nofollow;
+use crate::fs_sec::{ensure_private_dir, sidecar_path};
 use crate::history::{MAX_BOOKMARK_TITLE_LEN, session_url};
 
 const MAX_PLACES_COPY_BYTES: u64 = 256 * 1024 * 1024;
@@ -200,7 +200,11 @@ fn verify_regular_source(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn copy_regular_capped(src: &Path, dst: &Path) -> Result<(), String> {
+fn copy_regular_capped(
+    src: &Path,
+    dst: &Path,
+    remaining_bytes: &mut u64,
+) -> Result<(), String> {
     let mut opts = fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -221,33 +225,29 @@ fn copy_regular_capped(src: &Path, dst: &Path) -> Result<(), String> {
     out_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         out_opts.mode(0o600);
-        let mut output = out_opts
-            .open(dst)
-            .map_err(|err| format!("Failed to create snapshot copy: {err}"))?;
-        let copied = io::copy(&mut input.take(MAX_PLACES_COPY_BYTES + 1), &mut output)
-            .map_err(|err| format!("Failed to copy {}: {err}", src.display()))?;
-        if copied > MAX_PLACES_COPY_BYTES {
-            return Err("places.sqlite snapshot exceeded size limit".into());
-        }
-        let _ = output.set_permissions(fs::Permissions::from_mode(0o600));
-        let _ = output.flush();
-        Ok(())
     }
-    #[cfg(not(unix))]
+    let mut output = out_opts
+        .open(dst)
+        .map_err(|err| format!("Failed to create snapshot copy: {err}"))?;
+    let limit = remaining_bytes.saturating_add(1);
+    let copied = io::copy(&mut input.take(limit), &mut output)
+        .map_err(|err| format!("Failed to copy {}: {err}", src.display()))?;
+    if copied > *remaining_bytes {
+        return Err("places.sqlite snapshot exceeded size limit".into());
+    }
+    *remaining_bytes -= copied;
+    #[cfg(unix)]
     {
-        let mut output = out_opts
-            .open(dst)
-            .map_err(|err| format!("Failed to create snapshot copy: {err}"))?;
-        let copied = io::copy(&mut input.take(MAX_PLACES_COPY_BYTES + 1), &mut output)
-            .map_err(|err| format!("Failed to copy {}: {err}", src.display()))?;
-        if copied > MAX_PLACES_COPY_BYTES {
-            return Err("places.sqlite snapshot exceeded size limit".into());
-        }
-        let _ = output.flush();
-        Ok(())
+        use std::os::unix::fs::PermissionsExt;
+        output
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|err| format!("Failed to secure snapshot permissions: {err}"))?;
     }
+    output
+        .flush()
+        .map_err(|err| format!("Failed to flush snapshot copy: {err}"))
 }
 
 struct TempDirGuard(PathBuf);
@@ -256,15 +256,6 @@ impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
-}
-
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "places.sqlite".into());
-    name.push(suffix);
-    path.with_file_name(name)
 }
 
 /// Copies `places.sqlite` (plus optional `-wal`/`-shm` sidecars) into a private
@@ -281,15 +272,24 @@ pub fn read_firefox_places(places_path: &Path) -> Result<FirefoxImport, String> 
         "vim-browser-ff-import-{}-{nanos}",
         std::process::id()
     ));
-    fs::create_dir(&tmp_dir)
+    let mut dir_builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    dir_builder
+        .create(&tmp_dir)
         .map_err(|err| format!("Failed to create temporary import dir: {err}"))?;
-    let _ = set_unix_mode_nofollow(&tmp_dir, 0o700);
     let _guard = TempDirGuard(tmp_dir.clone());
+    ensure_private_dir(&tmp_dir)
+        .map_err(|err| format!("Failed to secure temporary import dir: {err}"))?;
 
+    let mut remaining = MAX_PLACES_COPY_BYTES;
     let snapshot = tmp_dir.join("places.sqlite");
-    copy_regular_capped(places_path, &snapshot)?;
+    copy_regular_capped(places_path, &snapshot, &mut remaining)?;
     for suffix in ["-wal", "-shm"] {
-        let src_sidecar = sidecar_path(places_path, suffix);
+        let src_sidecar = sidecar_path(places_path, suffix, "places.sqlite");
         if let Ok(meta) = fs::symlink_metadata(&src_sidecar) {
             if !meta.is_file() {
                 return Err(format!(
@@ -297,7 +297,11 @@ pub fn read_firefox_places(places_path: &Path) -> Result<FirefoxImport, String> 
                     src_sidecar.display()
                 ));
             }
-            copy_regular_capped(&src_sidecar, &sidecar_path(&snapshot, suffix))?;
+            copy_regular_capped(
+                &src_sidecar,
+                &sidecar_path(&snapshot, suffix, "places.sqlite"),
+                &mut remaining,
+            )?;
         }
     }
 

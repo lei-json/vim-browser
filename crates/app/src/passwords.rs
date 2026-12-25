@@ -102,10 +102,10 @@ fn check_host(host: &str) -> Result<(), String> {
     if host.starts_with('.')
         || host.is_empty()
         || host.starts_with('-')
-        || host.contains('/')
-        || host.contains('\\')
         || host.contains("..")
-        || host.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':' | b'[' | b']'))
     {
         return Err("Invalid host for password lookup".to_string());
     }
@@ -805,6 +805,10 @@ mod tests {
         }
         assert!(!valid_account("bob\u{202e}alice"));
         assert!(check_host(".git").is_err());
+        assert!(check_host("example.com;id").is_err());
+        assert!(check_host("example.com $(whoami)").is_err());
+        assert!(check_host("[::1]").is_ok());
+        assert!(check_host("sub.example.com").is_ok());
     }
 
     #[test]

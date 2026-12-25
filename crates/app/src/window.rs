@@ -19,8 +19,8 @@ use browser_core::{
     PermissionKind, PickerItem, PickerKind, PickerSource, SessionAction, SessionTab, ShieldArg,
     SidebarKind,
     generate_password, host_from_url, origin_from_url, parse_origin, read_firefox_places,
-    resolve_firefox_places_path, resolve_input,
-    sanitize_navigation_url, session_url, set_unix_mode_nofollow, suggest_save_filename, unique_download_path,
+    ensure_private_dir, resolve_firefox_places_path, resolve_input,
+    sanitize_navigation_url, session_url, suggest_save_filename, unique_download_path,
 };
 use gtk4::glib::{self, Propagation};
 use gtk4::prelude::*;
@@ -1233,6 +1233,12 @@ pub fn open_window(
         let start_url = initial_url.unwrap_or_else(|| state.borrow().runtime.options().home_url);
         add_tab(&state, Some(start_url), None, private);
     }
+    if !private && !state.borrow().history.is_persistent() {
+        set_status(
+            &state.borrow(),
+            "Warning: history database unavailable; running in temporary in-memory mode",
+        );
+    }
     window.present();
 }
 
@@ -1687,7 +1693,7 @@ fn disable_live_js_permissions(state: &Rc<RefCell<BrowserState>>, private_only: 
         }
         st.tabs
             .iter()
-            .filter(|tab| tab.private == private_only)
+            .filter(|tab| (tab.private || st.window_private) == private_only)
             .filter_map(Tab::view)
             .collect()
     };
@@ -1834,7 +1840,7 @@ fn restore_tabs_lazily(
             };
             let candidate =
                 sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
-            let target_url = if should_block_navigation("", &candidate) {
+            let target_url = if should_block_navigation(&candidate) {
                 "about:blank".to_string()
             } else {
                 candidate
@@ -2058,6 +2064,7 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
         )
     };
     if matches!(target, ClearTarget::History | ClearTarget::Session | ClearTarget::All) {
+        let active_has_private = ephemeral_session.is_some();
         for (_, window) in session_coord.windows.borrow().iter() {
             if let Some(window) = window.upgrade() {
                 let mut st = window.borrow_mut();
@@ -2065,9 +2072,24 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
                     command_menu::invalidate_pages(&mut st);
                     st.jumplist.clear();
                 }
+                if target == ClearTarget::All {
+                    if !active_has_private && st.ephemeral_session.is_none() {
+                        st.last_blocked_permission = None;
+                    }
+                    st.previous_mark = None;
+                    for tab in &mut st.tabs {
+                        if !tab.private {
+                            tab.local_marks.clear();
+                        }
+                    }
+                }
                 st.closed_tabs.clear();
-                for tab in &mut st.tabs {
-                    tab.navigation = Navigation::default();
+                if target != ClearTarget::Session {
+                    for tab in &mut st.tabs {
+                        if !tab.private {
+                            tab.navigation = Navigation::default();
+                        }
+                    }
                 }
             }
         }
@@ -2132,18 +2154,6 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
             );
         }
         ClearTarget::All => {
-            {
-                let mut st = state.borrow_mut();
-                if !has_private_tabs {
-                    st.last_blocked_permission = None;
-                }
-                st.previous_mark = None;
-                for tab in &mut st.tabs {
-                    if !tab.private {
-                        tab.local_marks.clear();
-                    }
-                }
-            }
             let (sessions, db_errors, failed_dirs) =
                 clear_all_persistent_sync(&history, &paths, &session_coord);
             sync_all_shields(state);
@@ -2178,10 +2188,6 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
     }
 }
 
-fn set_dir_private(path: &std::path::Path) {
-    let _ = set_unix_mode_nofollow(path, 0o700);
-}
-
 fn session_for(
     st: &mut BrowserState,
     container: &ContainerId,
@@ -2202,18 +2208,16 @@ fn session_for(
     }
     let paths = st.runtime.paths();
     let dirs = paths.container_dirs(container);
-    let _ = fs::create_dir_all(&dirs.data_dir);
-    let _ = fs::create_dir_all(&dirs.cache_dir);
-    set_dir_private(&paths.data_dir);
-    set_dir_private(&paths.cache_dir);
+    let _ = ensure_private_dir(&paths.data_dir);
+    let _ = ensure_private_dir(&paths.cache_dir);
     if let Some(parent) = dirs.data_dir.parent() {
-        set_dir_private(parent);
+        let _ = ensure_private_dir(parent);
     }
     if let Some(parent) = dirs.cache_dir.parent() {
-        set_dir_private(parent);
+        let _ = ensure_private_dir(parent);
     }
-    set_dir_private(&dirs.data_dir);
-    set_dir_private(&dirs.cache_dir);
+    let _ = ensure_private_dir(&dirs.data_dir);
+    let _ = ensure_private_dir(&dirs.cache_dir);
     let data = dirs.data_dir.to_string_lossy().into_owned();
     let cache = dirs.cache_dir.to_string_lossy().into_owned();
     let session = NetworkSession::new(Some(&data), Some(&cache));
@@ -2305,7 +2309,7 @@ fn add_tab_with_options(
         let opts = st.runtime.options();
         let raw_target = url.unwrap_or_else(|| opts.home_url.clone());
         let candidate_target = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
-        let blocked_target = should_block_navigation("", &candidate_target);
+        let blocked_target = should_block_navigation(&candidate_target);
         let target_url = if blocked_target {
             "about:blank".to_string()
         } else {
@@ -2431,8 +2435,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         ));
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_uri_notify(move |wv| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
             let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
             let shield_target = {
                 let Ok(mut st) = state.try_borrow_mut() else {
@@ -2479,8 +2486,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_title_notify(move |wv| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
             let title = wv
                 .title()
                 .map(|t| t.to_string())
@@ -2504,8 +2514,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_load_changed(move |wv, event| {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
             if event == LoadEvent::Started {
                 let uri = wv.uri().map(|u| u.to_string()).unwrap_or_default();
                 let (should_cancel_hints, shield_target) = {
@@ -2596,8 +2609,9 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_create(move |parent_wv, nav_action| {
+            let state = weak.upgrade()?;
             let can_open = state.try_borrow().ok().is_some_and(|st| {
                 let per_tab = st.popup_counts.get(&tab_id).copied().unwrap_or(0);
                 per_tab < MAX_POPUPS_PER_TAB && st.global_popups < MAX_POPUPS_GLOBAL
@@ -2613,7 +2627,7 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 .and_then(|req| req.uri())
                 .map(|uri| uri.to_string())
                 .unwrap_or_default();
-            if !initial_uri.is_empty() && should_block_navigation("", &initial_uri) {
+            if !initial_uri.is_empty() && should_block_navigation(&initial_uri) {
                 if let Ok(st) = state.try_borrow() {
                     set_status(
                         &st,
@@ -2723,8 +2737,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_enter_fullscreen(move |_| {
+            let Some(state) = weak.upgrade() else {
+                return false;
+            };
             if let Ok(mut st) = state.try_borrow_mut() {
                 st.html5_fullscreen = true;
             }
@@ -2733,8 +2750,11 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_leave_fullscreen(move |_| {
+            let Some(state) = weak.upgrade() else {
+                return false;
+            };
             let win_fullscreen = if let Ok(mut st) = state.try_borrow_mut() {
                 st.html5_fullscreen = false;
                 st.window.is_fullscreen()
@@ -2748,14 +2768,20 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_close(move |_| {
-            close_tab_by_id(&state, tab_id);
+            if let Some(state) = weak.upgrade() {
+                close_tab_by_id(&state, tab_id);
+            }
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_permission_request(move |wv, req| {
+            let Some(state) = weak.upgrade() else {
+                req.deny();
+                return true;
+            };
             let Some(kind) = classify_permission_request(req) else {
                 req.deny();
                 return true;
@@ -2795,8 +2821,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_query_permission_state(move |_wv, query| {
+            let Some(state) = weak.upgrade() else {
+                query.finish(PermissionState::Denied);
+                return true;
+            };
             let kind = query.name().and_then(|n| classify_permission_query_name(&n));
             let origin = query
                 .security_origin()
@@ -2829,8 +2859,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
         });
     }
     {
-        let state = Rc::clone(state);
+        let weak = Rc::downgrade(state);
         web_view.connect_decide_policy(move |wv, decision, decision_type| {
+            let Some(state) = weak.upgrade() else {
+                decision.ignore();
+                return true;
+            };
             if !matches!(
                 decision_type,
                 PolicyDecisionType::NavigationAction | PolicyDecisionType::NewWindowAction
@@ -2854,20 +2888,19 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 return true;
             };
             let uri_str = uri.to_string();
-            let (previous_url, rt, tab_container, tab_private) = match state.try_borrow() {
+            let (rt, tab_container, tab_private) = match state.try_borrow() {
                 Ok(st) => {
                     let tab = st.tabs.iter().find(|t| t.id == tab_id);
                     (
-                        tab.map(|t| t.url.clone()).unwrap_or_default(),
                         Some(Rc::clone(&st.runtime)),
                         tab.map(|t| t.container.clone()),
                         tab.is_some_and(|t| t.private) || st.window_private,
                     )
                 }
-                Err(_) => (String::new(), None, None, true),
+                Err(_) => (None, None, true),
             };
             let Some(rt) = rt else {
-                if should_block_navigation(&previous_url, &uri_str) {
+                if should_block_navigation(&uri_str) {
                     decision.ignore();
                     return true;
                 }
@@ -2879,15 +2912,12 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             let is_gesture = action.is_user_gesture();
             let has_frame_name = action.frame_name().is_some();
             let nav_type = action.navigation_type();
+            let is_get = req
+                .http_method()
+                .is_some_and(|m| m.eq_ignore_ascii_case("GET"));
             let is_post = req
                 .http_method()
                 .is_some_and(|m| m.eq_ignore_ascii_case("POST"));
-            if !is_new_window && !req.http_method().is_some_and(|m| m.eq_ignore_ascii_case("GET"))
-                && let Ok(mut st) = state.try_borrow_mut()
-                && let Some(page) = st.tabs.iter_mut().find(|t| t.id == tab_id).and_then(|t| t.page.as_mut())
-            {
-                page.non_get = true;
-            }
             let loop_detected = if sanitized != uri_str
                 && let Ok(st) = state.try_borrow()
             {
@@ -2896,7 +2926,6 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 false
             };
             let outcome = decide_policy_outcome(
-                &previous_url,
                 &uri_str,
                 &sanitized,
                 is_new_window,
@@ -2907,7 +2936,23 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
                 loop_detected,
             );
             match outcome {
-                PolicyDecisionOutcome::Allow => false,
+                PolicyDecisionOutcome::Allow => {
+                    if !is_new_window
+                        && let Ok(mut st) = state.try_borrow_mut()
+                        && let Some(page) = st
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.page.as_mut())
+                    {
+                        if !is_get {
+                            page.non_get = true;
+                        } else if !has_frame_name && nav_type == NavigationType::LinkClicked {
+                            page.non_get = false;
+                        }
+                    }
+                    false
+                }
                 PolicyDecisionOutcome::BlockUnsafeScheme => {
                     decision.ignore();
                     if let Ok(st) = state.try_borrow() {
@@ -2969,9 +3014,10 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
     }
     if let Some(fc) = web_view.find_controller() {
         {
-            let state = Rc::clone(state);
+            let weak = Rc::downgrade(state);
             fc.connect_counted_matches(move |_, count| {
-                if let Ok(st) = state.try_borrow()
+                if let Some(state) = weak.upgrade()
+                    && let Ok(st) = state.try_borrow()
                     && is_active_tab(&st, tab_id)
                     && !st.find_links_only
                 {
@@ -2987,9 +3033,10 @@ fn wire_tab_signals(state: &Rc<RefCell<BrowserState>>, tab_id: u64, web_view: &W
             });
         }
         {
-            let state = Rc::clone(state);
+            let weak = Rc::downgrade(state);
             fc.connect_failed_to_find_text(move |_| {
-                if let Ok(st) = state.try_borrow()
+                if let Some(state) = weak.upgrade()
+                    && let Ok(st) = state.try_borrow()
                     && is_active_tab(&st, tab_id)
                     && !st.find_links_only
                 {
@@ -3153,23 +3200,21 @@ fn drain_effects(state: &Rc<RefCell<BrowserState>>, effects: Vec<HostEffect>) {
                         }
                         return;
                     }
-                    let (target, cur_url, tab_private) = {
+                    let (target, tab_private) = {
                         let Ok(st) = state_ref.try_borrow() else {
                             return;
                         };
                         let opts = st.runtime.options();
                         let resolved = resolve_input(trimmed, &opts.search_url_template);
                         let active = st.tabs.get(st.active_index);
-                        let cur = active.map(|t| t.url.clone()).unwrap_or_default();
                         let priv_flag =
                             st.window_private || active.is_some_and(|t| t.private);
                         (
                             sanitize_navigation_url(&resolved, opts.strip_tracking, opts.https_only),
-                            cur,
                             priv_flag,
                         )
                     };
-                    if should_block_navigation(&cur_url, &target) {
+                    if should_block_navigation(&target) {
                         if let Ok(st) = state_ref.try_borrow() {
                             set_status(
                                 &st,
@@ -4022,14 +4067,13 @@ fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
             }
         }
         Some(PickerTarget::Url(url)) => {
-            let (sanitized, cur_url, tab_private) = {
+            let (sanitized, tab_private) = {
                 let st = state.borrow();
                 let active = st.tabs.get(st.active_index);
-                let cur = active.map(|t| t.url.clone()).unwrap_or_default();
                 let priv_flag = st.window_private || active.is_some_and(|t| t.private);
-                (sanitize_for_runtime(&st.runtime, &url), cur, priv_flag)
+                (sanitize_for_runtime(&st.runtime, &url), priv_flag)
             };
-            if should_block_navigation(&cur_url, &sanitized) {
+            if should_block_navigation(&sanitized) {
                 set_status(
                     &state.borrow(),
                     &format!(
@@ -5387,15 +5431,11 @@ fn navigate_active_tab_checked(
     target: &str,
     focus_wv: bool,
 ) {
-    let (cur_url, wv) = {
+    let wv = {
         let st = state.borrow();
-        let tab = st.tabs.get(st.active_index);
-        (
-            tab.map(|t| t.url.clone()).unwrap_or_default(),
-            tab.and_then(Tab::view),
-        )
+        st.tabs.get(st.active_index).and_then(Tab::view)
     };
-    if should_block_navigation(&cur_url, target) {
+    if should_block_navigation(target) {
         set_status(
             &state.borrow(),
             &format!(
@@ -6175,7 +6215,6 @@ enum PolicyDecisionOutcome {
 
 #[allow(clippy::too_many_arguments)]
 fn decide_policy_outcome(
-    previous_url: &str,
     target_url: &str,
     sanitized_url: &str,
     is_new_window: bool,
@@ -6185,7 +6224,7 @@ fn decide_policy_outcome(
     https_only: bool,
     loop_detected: bool,
 ) -> PolicyDecisionOutcome {
-    if should_block_navigation(previous_url, target_url) {
+    if should_block_navigation(target_url) {
         return PolicyDecisionOutcome::BlockUnsafeScheme;
     }
     if matches!(
@@ -6271,7 +6310,7 @@ fn fullscreen_banner_text(url: &str) -> String {
     )
 }
 
-fn should_block_navigation(_current_url: &str, target_url: &str) -> bool {
+fn should_block_navigation(target_url: &str) -> bool {
     if target_url.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return true;
     }
@@ -6342,30 +6381,28 @@ mod tests {
         assert!(!is_secure_for_autofill("javascript:alert(1)"));
         assert!(!is_secure_for_autofill("file:///tmp/login.html"));
 
-        assert!(should_block_navigation("https://example.com/", "javascript:alert(1)"));
-        assert!(should_block_navigation("https://example.com/", "data:text/html,<script>"));
-        assert!(should_block_navigation("https://example.com/", "blob:https://example.com/1"));
-        assert!(should_block_navigation("https://example.com/", "view-source:https://example.com/"));
-        assert!(should_block_navigation("https://example.com/", "ftp://example.com/"));
-        assert!(should_block_navigation("https://example.com/", "file:///etc/passwd"));
-        assert!(should_block_navigation("file:///etc/hostname", "file:///etc/hostname"));
-        assert!(should_block_navigation("", "file:///etc/passwd"));
-        assert!(should_block_navigation("about:blank", "file:///home/user/doc.html"));
-        assert!(should_block_navigation("https://example.com/", "mailto:test@example.com"));
-        assert!(should_block_navigation("https://example.com/", "tel:5551234"));
-        assert!(should_block_navigation("https://example.com/", "ws://example.com/"));
-        assert!(should_block_navigation("https://example.com/", "https://example.com/\n"));
-        assert!(should_block_navigation("https://example.com/", ""));
-        assert!(!should_block_navigation("https://example.com/", "about:blank"));
-        assert!(!should_block_navigation("https://example.com/", "ABOUT:BLANK"));
-        assert!(!should_block_navigation("https://example.com/", "https://other.example/"));
+        assert!(should_block_navigation("javascript:alert(1)"));
+        assert!(should_block_navigation("data:text/html,<script>"));
+        assert!(should_block_navigation("blob:https://example.com/1"));
+        assert!(should_block_navigation("view-source:https://example.com/"));
+        assert!(should_block_navigation("ftp://example.com/"));
+        assert!(should_block_navigation("file:///etc/passwd"));
+        assert!(should_block_navigation("file:///etc/hostname"));
+        assert!(should_block_navigation("file:///home/user/doc.html"));
+        assert!(should_block_navigation("mailto:test@example.com"));
+        assert!(should_block_navigation("tel:5551234"));
+        assert!(should_block_navigation("ws://example.com/"));
+        assert!(should_block_navigation("https://example.com/\n"));
+        assert!(should_block_navigation(""));
+        assert!(!should_block_navigation("about:blank"));
+        assert!(!should_block_navigation("ABOUT:BLANK"));
+        assert!(!should_block_navigation("https://other.example/"));
     }
 
     #[test]
     fn enforces_policy_rewrites_post_block_loop_guard_and_origin_keys() {
         assert_eq!(
             decide_policy_outcome(
-                "file:///etc/hostname",
                 "file:///etc/hostname",
                 "file:///etc/hostname",
                 false,
@@ -6379,7 +6416,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 "http://other.example/?utm_source=x",
                 "https://other.example/",
                 true,
@@ -6393,7 +6429,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 "http://other.example/?utm_source=x",
                 "https://other.example/",
                 false,
@@ -6407,7 +6442,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 "http://other.example/login",
                 "https://other.example/login",
                 false,
@@ -6421,7 +6455,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "http://127.0.0.1:8080/",
                 "http://127.0.0.1:8080/login",
                 "http://127.0.0.1:8080/login",
                 false,
@@ -6435,7 +6468,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 " http://other.example/login",
                 "https://other.example/login",
                 false,
@@ -6449,7 +6481,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 "http://other.example/login",
                 "https://other.example/login",
                 true,
@@ -6463,7 +6494,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "http://localhost/",
                 "http://localhost/submit?utm_source=x",
                 "http://localhost/submit",
                 false,
@@ -6477,7 +6507,6 @@ mod tests {
         );
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 "http://other.example/",
                 "https://other.example/",
                 false,
@@ -6492,7 +6521,6 @@ mod tests {
 
         assert_eq!(
             decide_policy_outcome(
-                "https://site.example/",
                 "http://other.example/login",
                 "https://other.example/login",
                 false,

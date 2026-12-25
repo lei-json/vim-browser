@@ -109,7 +109,7 @@ pub(super) fn handle(state: &Rc<RefCell<BrowserState>>, action: PageAction) {
                 let st = state.borrow();
                 let target = sanitize_for_runtime(&st.runtime, url);
                 let tab = st.tabs.get(st.active_index);
-                if should_block_navigation(tab.map_or("", |t| t.url.as_str()), &target) {
+                if should_block_navigation(&target) {
                     set_status(&st, "Blocked unsafe sidebar URL");
                     return;
                 }

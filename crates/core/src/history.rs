@@ -8,17 +8,12 @@ use rusqlite::{Connection, OptionalExtension, Result, params};
 use crate::command::{MAX_ZOOM, MIN_ZOOM};
 use crate::config::ContainerId;
 use crate::filters::parse_origin;
-use crate::fs_sec::set_unix_mode_nofollow;
+use crate::fs_sec::{ensure_private_dir, set_unix_mode_nofollow, sidecar_path};
 
 pub const MAX_BOOKMARK_TITLE_LEN: usize = 512;
 
-fn sidecar_path(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_else(|| "history.sqlite3".into());
-    name.push(suffix);
-    path.with_file_name(name)
+fn db_sidecar(path: &Path, suffix: &str) -> PathBuf {
+    sidecar_path(path, suffix, "history.sqlite3")
 }
 
 #[cfg(unix)]
@@ -36,7 +31,7 @@ fn preopen_private_db(path: &Path) -> Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     reject_symlink(path)?;
     for suffix in ["-wal", "-shm"] {
-        reject_symlink(&sidecar_path(path, suffix))?;
+        reject_symlink(&db_sidecar(path, suffix))?;
     }
     let file = fs::OpenOptions::new()
         .read(true)
@@ -116,9 +111,76 @@ pub fn is_valid_session_name(name: &str) -> bool {
         )
 }
 
+fn clean_nav_urls(entries: impl IntoIterator<Item = String>) -> Vec<String> {
+    entries
+        .into_iter()
+        .filter(|u| session_url(u))
+        .take(50)
+        .collect()
+}
+
+fn encode_navigation(back: &[String], forward: &[String], scroll_y: i32) -> Option<String> {
+    let back = clean_nav_urls(back.iter().cloned());
+    let forward = clean_nav_urls(forward.iter().cloned());
+    serde_json::to_string(&(back, forward, scroll_y.max(0))).ok()
+}
+
 fn decode_navigation(raw: Option<String>) -> (Vec<String>, Vec<String>, i32) {
-    raw.and_then(|s| serde_json::from_str::<(Vec<String>, Vec<String>, i32)>(&s).ok())
-        .unwrap_or_default()
+    let (back, forward, scroll_y) = raw
+        .and_then(|s| serde_json::from_str::<(Vec<String>, Vec<String>, i32)>(&s).ok())
+        .unwrap_or_default();
+    (clean_nav_urls(back), clean_nav_urls(forward), scroll_y.max(0))
+}
+
+fn write_session_rows(
+    tx: &rusqlite::Transaction<'_>,
+    insert_sql: &str,
+    scope: rusqlite::types::Value,
+    tabs: &[SessionTab],
+) -> Result<()> {
+    let mut stmt = tx.prepare(insert_sql)?;
+    for (idx, tab) in tabs.iter().enumerate() {
+        let trimmed = tab.url.trim();
+        let url = if trimmed.eq_ignore_ascii_case("about:blank") {
+            "about:blank"
+        } else if session_url(trimmed) {
+            trimmed
+        } else {
+            continue;
+        };
+        stmt.execute(params![
+            scope,
+            idx as i64,
+            url,
+            tab.title,
+            tab.container.as_str(),
+            i64::from(tab.active),
+            tab.pinned,
+            encode_navigation(&tab.back, &tab.forward, tab.scroll_y),
+        ])?;
+    }
+    Ok(())
+}
+
+fn build_session_tab(
+    url: String,
+    title: String,
+    raw_container: String,
+    active: bool,
+    pinned: bool,
+    (back, forward, scroll_y): (Vec<String>, Vec<String>, i32),
+) -> Option<SessionTab> {
+    let container = ContainerId::new(&raw_container).ok()?;
+    Some(SessionTab {
+        url,
+        title,
+        container,
+        active,
+        pinned,
+        back,
+        forward,
+        scroll_y,
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,25 +192,32 @@ pub struct MarkPosition {
 
 pub struct HistoryStore {
     conn: Connection,
+    persistent: bool,
 }
 
 impl HistoryStore {
+    pub fn is_persistent(&self) -> bool {
+        self.persistent
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-            let _ = set_unix_mode_nofollow(parent, 0o700);
+            let _ = ensure_private_dir(parent);
         }
         #[cfg(unix)]
         preopen_private_db(path)?;
         let conn = Connection::open(path)?;
         conn.execute_batch(
-            "PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
+            "PRAGMA busy_timeout = 5000; PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;",
         )?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            persistent: true,
+        };
         store.init_schema()?;
         let _ = set_unix_mode_nofollow(path, 0o600);
         for suffix in ["-wal", "-shm"] {
-            let sidecar = sidecar_path(path, suffix);
+            let sidecar = db_sidecar(path, suffix);
             if sidecar.symlink_metadata().is_ok() {
                 let _ = set_unix_mode_nofollow(&sidecar, 0o600);
             }
@@ -159,7 +228,10 @@ impl HistoryStore {
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch("PRAGMA secure_delete = ON; PRAGMA journal_mode = WAL;")?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            persistent: false,
+        };
         store.init_schema()?;
         Ok(store)
     }
@@ -521,24 +593,13 @@ impl HistoryStore {
     pub fn save_window_session(&self, window_id: i64, tabs: &[SessionTab]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM session_tabs WHERE window_id = ?1", params![window_id])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO session_tabs (window_id, position, url, title, container, is_active, pinned, navigation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for (idx, tab) in tabs.iter().enumerate() {
-                stmt.execute(params![
-                    window_id,
-                    idx as i64,
-                    tab.url,
-                    tab.title,
-                    tab.container.as_str(),
-                    i64::from(tab.active),
-                    tab.pinned,
-                    serde_json::to_string(&(&tab.back, &tab.forward, tab.scroll_y)).ok(),
-                ])?;
-            }
-        }
+        write_session_rows(
+            &tx,
+            "INSERT INTO session_tabs (window_id, position, url, title, container, is_active, pinned, navigation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::types::Value::Integer(window_id),
+            tabs,
+        )?;
         tx.commit()
     }
 
@@ -563,23 +624,14 @@ impl HistoryStore {
             let title: String = row.get(2)?;
             let container: String = row.get(3)?;
             let active: i64 = row.get(4)?;
+            let pinned: bool = row.get(5)?;
             let navigation = decode_navigation(row.get::<_, Option<String>>(6).ok().flatten());
-            Ok((window_id, url, title, container, active != 0, row.get::<_, bool>(5)?, navigation))
+            Ok((window_id, url, title, container, active != 0, pinned, navigation))
         })?;
         let mut out: Vec<(i64, Vec<SessionTab>)> = Vec::new();
         for row in rows {
-            let (window_id, url, title, raw_container, active, pinned, (back, forward, scroll_y)) = row?;
-            if let Ok(container) = ContainerId::new(&raw_container) {
-                let tab = SessionTab {
-                    url,
-                    title,
-                    container,
-                    active,
-                    pinned,
-                    back,
-                    forward,
-                    scroll_y,
-                };
+            let (window_id, url, title, raw_container, active, pinned, navigation) = row?;
+            if let Some(tab) = build_session_tab(url, title, raw_container, active, pinned, navigation) {
                 if let Some((last_id, tabs)) = out.last_mut()
                     && *last_id == window_id
                 {
@@ -598,24 +650,13 @@ impl HistoryStore {
         }
         let tx = self.conn.unchecked_transaction()?;
         tx.execute("DELETE FROM named_sessions WHERE name = ?1", params![name])?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO named_sessions (name, position, url, title, container, is_active, pinned, navigation)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            )?;
-            for (idx, tab) in tabs.iter().enumerate() {
-                stmt.execute(params![
-                    name,
-                    idx as i64,
-                    tab.url,
-                    tab.title,
-                    tab.container.as_str(),
-                    i64::from(tab.active),
-                    tab.pinned,
-                    serde_json::to_string(&(&tab.back, &tab.forward, tab.scroll_y)).ok(),
-                ])?;
-            }
-        }
+        write_session_rows(
+            &tx,
+            "INSERT INTO named_sessions (name, position, url, title, container, is_active, pinned, navigation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            rusqlite::types::Value::Text(name.to_owned()),
+            tabs,
+        )?;
         tx.commit()
     }
 
@@ -641,18 +682,9 @@ impl HistoryStore {
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (url, title, raw_container, active, pinned, (back, forward, scroll_y)) = row?;
-            if let Ok(container) = ContainerId::new(&raw_container) {
-                out.push(SessionTab {
-                    url,
-                    title,
-                    container,
-                    active,
-                    pinned,
-                    back,
-                    forward,
-                    scroll_y,
-                });
+            let (url, title, raw_container, active, pinned, navigation) = row?;
+            if let Some(tab) = build_session_tab(url, title, raw_container, active, pinned, navigation) {
+                out.push(tab);
             }
         }
         Ok(out)
@@ -775,11 +807,13 @@ impl HistoryStore {
     }
 
     pub fn clear_site_data_records(&self) -> Result<()> {
-        self.conn.execute("DELETE FROM marks", [])?;
-        self.conn.execute("DELETE FROM named_sessions", [])?;
-        self.conn.execute("DELETE FROM site_permissions", [])?;
-        self.conn.execute("DELETE FROM shield_disabled_hosts", [])?;
-        self.conn.execute("DELETE FROM site_zoom", [])?;
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM marks", [])?;
+        tx.execute("DELETE FROM named_sessions", [])?;
+        tx.execute("DELETE FROM site_permissions", [])?;
+        tx.execute("DELETE FROM shield_disabled_hosts", [])?;
+        tx.execute("DELETE FROM site_zoom", [])?;
+        tx.commit()?;
         let _ = self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
         Ok(())
     }
@@ -1211,7 +1245,7 @@ mod tests {
         assert!(HistoryStore::open(&link).is_err());
 
         let db = base.join("history.sqlite3");
-        let wal = sidecar_path(&db, "-wal");
+        let wal = db_sidecar(&db, "-wal");
         std::os::unix::fs::symlink(&target, &wal).unwrap();
         assert!(HistoryStore::open(&db).is_err());
         fs::remove_file(&wal).unwrap();
@@ -1338,5 +1372,39 @@ mod tests {
         store.save_named_session("research", &tabs).unwrap();
         store.clear_site_data_records().unwrap();
         assert!(store.list_named_sessions().unwrap().is_empty());
+        assert!(!store.is_persistent());
+
+        // Write and decode enforce session_url filtering and clamp negative scroll_y.
+        let dirty = vec![SessionTab {
+            url: "https://clean.example".into(),
+            title: "Clean".into(),
+            container: ContainerId::default(),
+            active: true,
+            pinned: false,
+            back: vec!["javascript:alert(1)".into(), "https://ok.example".into()],
+            forward: vec!["file:///etc/passwd".into()],
+            scroll_y: -50,
+        }, SessionTab {
+            url: "javascript:evil()".into(),
+            title: "Evil".into(),
+            container: ContainerId::default(),
+            active: false,
+            pinned: false,
+            back: vec![],
+            forward: vec![],
+            scroll_y: 10,
+        }];
+        store.save_named_session("sanitized", &dirty).unwrap();
+        let cleaned = store.load_named_session("sanitized").unwrap();
+        assert_eq!(cleaned.len(), 1);
+        assert_eq!(cleaned[0].back, vec!["https://ok.example".to_string()]);
+        assert!(cleaned[0].forward.is_empty());
+        assert_eq!(cleaned[0].scroll_y, 0);
+        // Raw tampered negative scroll_y is also clamped on decode.
+        store.conn.execute(
+            "UPDATE named_sessions SET navigation = '[[],[],-99]' WHERE name = 'sanitized'",
+            [],
+        ).unwrap();
+        assert_eq!(store.load_named_session("sanitized").unwrap()[0].scroll_y, 0);
     }
 }

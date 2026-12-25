@@ -177,7 +177,7 @@ fn jump_to_position(
         let st = state.borrow();
         sanitize_for_runtime(&st.runtime, &pos.url)
     };
-    if should_block_navigation("", &sanitized) {
+    if should_block_navigation(&sanitized) {
         set_status(&state.borrow(), "Blocked navigation to unsafe mark URL");
         return;
     }

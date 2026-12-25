@@ -4,7 +4,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use browser_core::{ContainerId, origin_from_url, set_unix_mode_nofollow, unique_download_path};
+use browser_core::{
+    ContainerId, ensure_private_dir, origin_from_url, unique_download_path,
+};
 use webkit6::NetworkSession;
 
 type StatusListener = Rc<dyn Fn(bool, &str)>;
@@ -132,8 +134,23 @@ impl DownloadTracker {
             {
                 let tracker = Rc::clone(&tracker);
                 download.connect_decide_destination(move |dl, suggested| {
-                    let _ = fs::create_dir_all(&tracker.downloads_dir);
-                    let _ = set_unix_mode_nofollow(&tracker.downloads_dir, 0o700);
+                    if let Err(err) = ensure_private_dir(&tracker.downloads_dir) {
+                        let msg = format!("Download aborted: unsafe downloads dir ({err})");
+                        {
+                            let mut entries = tracker.entries.borrow_mut();
+                            if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+                                entry.cancelled = true;
+                                entry.status = DownloadStatus::Failed(msg.clone());
+                            }
+                        }
+                        dl.cancel();
+                        tracker.notify(private, &msg);
+                        return false;
+                    }
+                    let refreshed_url = dl
+                        .request()
+                        .and_then(|req| req.uri())
+                        .and_then(|uri| is_safe_http_retry_url(uri.as_str()));
                     let dest = unique_download_path(&tracker.downloads_dir, suggested);
                     let abs_dest = if dest.is_absolute() {
                         dest
@@ -154,6 +171,9 @@ impl DownloadTracker {
                         if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
                             entry.filename = filename.clone();
                             entry.dest = abs_dest;
+                            if refreshed_url.is_some() {
+                                entry.url = refreshed_url;
+                            }
                         }
                     }
 

@@ -9,8 +9,8 @@ use std::time::{Instant, UNIX_EPOCH};
 use adblock::Engine;
 use adblock::lists::{FilterSet, ParseOptions};
 use browser_core::{
-    HistoryStore, STARTER_FILTERS_JSON, XdgPaths, current_euid, is_trusted_unix_dir_mode,
-    is_trusted_unix_mode, parse_ipv4_liberal, set_unix_mode_nofollow,
+    HistoryStore, STARTER_FILTERS_JSON, XdgPaths, current_euid, ensure_private_dir,
+    is_trusted_unix_dir_mode, is_trusted_unix_mode, parse_ipv4_liberal, parse_origin,
 };
 use gtk4::{gio, glib};
 use webkit6::{UserContentFilter, UserContentFilterStore, UserContentManager, WebContext};
@@ -200,10 +200,8 @@ pub fn filters_due(cache: &Path) -> bool {
 /// validates each response before atomically replacing existing files (`0600`),
 /// and rebuilds the serialized adblock engine cache.
 pub fn update_filter_lists(filters_dir: &Path, cache_dir: &Path) -> FilterUpdateReport {
-    let _ = fs::create_dir_all(filters_dir);
-    let _ = fs::create_dir_all(cache_dir);
-    let _ = set_unix_mode_nofollow(filters_dir, 0o700);
-    let _ = set_unix_mode_nofollow(cache_dir, 0o700);
+    let _ = ensure_private_dir(filters_dir);
+    let _ = ensure_private_dir(cache_dir);
 
     let mut updated = 0usize;
     let mut errors = Vec::new();
@@ -690,17 +688,32 @@ pub struct FilterManager {
 
 impl FilterManager {
     pub fn new(paths: &XdgPaths, hosts: &[String]) -> Result<Rc<Self>, glib::Error> {
-        let _ = fs::create_dir_all(&paths.filter_store_dir);
+        let _ = ensure_private_dir(&paths.filter_store_dir);
         let store_path = paths.filter_store_dir.to_string_lossy().into_owned();
         let store = UserContentFilterStore::new(&store_path);
         let cookie_filter = if hosts.is_empty() {
             None
         } else {
-            let rules: Vec<_> = hosts.iter().map(|host| serde_json::json!({
-                "trigger": {"url-filter": format!(r"^https?://{}\.?[:/]", host.replace('.', r"\."))},
-                "action": {"type": "block-cookies"},
-            })).collect();
-            let source = glib::Bytes::from_owned(serde_json::to_vec(&rules).unwrap());
+            let mut rules = Vec::with_capacity(hosts.len());
+            for host in hosts {
+                if parse_origin(&format!("https://{host}/")).is_none() {
+                    return Err(glib::Error::new(
+                        gio::IOErrorEnum::InvalidData,
+                        &format!("Invalid cookie_block_hosts entry: {host}"),
+                    ));
+                }
+                rules.push(serde_json::json!({
+                    "trigger": {"url-filter": format!(r"^https?://{}\.?[:/]", host.replace('.', r"\."))},
+                    "action": {"type": "block-cookies"},
+                }));
+            }
+            let bytes = serde_json::to_vec(&rules).map_err(|err| {
+                glib::Error::new(
+                    gio::IOErrorEnum::InvalidData,
+                    &format!("Failed to serialize cookie rules: {err}"),
+                )
+            })?;
+            let source = glib::Bytes::from_owned(bytes);
             Some(glib::MainContext::default().block_on(store.save_future("cookie-policy", &source))?)
         };
         let manifest_path = paths.filter_store_dir.join(MANIFEST_FILENAME);
@@ -1332,16 +1345,13 @@ pub fn configure_web_context(
     let Some(ctx) = WebContext::default() else {
         return false;
     };
-    let _ = fs::create_dir_all(&paths.filters_dir);
-    let _ = fs::create_dir_all(&paths.adblock_cache_dir);
-    let _ = set_unix_mode_nofollow(&paths.filters_dir, 0o700);
-    let _ = set_unix_mode_nofollow(&paths.adblock_cache_dir, 0o700);
+    let _ = ensure_private_dir(&paths.filters_dir);
+    let _ = ensure_private_dir(&paths.adblock_cache_dir);
     ctx.add_path_to_sandbox(&ext_dir, true);
     ctx.add_path_to_sandbox(&paths.filters_dir, true);
     ctx.add_path_to_sandbox(&paths.adblock_cache_dir, true);
     if let Some(shield_dir) = paths.shield_disabled_file.parent() {
-        let _ = fs::create_dir_all(shield_dir);
-        let _ = set_unix_mode_nofollow(shield_dir, 0o700);
+        let _ = ensure_private_dir(shield_dir);
         ctx.add_path_to_sandbox(shield_dir, true);
     }
     sync_adblock_config_file(paths, block_enabled, strip_cross_origin_referer);
@@ -1505,7 +1515,7 @@ fn list_abp_filter_files_and_stamp(filters_dir: &Path) -> (Vec<PathBuf>, String)
 fn write_bytes_atomic(path: &Path, content: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let seq = TMP_FILE_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp_name = format!(
