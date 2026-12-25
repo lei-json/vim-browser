@@ -88,6 +88,10 @@ class Page(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "text/html")
         self.end_headers()
+        if self.path == "/lazy":
+            self.server.lazy_loaded.set()
+            self.wfile.write(b"<title>Lazy Tab</title><p>lazy</p>")
+            return
         if self.path == "/long":
             self.wfile.write(b'<!doctype html><div style="height:5000px"></div><script>window.stream=new EventSource("/watch");const t=setInterval(()=>{if(scrollY>500){clearInterval(t);fetch("/scrolled")}},100)</script>')
             return
@@ -162,6 +166,7 @@ def run(stack, home):
     server = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Page))
     server.cookies = []
     server.scrolled = threading.Event()
+    server.lazy_loaded = threading.Event()
     server.watching = threading.Event()
     server.disconnected = threading.Event()
     server.draft_kept = threading.Event()
@@ -439,14 +444,26 @@ esac
     keys("G")
     wait_for(server.scrolled.is_set, "page scrolled after resumed navigation")
     time.sleep(.3)
-    keys(":pin\n:q\n")
+    keys(f":tabnew {url}/lazy\n")
+    wait_for(server.lazy_loaded.is_set, "lazy background fixture loaded once before restart")
+    keys("gT:pin\n:q\n")
     if app.wait(timeout=8) != 0:
         raise AssertionError("first browser exited abnormally")
     server.scrolled.clear()
+    server.lazy_loaded.clear()
     app = subprocess.Popen(["dbus-run-session", "--", ROOT / "target/debug/vim-browser"], env=env, start_new_session=True)
     stack.callback(stop, app)
     wait_for(server.scrolled.is_set, "scroll restored after restart")
-    wait_for(lambda: pinned() == [(url + "/long", 1, 1)], "pin survived restart")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1), (url + "/lazy", 0, 0)],
+             "pin and lazy background tab survived restart")
+    time.sleep(0.4)
+    if server.lazy_loaded.is_set():
+        raise AssertionError("restored background tab loaded eagerly at startup")
+    print("PASS lazy session restoration kept background tab unloaded on startup")
+    keys("gt")
+    wait_for(server.lazy_loaded.is_set, "selecting lazy tab woke and loaded it")
+    keys(":tabclose\n")
+    wait_for(lambda: pinned() == [(url + "/long", 1, 1)], "closed woke lazy tab back to /long")
     keys(":back\n")
     wait_for(lambda: pinned() == [(url + "/sample.pdf", 1, 1)], "restored back navigation")
     keys(":forward\n")

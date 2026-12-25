@@ -1223,33 +1223,75 @@ pub fn open_window(
     }
     window.add_controller(key_controller);
 
-    // Restore saved session tabs if provided; otherwise open one initial tab.
+    // Restore saved session tabs lazily: load only the active tab immediately and keep
+    // restored background tabs sleeping (`page: None`) until selected.
     if let Some(saved_tabs) = initial_tabs.filter(|tabs| !tabs.is_empty()) {
         let active_restore = saved_tabs.iter().position(|t| t.active).unwrap_or(0);
         state.borrow_mut().restoring_session = true;
-        for tab in saved_tabs {
-            let url = if tab.url.trim().is_empty() {
-                None
-            } else {
-                Some(tab.url)
-            };
-            add_tab(&state, url, Some(tab.container), private);
-            if let Some(restored) = state.borrow_mut().tabs.last_mut() {
-                restored.pinned = tab.pinned;
-                if session_url(&restored.url) {
-                    let clean = |entries: Vec<String>| entries.into_iter()
-                        .filter(|url| session_url(url)).take(50).collect();
-                    restored.navigation = Navigation {
-                        current: restored.url.clone(),
-                        restored: !tab.back.is_empty() || !tab.forward.is_empty(),
-                        back: clean(tab.back),
-                        forward: clean(tab.forward),
-                        scroll_y: tab.scroll_y,
-                        restore_y: (tab.scroll_y > 0).then_some(tab.scroll_y),
+        for (idx, tab) in saved_tabs.into_iter().enumerate() {
+            let navigation_for = |target_url: &str, back: Vec<String>, forward: Vec<String>, scroll_y: i32| {
+                if session_url(target_url) {
+                    let clean = |entries: Vec<String>| {
+                        entries.into_iter().filter(|u| session_url(u)).take(50).collect()
+                    };
+                    Navigation {
+                        current: target_url.to_owned(),
+                        restored: !back.is_empty() || !forward.is_empty(),
+                        back: clean(back),
+                        forward: clean(forward),
+                        scroll_y,
+                        restore_y: (scroll_y > 0).then_some(scroll_y),
                         pending: None,
                         skip_next_jump: false,
-                    };
+                    }
+                } else {
+                    Navigation::default()
                 }
+            };
+            if idx == active_restore {
+                let url = (!tab.url.trim().is_empty()).then_some(tab.url);
+                add_tab(&state, url, Some(tab.container), private);
+                if let Some(restored) = state.borrow_mut().tabs.last_mut() {
+                    restored.pinned = tab.pinned;
+                    restored.navigation =
+                        navigation_for(&restored.url, tab.back, tab.forward, tab.scroll_y);
+                }
+            } else {
+                let mut st = state.borrow_mut();
+                let tab_id = st.next_tab_id;
+                st.next_tab_id += 1;
+                let opts = st.runtime.options();
+                let raw_target = if tab.url.trim().is_empty() {
+                    opts.home_url.clone()
+                } else {
+                    tab.url
+                };
+                let candidate = sanitize_navigation_url(&raw_target, opts.strip_tracking, opts.https_only);
+                let target_url = if should_block_navigation("", &candidate) {
+                    "about:blank".to_string()
+                } else {
+                    candidate
+                };
+                let title = if tab.title.trim().is_empty() {
+                    target_url.clone()
+                } else {
+                    tab.title
+                };
+                let navigation = navigation_for(&target_url, tab.back, tab.forward, tab.scroll_y);
+                let tab_private = private || st.window_private;
+                st.tabs.push(Tab {
+                    navigation,
+                    local_marks: BTreeMap::new(),
+                    pinned: tab.pinned,
+                    id: tab_id,
+                    container: tab.container,
+                    private: tab_private,
+                    page: None,
+                    background_since: Some(Instant::now()),
+                    muted: false,
+                    title,
+                    url: target_url,
+                });
             }
         }
         {
