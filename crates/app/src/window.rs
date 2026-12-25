@@ -1,3 +1,4 @@
+mod command_menu;
 mod sidebar_pages;
 
 use std::cell::{Cell, RefCell};
@@ -276,6 +277,7 @@ struct BrowserState {
     status_buffer_label: Label,
     command_bar: GtkBox,
     command_entry: Entry,
+    command_menu: command_menu::CommandMenu,
     find_bar: GtkBox,
     find_prefix: Label,
     find_entry: Entry,
@@ -461,7 +463,11 @@ pub fn open_window(
 
     root.append(&top_bar);
     root.append(&fullscreen_banner);
-    root.append(&content_row);
+    let command_menu = command_menu::CommandMenu::new();
+    let overlay = gtk4::Overlay::new();
+    overlay.set_child(Some(&content_row));
+    overlay.add_overlay(&command_menu.list);
+    root.append(&overlay);
     root.append(&picker.container);
     root.append(&which_key.container);
     root.append(&bottom_bar);
@@ -498,6 +504,7 @@ pub fn open_window(
         status_buffer_label,
         command_bar,
         command_entry: command_entry.clone(),
+        command_menu,
         find_bar,
         find_prefix,
         find_entry: find_entry.clone(),
@@ -649,15 +656,17 @@ pub fn open_window(
         });
     }
 
+    command_menu::wire(&state);
+
     // Command bar submit.
     {
         let state = Rc::clone(&state);
         command_entry.connect_activate(move |entry| {
             let line = entry.text().to_string();
-            entry.set_text("");
             let (rt, wv) = {
                 let mut st = state.borrow_mut();
                 set_mode(&mut st, Mode::Normal);
+                entry.set_text("");
                 let wv = st.tabs.get(st.active_index).map(|t| t.web_view.clone());
                 (Rc::clone(&st.runtime), wv)
             };
@@ -841,6 +850,13 @@ pub fn open_window(
                 if mode == Mode::Insert {
                     return Propagation::Proceed;
                 }
+            }
+
+            if cmd_focused
+                && mode == Mode::Command
+                && command_menu::handle(&mut state.borrow_mut(), &chord)
+            {
+                return Propagation::Stop;
             }
 
             if sb_search_focused {
@@ -1758,6 +1774,9 @@ fn handle_clear_data(state: &Rc<RefCell<BrowserState>>, target: ClearTarget) {
         for (_, window) in session_coord.windows.borrow().iter() {
             if let Some(window) = window.upgrade() {
                 let mut st = window.borrow_mut();
+                if target != ClearTarget::Session {
+                    command_menu::invalidate_pages(&mut st);
+                }
                 st.closed_tabs.clear();
                 for tab in &mut st.tabs {
                     tab.navigation = Navigation::default();
@@ -3629,6 +3648,11 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
         (Rc::clone(&st.picker), Rc::clone(&st.history), tab_items)
     };
 
+    append_saved_pages(&history, &mut items);
+    picker.open(items);
+}
+
+fn append_saved_pages(history: &HistoryStore, items: &mut Vec<PickerItem>) {
     if let Ok(bookmarks) = history.list_bookmarks() {
         items.extend(bookmarks.into_iter().map(|b| PickerItem {
             kind: PickerKind::Bookmark,
@@ -3645,8 +3669,6 @@ fn open_picker(state: &Rc<RefCell<BrowserState>>, source: PickerSource) {
             tab_id: None,
         }));
     }
-
-    picker.open(items);
 }
 
 fn activate_picker(state: &Rc<RefCell<BrowserState>>, new_tab: bool) {
@@ -4101,6 +4123,7 @@ fn invalidate_password_lookup(st: &mut BrowserState) {
 }
 
 fn sync_active_tab_ui(st: &mut BrowserState) {
+    st.command_menu.clear();
     invalidate_password_lookup(st);
     st.find_count_label.set_text("");
     if let Some(tab) = st.tabs.get(st.active_index) {
@@ -4782,6 +4805,9 @@ fn sync_entry_editability(entry: &Entry, editable: bool) {
 }
 
 fn set_mode(st: &mut BrowserState, mode: Mode) {
+    if st.mode == Mode::Command && mode != Mode::Command {
+        st.command_menu.clear();
+    }
     st.mode = mode;
     st.mode_label.set_text(mode.short_label());
     for cls in theme::MODE_CLASSES {
@@ -4969,7 +4995,11 @@ fn open_command_bar(state: &Rc<RefCell<BrowserState>>, prefill: &str, select_fro
         set_mode(&mut st, Mode::Command);
         st.find_bar.set_visible(false);
         st.command_bar.set_visible(true);
+        st.command_menu.clear();
         st.command_entry.set_text(prefill);
+        if select_from.is_none() {
+            command_menu::refresh(&mut st);
+        }
         (Rc::clone(&st.picker), st.command_entry.clone())
     };
     picker.close();
@@ -5610,10 +5640,11 @@ fn toggle_sidebar(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
 fn refresh_page_sidebars(state: &Rc<RefCell<BrowserState>>, kind: SidebarKind) {
     let coord = Rc::clone(&state.borrow().session_coord);
     for (_, weak) in coord.windows.borrow().iter() {
-        if let Some(window) = weak.upgrade()
-            && window.borrow().sidebar.active_kind() == Some(kind)
-        {
-            render_sidebar(&window, kind, false);
+        if let Some(window) = weak.upgrade() {
+            command_menu::invalidate_pages(&mut window.borrow_mut());
+            if window.borrow().sidebar.active_kind() == Some(kind) {
+                render_sidebar(&window, kind, false);
+            }
         }
     }
 }

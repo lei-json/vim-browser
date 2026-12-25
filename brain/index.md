@@ -37,6 +37,7 @@
 - [[machine-tooling]]
 
 ## Browser
+- [[command-completion]]
 - [[sidebar-navigation]]
 
 ## WebKit

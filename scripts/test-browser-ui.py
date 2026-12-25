@@ -38,6 +38,8 @@ class Page(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(buf.getvalue())
             return
+        if self.path in ("/search?q=read%20later", "/search?q=read+later"):
+            self.server.private_search.set()
         if self.path == "/private-ready":
             self.server.private_ready.set()
         if self.path == "/scrolled":
@@ -112,6 +114,7 @@ def run(stack, home):
     server.play = threading.Event()
     server.otp = threading.Event()
     server.private_ready = threading.Event()
+    server.private_search = threading.Event()
     server.book_loaded = threading.Event()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     stack.callback(server.shutdown)
@@ -144,6 +147,8 @@ esac
     with (config / "init.lua").open("a") as lua:
         lua.write('b.opt.password_provider = "pass"\n')
         lua.write(f'b.keymap.set("n", "z", function() b.tab.new("{url}/private", {{private=true}}) end)\n')
+        for name in ("alpha", "beta"):
+            lua.write(f'b.cmd.create("fixture{name}", function() b.tab.new("{url}/{name}") end)\n')
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -174,12 +179,31 @@ esac
 
     wait_for(lambda: url + "/start" in rows("history"), "startup page loaded")
     wait_for(lambda: server.cookies == [None], "cookie policy works on the first page with shields off")
+    control = 1 << 2
+    keys(":clear \n:fix\t")
+    keys("n", control)
+    keys("y", control)
+    keys("e", control)
+    keys("\n")
+    wait_for(lambda: url + "/beta" in rows("history") and url + "/start" in rows("history"),
+             "Enter left clear unselected and Tab, Ctrl-N, Ctrl-Y accepted the second Lua command")
+    keys(":tabclose\n:fix")
+    keys("\t", 1)
+    keys("p", control)
+    keys("\n")
+    wait_for(lambda: url + "/alpha" in rows("history"), "Shift-Tab wrapped and Ctrl-P moved back")
+    keys(":tabclose\n:fixture\t")
+    keys("e", control)
+    keys("beta\n")
+    wait_for(lambda: rows("history").count(url + "/beta") == 2, "Ctrl-E restored the original command prefix")
+    keys(":tabclose\n:o alp\t\n")
+    wait_for(lambda: rows("history").count(url + "/alpha") == 2, "alias completed a URL from local history")
     keys(f":open {url}/book\n")
     wait_for(lambda: url + "/book" in rows("history"), ":open loaded the second page")
     keys(":mute\n:play\n")
     wait_for(server.play.is_set, ":play reached the page's video")
     keys(":mute\n")
-    keys(":bookmark\n")
+    keys(":bo\t\n")
     wait_for(lambda: rows("bookmarks") == [url + "/book"], ":bookmark saved the active URL")
     requests = home / "requests"
     keys(":pw\n")
@@ -229,9 +253,8 @@ esac
     def tabs():
         return conn.execute("SELECT url, is_active FROM session_tabs ORDER BY position").fetchall()
 
-    control = 1 << 2
     original = bookmark()
-    keys("b", control)
+    keys(":sidebar bo\t\n")
     keys("ddj")
     keys("dkjd\x1b")
     keys("rdiscard\x1b")
@@ -268,9 +291,17 @@ esac
     keys("/book\njdd")
     wait_for(lambda: url + "/book" not in rows("history") and url + "/start" in rows("history")
              and rows("bookmarks") == [url + "/book"], "filtered dd removed repeated visits and kept the bookmark")
-    keys("q")
-    keys("z")
+    keys("q:t\t read later\t\n")
+    wait_for(lambda: tabs() == [(url + "/start", 0), (url + "/book", 1)] and url + "/book" in rows("history"),
+             "tabnew completed the renamed bookmark by title after its visits were deleted")
+    keys(":tabclose\n")
+    keys("h", control)
+    keys("/book\njdd")
+    wait_for(lambda: url + "/book" not in rows("history"), "removed the normal completion visit before the private check")
+    keys("qz")
     wait_for(server.private_ready.is_set, "private tab loaded")
+    keys(":open read later\t\n")
+    wait_for(server.private_search.is_set, "private completion skipped the matching saved bookmark")
     server.book_loaded.clear()
     keys("b", control)
     keys("jddv")

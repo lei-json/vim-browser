@@ -55,6 +55,23 @@ Convenience actions `yank_url` (copy current URL), `paste_open` (open clipboard 
 
 The find bar (`/` or `<C-f>`) displays live match counts (`1 match`, `N matches`, or `>1000`). Press `'` in `Normal` mode for link-only quick find (`a[href]` text): matches are highlighted with live counts, `<C-g>`/`<F3>` and `<C-S-g>`/`<S-F3>` cycle matches, `<Return>` clicks the active link, and `<Esc>` clears highlights.
 
+## Command-line completion
+
+Press `:` in Normal mode and type a command prefix. For example, `:bo` offers `bookmark` and `bookmarks`. Built-in commands, aliases and commands registered with `b.cmd.create` share the menu. Type a space to see arguments, such as the choices for `:clear ` or `:perm allow `.
+
+| Key | Action |
+| --- | --- |
+| Tab, Ctrl-N or ↓ | Preview the next match |
+| Shift-Tab, Ctrl-P or ↑ | Preview the previous match |
+| Ctrl-Y | Accept the preview or first match and keep editing |
+| Ctrl-E | Restore what you typed and dismiss the menu |
+| Enter | Run the line as displayed |
+| Escape | Cancel the command |
+
+No match is selected initially. Pressing Enter on `:clear ` leaves browsing data intact. To open the bookmarks sidebar, type `:sidebar bo`, press Tab, then Enter.
+
+Use `o`, `:open` or `:tabnew` to match bookmark titles, URLs and recent history. Press Enter without choosing a match to open or search for your original text. Type `!` to complete a configured search shortcut. Suggestions stay local. Private tabs and windows skip saved pages and container names.
+
 ## Passwords and one-time codes
 
 Autofill skips fields marked `new-password` or `one-time-code`. It checks the main page first, then up to 32 direct, visible same-origin login frames. It skips sandboxed and srcdoc frames. Open an external login provider in its own tab.
