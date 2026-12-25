@@ -433,8 +433,8 @@ pub fn parse_command(line: &str) -> Result<ParsedCommand, CommandParseError> {
         Builtin::Pw => {
             let parts = split_args(rest);
             match parts.as_slice() {
-                [sub] if sub == "otp" => Ok(ParsedCommand::Password(PasswordMode::Otp)),
-                [sub, arg] if sub == "otp" && arg == "copy" => {
+                [sub] if sub.eq_ignore_ascii_case("otp") => Ok(ParsedCommand::Password(PasswordMode::Otp)),
+                [sub, arg] if sub.eq_ignore_ascii_case("otp") && arg.eq_ignore_ascii_case("copy") => {
                     Ok(ParsedCommand::Password(PasswordMode::OtpCopy))
                 }
                 [sub] if sub == "save" => Ok(ParsedCommand::Password(PasswordMode::Save)),

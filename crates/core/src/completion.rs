@@ -57,7 +57,9 @@ pub(crate) fn complete<'a>(
                 rows.push(choice(prefix, name, "Lua command"));
             }
         }
-        rows.sort_by(|a, b| a.label.cmp(&b.label));
+        let exact = Builtin::parse(&lower);
+        let rank = |row: &Completion| exact.is_some() && Builtin::parse(&row.label) != exact;
+        rows.sort_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.label.cmp(&b.label)));
         return rows;
     };
 
@@ -197,6 +199,7 @@ mod tests {
     #[test]
     fn command_names_aliases_and_argument_boundaries() {
         assert_eq!(lines(":bo"), [":bookmark", ":bookmarks"]);
+        assert_eq!(lines(":t"), [":tabnew", ":tabclose"]);
         assert_eq!(lines("  :PASSW"), ["  :passwords"]);
         assert_eq!(lines("pw otp c"), ["pw otp copy"]);
         assert_eq!(
@@ -242,7 +245,9 @@ mod tests {
             "perm deny ",
             "pw ",
             "pw otp ",
+            "pw OTP ",
             "pw gen ",
+            "pw GEN ",
             "js ",
             "shield ",
             "sidebar ",
